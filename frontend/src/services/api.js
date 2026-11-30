@@ -571,6 +571,34 @@ export function getISTDateBounds(dateStr, timeframe = 'day') {
  *   NEVER prioritizes updated_at for terminal statuses, as background syncs/sweeps touch updated_at.
  * For in-flight/pending: worker_leased_at, then updated_at / created_at.
  */
+/**
+ * Returns true only when a row has an authentic Workday submission proof screenshot
+ * (excludes scan/review blueprints, already-applied screenshots, failure shots, and empty URLs).
+ */
+export function isAuthenticSubmissionProof(item) {
+  if (!item) return false;
+  const st = String(item.status || '').toLowerCase();
+  if (st !== 'submitted' && st !== 'completed') return false;
+  const shot = String(
+    item.application_submitted_screenshot_url ||
+    item.applied_screenshot ||
+    item.original_application_screenshot_successful ||
+    item.final_submission_screenshot_url ||
+    item.screenshot_url ||
+    ''
+  ).toLowerCase();
+  if (!shot) return false;
+  if (
+    shot.includes('review_blueprint') ||
+    shot.includes('already_applied') ||
+    shot.includes('already-applied') ||
+    shot.includes('failed')
+  ) {
+    return false;
+  }
+  return shot.includes('workday-submitted') || shot.includes('submitted-applications');
+}
+
 export function getApplicationEffectiveTimestamp(item) {
   if (!item) return 0;
   const st = String(item.status || '').toLowerCase();
@@ -1075,7 +1103,13 @@ export async function fetchApplicationsDynamic({
       const rawSt = (dt.status || 'pending').toLowerCase();
       let normalizedStatus = rawSt;
       if (rawSt === 'submitted' || rawSt === 'completed') {
-        normalizedStatus = 'submitted';
+        if (isAuthenticSubmissionProof({ status: rawSt, application_submitted_screenshot_url: proofShot })) {
+          normalizedStatus = 'submitted';
+        } else if (String(proofShot || '').toLowerCase().includes('already_applied') || String(proofShot || '').toLowerCase().includes('already-applied')) {
+          normalizedStatus = 'already_applied';
+        } else {
+          normalizedStatus = 'ready_for_review';
+        }
       } else if (rawSt === 'ready_for_review' || rawSt === 'ready_to_review') {
         normalizedStatus = (dt.is_fully_answered === false || (dt.unanswered_count && dt.unanswered_count > 0)) ? 'needs_answers' : 'ready_for_review';
       } else if (['queued', 'queued_for_submission', 'pending', 'approved_for_submission'].includes(rawSt)) {
@@ -1229,19 +1263,13 @@ export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', 
       return (effTs >= startMs && effTs <= endMs) || (leaseMs >= startMs && leaseMs <= endMs) || (updMs >= startMs && updMs <= endMs);
     };
 
-    // 1. Submitted: strictly matching the day's time bounds (authentic submissions only)
+    // 1. Submitted: strictly matching the day's time bounds (authentic workday-submitted proof only)
     const submitted = allApps.filter((a) => {
-      const st = (a.status || '').toLowerCase();
-      const isSub = st === 'submitted' || st === 'completed';
-      return isSub && matchesDay(a);
+      return isAuthenticSubmissionProof(a) && matchesDay(a);
     }).length;
 
-    // Authentic submitted strictly without already_applied, strictly matching day bounds
-    const submittedOnly = allApps.filter((a) => {
-      const st = (a.status || '').toLowerCase();
-      const isSub = st === 'submitted' || st === 'completed';
-      return isSub && matchesDay(a);
-    }).length;
+    // Authentic submitted strictly without already_applied or review_blueprint, strictly matching day bounds
+    const submittedOnly = submitted;
 
     // Already Applied strictly matching day bounds
     const alreadyApplied = allApps.filter((a) => {

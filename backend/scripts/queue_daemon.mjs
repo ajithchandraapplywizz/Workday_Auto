@@ -1052,33 +1052,23 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             }
           }
 
-          // 4. If submit switch is actively running in bot_control (not stopped by user), stand by for new tasks!
+          // 4. Queue is empty and Stage 1 is not scanning: stop cleanly instead of looping 24/7
           const bcCheckActive = await getBotControl().catch(() => null);
-          const isSubmitExplicitlyOff = Boolean(
-            submitStopRequested ||
-            isSubmitStopRequested() ||
-            isGlobalStopRequested() ||
-            bcCheckActive?.submit_status === 'off' ||
-            bcCheckActive?.submit_enabled === false ||
-            bcCheckActive?.submit_stop_requested === true ||
-            bcCheckActive?.stop_requested === true ||
-            bcCheckActive?.universal_stop_requested === true ||
-            (bcCheckActive && !bcCheckActive.is_running && bcCheckActive.stage !== 'submitting' && bcCheckActive.stage !== 'parallel')
-          );
-          const isSubmitStillSwitchOn = !isSubmitExplicitlyOff && Boolean(
-            bcCheckActive?.submit_status === 'running' ||
-            bcCheckActive?.submit_enabled === true ||
-            bcCheckActive?.universal_status === 'running' ||
-            bcCheckActive?.universal_enabled === true
+          const isAnyScanRunning = Boolean(
+            bcCheckActive?.scan_status === 'running' ||
+            bcCheckActive?.scan_enabled === true
           );
 
-          if (isSubmitStillSwitchOn) {
-            if (workerId === submitWorkers[0] && (Date.now() - (lastStandbyLogTime || 0)) > 120000) {
-              lastStandbyLogTime = Date.now();
-              console.log(`⏳ [SUBMISSION WORKER] ${workerId}: Standing by for new ready_for_review applications (Submit switch is ON). Checking queue...`);
-            }
-            await new Promise((r) => setTimeout(r, 2500));
-            continue;
+          if (!isAnyScanRunning) {
+            console.log(`✅ [SUBMISSION WORKER] ${workerId}: 0 ready_for_review tasks remaining and scanner is idle. Stopping submitter cleanly to save resources.`);
+            await syncBotControlState({
+              submit_status: 'off',
+              submit_enabled: false,
+              is_running: false,
+              stage: 'idle',
+              current_action: 'Submissions complete (0 ready_for_review remaining)',
+            }).catch(() => {});
+            break;
           }
 
           // User explicitly stopped submissions or turned submit switch OFF
@@ -1364,32 +1354,8 @@ export async function runScanAndResolveParallel({ force = false } = {}) {
             bcCheckScan?.universal_stop_requested === true ||
             (bcCheckScan && !bcCheckScan.is_running && bcCheckScan.stage !== 'scanning' && bcCheckScan.stage !== 'parallel')
           );
-          const isScanStillOn = !isScanExplicitlyOff && Boolean(
-            bcCheckScan?.scan_status === 'running' ||
-            bcCheckScan?.scan_enabled === true ||
-            bcCheckScan?.universal_status === 'running' ||
-            bcCheckScan?.universal_enabled === true
-          );
-
-          if (isScanStillOn) {
-            currentStage = currentMode === 'parallel' ? 'parallel' : 'scanning';
-            if (Date.now() - lastScanStandbyLogTime > 120000) {
-              lastScanStandbyLogTime = Date.now();
-              console.log(`⏳ [DAEMON] [SCANNER] All current queue links finalized. Scanner switch is ON — standing by for new batch uploads (checking in 5s)...`);
-            }
-            await syncBotControlState({
-              current_action: 'Scan & Resolve active: all current links finalized. Standing by for new uploads...',
-              is_running: true,
-              stage: currentStage,
-              scan_status: 'running',
-              scan_enabled: true,
-            }).catch(() => { });
-            await new Promise((r) => setTimeout(r, 5000));
-            continue;
-          }
-
           console.log(`\n✅ [DAEMON] [SCANNER & RESOLVER COMPLETE] All batch_job_queue links finalized and all distributions reached ready_for_review.`);
-          console.log(`🛑 [DAEMON] Scanner & resolver complete. Transitioning to idle state.`);
+          console.log(`🛑 [DAEMON] Scanner & resolver complete. Transitioning to idle state (no standby loop).`);
           scanCompleteMessage = 'Scan & Resolve complete: all unique links finalized and ready for review.';
           break;
         }
@@ -1460,29 +1426,8 @@ export async function runScanAndResolveParallel({ force = false } = {}) {
       }
 
       if (!hasPendingQueue && !hasPendingDist) {
-        const bcCheckScan = await getBotControl().catch(() => null);
-        const isScanStillOn = !isGlobalStopRequested() && !isScanStopRequested() && Boolean(
-          scanStatus === 'running' ||
-          bcCheckScan?.scan_status === 'running' ||
-          bcCheckScan?.scan_enabled === true ||
-          bcCheckScan?.universal_status === 'running' ||
-          bcCheckScan?.universal_enabled === true
-        );
-
-        if (isScanStillOn) {
-          if (Date.now() - lastScanStandbyLogTime > 120000) {
-            lastScanStandbyLogTime = Date.now();
-            console.log(`⏳ [DAEMON] [SCANNER] All current queue links finalized. Scanner switch is ON — standing by for new batch uploads (checking in 5s)...`);
-          }
-          await syncBotControlState({
-            current_action: 'Scan & Resolve active: all current links finalized. Standing by for new uploads...',
-          }).catch(() => { });
-          await new Promise((r) => setTimeout(r, 5000));
-          continue;
-        }
-
-        console.log(`\n🛑 [DAEMON] Scanner halted by user stop signal.`);
-        scanCompleteMessage = 'Scan & Resolve stopped by user request.';
+        console.log(`\n✅ [DAEMON] [SCANNER & RESOLVER COMPLETE] No pending queue links or distributions remaining. Stopping scanner cleanly to save resources.`);
+        scanCompleteMessage = 'Scan & Resolve complete: all unique links finalized and ready for review.';
         break;
       }
 

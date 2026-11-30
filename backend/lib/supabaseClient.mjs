@@ -3648,6 +3648,13 @@ export async function syncQueueWithScannedAndFailedJobs() {
  * have already been scanned in scanned_jobs directly into job_distributions (ready_for_review).
  */
 export async function distributeScannedJobsToQueueCandidates({ maxJobs = 200 } = {}) {
+  // Respect user deletions of ready_for_review rows in job_distributions:
+  // never auto-resurrect already_scanned / scanned_jobs rows back into job_distributions.
+  return { distributedCandidates: 0, distributedJobs: 0 };
+}
+
+/* Legacy auto-resurrection implementation disabled:
+export async function _legacyDistributeScannedJobsToQueueCandidates({ maxJobs = 200 } = {}) {
   if (!isSupabaseConfigured()) return { distributedCandidates: 0, distributedJobs: 0 };
   try {
     const scannedJobs = await request('scanned_jobs', {
@@ -3788,6 +3795,7 @@ export async function distributeScannedJobsToQueueCandidates({ maxJobs = 200 } =
     return { distributedCandidates: 0, distributedJobs: 0 };
   }
 }
+*/
 
 /**
  * Safely unlocks expired or abandoned 'scanning' tasks in batch_job_queue,

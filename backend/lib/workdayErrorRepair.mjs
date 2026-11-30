@@ -21,6 +21,7 @@ import { fillEducationFieldOfStudy } from './workdayExperience.mjs';
 import { lookupSupabaseAnswerSync } from './supabaseClient.mjs';
 import { resolvePostalForWorkday } from './clientContact.mjs';
 import { isPhoneRelatedField } from './scanFieldFilter.mjs';
+import { fillWorkdaySkillsSection } from './workdaySkills.mjs';
 
 /** Field names mentioned in Workday validation messages. */
 export function parseErrorFieldNames(errors = []) {
@@ -372,6 +373,11 @@ async function fillMarkedField(page, descriptor, answer) {
     const select = field.locator('select').first();
     const ok = await select.selectOption({ label: wanted }).then(() => true).catch(() => false);
     if (ok) return true;
+  }
+
+  if (/type to add skills|enter a skill below|^skills$/i.test(`${descriptor.label || ''} ${descriptor.name || ''}`)) {
+    const skillsOk = await fillWorkdaySkillsSection(page, profile).catch(() => false);
+    if (skillsOk) return true;
   }
 
   if (descriptor.fieldType === 'dropdown' || descriptor.fieldType === 'select') {

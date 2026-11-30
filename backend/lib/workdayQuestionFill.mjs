@@ -598,7 +598,7 @@ function peekEeoAnswer(norm, profile) {
   ) {
     return profile?.eeo?.race || null;
   }
-  if (/^veteran status$|protected veteran categories|please select the veteran status which most accurately|^veteran$/i.test(norm)) {
+  if (/^veteran'?s?\s*status$|protected veteran categories|please select the veteran status which most accurately|^veteran$/i.test(norm)) {
     return profile?.eeo?.veteran_status || null;
   }
   return null;
@@ -769,7 +769,7 @@ async function markSelectOneWidget(page, { labelText = '', selectOneIndex = null
       return (s || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
     }
     function isShortEeoLabel(label) {
-      return /^(race|ethnicity|gender|sex|hispanic|veteran(\s*status)?)$/i.test(
+      return /^(race|ethnicity|gender|sex|hispanic|veteran(?:'?s?\s*status)?)$/i.test(
         String(label || '').replace(/\*+/g, '').trim()
       );
     }

@@ -95,33 +95,38 @@ export async function runResolvingWorkerPool(options = {}) {
     return { success: true, processedCount: 0 };
   }
 
-  // Match scanned jobs against batch_job_queue links needing resolution/distribution
+  // Match scanned jobs strictly against active pending/queued/scanning batch_job_queue links.
+  // Never fall back to all scanned_jobs or resurrect already_scanned jobs deleted from job_distributions.
   try {
-    const { getRecentBatchJobUrls } = await import('./supabaseClient.mjs');
-    const { urls: activeBatchUrls } = await getRecentBatchJobUrls({ windowMinutes: 1440 }).catch(() => ({ urls: [] }));
-    if (activeBatchUrls && activeBatchUrls.length > 0) {
-      const normSet = new Set(activeBatchUrls.map((u) => {
-        try {
-          const p = new URL(u);
-          return (p.host + p.pathname).toLowerCase().replace(/\/+$/, '').replace(/\/apply$/, '');
-        } catch {
-          return String(u || '').toLowerCase().trim();
-        }
-      }));
-      const matchedJobs = scannedJobs.filter((j) => {
-        try {
-          const p = new URL(j.job_url);
-          const k = (p.host + p.pathname).toLowerCase().replace(/\/+$/, '').replace(/\/apply$/, '');
-          return normSet.has(k);
-        } catch {
-          return normSet.has(String(j.job_url || '').toLowerCase().trim());
-        }
-      });
-      if (matchedJobs.length > 0) {
-        scannedJobs = matchedJobs;
-      }
+    const activeQRes = await httpsJsonWithRetry({
+      url: `${url}/rest/v1/batch_job_queue?select=job_url&status=in.(pending,queued,scanning)&limit=2000`,
+      headers: { apikey: key, Authorization: `Bearer ${key}` },
+    });
+    const activeRows = (activeQRes.ok && activeQRes.json()) || [];
+    const activeBatchUrls = Array.isArray(activeRows) ? activeRows.map((r) => r.job_url).filter(Boolean) : [];
+    if (activeBatchUrls.length === 0) {
+      return { success: true, processedCount: 0 };
     }
-  } catch {}
+    const normSet = new Set(activeBatchUrls.map((u) => {
+      try {
+        const p = new URL(u);
+        return (p.host + p.pathname).toLowerCase().replace(/\/+$/, '').replace(/\/apply$/, '');
+      } catch {
+        return String(u || '').toLowerCase().trim();
+      }
+    }));
+    scannedJobs = scannedJobs.filter((j) => {
+      try {
+        const p = new URL(j.job_url);
+        const k = (p.host + p.pathname).toLowerCase().replace(/\/+$/, '').replace(/\/apply$/, '');
+        return normSet.has(k);
+      } catch {
+        return normSet.has(String(j.job_url || '').toLowerCase().trim());
+      }
+    });
+  } catch {
+    return { success: true, processedCount: 0 };
+  }
 
   if (scannedJobs.length === 0) {
     return { success: true, processedCount: 0 };

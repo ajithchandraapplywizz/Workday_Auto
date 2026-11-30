@@ -622,7 +622,7 @@ export async function pollZohoWorkdayAuth({
   }
 
   // Fallback to message-by-message evaluation loop for OTP codes or alternate subjects
-  const deadline = Date.now() + Math.min(timeoutMs, 30000);
+  const deadline = Date.now() + Math.min(timeoutMs, 60000);
   while (Date.now() < deadline) {
     try {
       const inboxData = await getZohoInbox(cleanEmail, { limit: 10, start: 1 });

@@ -624,6 +624,10 @@ export async function handleWorkdayResumeUpload(page, resumePath, profile = null
   }
 
   const resumeUploadSectionMatches = await page.evaluate(() => {
+    const hasUploadWidget = Boolean(document.querySelector(
+      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload"]'
+    ));
+    if (!hasUploadWidget) return false;
     const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
     return /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files here|select files|attachments?/i.test(text);
   });
@@ -2795,8 +2799,23 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
       const href = window.location.href || '';
       const title = document.title || '';
 
-      // Hard guard: /userHome is the candidate portal and NOT a confirmation of this specific job submission!
-      if (/\/userHome\b/i.test(href)) {
+      // Hard guard: /userHome or any visible Login/Auth/Create Account screen is NEVER a confirmation of submission!
+      if (/\/userHome\b|\/login\b|\/signin\b/i.test(href)) {
+        return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
+      }
+
+      const isVisible = (el) => {
+        if (!el) return false;
+        const s = window.getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && (el.offsetParent !== null || el.getClientRects().length > 0);
+      };
+      const isAuthVisible = Array.from(document.querySelectorAll(
+        'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
+        'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"]'
+      )).some(el => isVisible(el));
+      if (isAuthVisible) {
         return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
       }
 
@@ -2810,10 +2829,10 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
         '[data-automation-id="errorMessage"], [data-automation-id="pageHeader"], h1, h2, h3'
       ));
       const popupText = popupEls.map(el => (el.innerText || el.textContent || '')).join(' ');
-      const combinedText = `${bodyText}\n${bodyContent}\n${popupText}\n${title}`;
+      const combinedText = `${bodyText}\n${popupText}\n${title}`;
 
       const isSuccess =
-        /thank\s*you\s*(?:for\s*(?:taking\s*the\s*time\s*to\s*submit|applying|your\s*(?:interest|application|time))|very\s*much)|application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:submitted|received)|(?:successfully\s*submitted|submission\s*complete|congratulations|talent\s*acquisition\s*team\s*will\s*review)/i.test(combinedText) ||
+        /thank\s*you\s*(?:for\s*(?:taking\s*the\s*time\s*to\s*submit|applying|submitting\s*your\s*application)|very\s*much\s*for\s*applying)|application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:submitted|received)|(?:successfully\s*submitted|submission\s*complete|talent\s*acquisition\s*team\s*will\s*review)/i.test(combinedText) ||
         /\/submitted|\/thankyou|\/application-submitted/i.test(href) ||
         !!document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]');
 

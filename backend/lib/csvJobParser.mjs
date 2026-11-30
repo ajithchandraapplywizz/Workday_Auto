@@ -38,7 +38,7 @@ export function parseClientJobsCsvContent(content = '') {
   const firstParts = parseCSVLine(lines[0]);
   const lowerFirst = firstParts.map((p) => p.toLowerCase().replace(/[^a-z0-9]/g, ''));
 
-  let idIdx = lowerFirst.findIndex((p) => ['applywizzid', 'awlid', 'clientid', 'candidateid', 'client'].includes(p));
+  let idIdx = lowerFirst.findIndex((p) => ['applywizzid', 'awlid', 'awlids', 'clientid', 'candidateid', 'client'].includes(p));
   let urlIdx = lowerFirst.findIndex((p) => ['joburl', 'url', 'link', 'joblink'].includes(p));
   let companyIdx = lowerFirst.findIndex((p) => ['company', 'companyname', 'organization'].includes(p));
   let roleIdx = lowerFirst.findIndex((p) => ['role', 'title', 'roletitle', 'jobtitle'].includes(p));
@@ -47,31 +47,51 @@ export function parseClientJobsCsvContent(content = '') {
   const dataLines = hasHeader ? lines.slice(1) : lines;
 
   const results = [];
-  const awlRegex = /\b(AWL[-_]?\d+)\b/i;
+  const awlGlobalRegex = /\b(AWL[-_]?\d+)\b/gi;
   const urlRegex = /https?:\/\/[^\s,"']+\.myworkdayjobs\.com[^\s,"']*/i;
 
   for (const line of dataLines) {
     const parts = parseCSVLine(line);
     if (!parts.length || (parts.length === 1 && !parts[0])) continue;
 
-    let applywizzId = '';
+    let rawAwlCell = '';
     let jobUrl = '';
     let company = '';
     let roleTitle = '';
 
     if (hasHeader) {
-      if (idIdx !== -1 && parts[idIdx]) applywizzId = parts[idIdx];
+      if (idIdx !== -1 && parts[idIdx]) rawAwlCell = parts[idIdx];
       if (urlIdx !== -1 && parts[urlIdx]) jobUrl = parts[urlIdx];
       if (companyIdx !== -1 && parts[companyIdx]) company = parts[companyIdx];
       if (roleIdx !== -1 && parts[roleIdx]) roleTitle = parts[roleIdx];
     }
 
+    const awlIds = [];
+    const seenAwl = new Set();
+    const collectAwls = (text) => {
+      if (!text) return;
+      const matches = String(text).match(awlGlobalRegex) || [];
+      for (const m of matches) {
+        const up = m.toUpperCase();
+        if (!seenAwl.has(up)) {
+          seenAwl.add(up);
+          awlIds.push(up);
+        }
+      }
+    };
+
+    if (rawAwlCell) {
+      collectAwls(rawAwlCell);
+      if (awlIds.length === 0 && rawAwlCell.trim()) {
+        awlIds.push(rawAwlCell.trim().toUpperCase());
+      }
+    }
+
     // Auto-detect if missing or headerless
-    if (!applywizzId || !jobUrl) {
+    if (awlIds.length === 0 || !jobUrl) {
       for (const part of parts) {
-        if (!applywizzId) {
-          const matchAwl = part.match(awlRegex);
-          if (matchAwl) applywizzId = matchAwl[1].toUpperCase();
+        if (awlIds.length === 0) {
+          collectAwls(part);
         }
         if (!jobUrl) {
           const matchUrl = part.match(urlRegex);
@@ -80,16 +100,18 @@ export function parseClientJobsCsvContent(content = '') {
       }
     }
 
-    if (applywizzId && jobUrl) {
+    if (awlIds.length > 0 && jobUrl) {
       const cleanUrl = jobUrl.replace(/[)\].,;]+$/g, '').trim();
       const check = validateWorkdayUrl(cleanUrl);
       if (check.valid) {
-        results.push({
-          applywizzId: applywizzId.toUpperCase(),
-          jobUrl: cleanUrl,
-          company: company || undefined,
-          roleTitle: roleTitle || undefined,
-        });
+        for (const awlId of awlIds) {
+          results.push({
+            applywizzId: awlId,
+            jobUrl: cleanUrl,
+            company: company || undefined,
+            roleTitle: roleTitle || undefined,
+          });
+        }
       }
     }
   }

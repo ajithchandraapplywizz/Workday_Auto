@@ -691,11 +691,44 @@ export async function isWorkdaySubmissionSuccess(page) {
         return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && (el.offsetParent !== null || el.getClientRects().length > 0);
       };
 
+      const href = window.location.href || '';
+      if (/\/userHome\b|\/login\b|\/signin\b/i.test(href)) {
+        return false;
+      }
+
+      // Hard guard: never report submission success while on an Authentication / Sign In / Create Account / Verification screen
+      const isAuthVisible = Array.from(document.querySelectorAll(
+        'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
+        'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
+        'input[data-automation-id*="passcode" i], input[data-automation-id*="code" i], input[data-automation-id*="verification" i], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="createAccountSubmitButton"], button[data-automation-id="createAccountLink"], ' +
+        'button[data-automation-id="signInLink"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"], ' +
+        'button[data-automation-id="createAccountButton"], button[data-automation-id="signInButton"]'
+      )).some(el => isVisible(el));
+      if (isAuthVisible) return false;
+
+      const authHeaderVisible = Array.from(document.querySelectorAll('h1, h2, h3, [data-automation-id="pageHeader"], legend')).some(h => {
+        if (!isVisible(h)) return false;
+        const ht = (h.textContent || '').trim().toLowerCase();
+        return (
+          ht === 'sign in' ||
+          ht === 'create account' ||
+          ht === 'create an account' ||
+          ht === 'verify your identity' ||
+          ht === 'verification code' ||
+          ht === 'check your email' ||
+          ht === 'enter code' ||
+          ht.includes('email verification') ||
+          ht.includes('sign in with email')
+        );
+      });
+      if (authHeaderVisible) return false;
+
       if (document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]')) {
         return true;
       }
 
-      const href = window.location.href || '';
       if (/\/submitted\b|\/thankyou\b|\/application-submitted\b|\/applicationSubmitted\b/i.test(href)) {
         return true;
       }
