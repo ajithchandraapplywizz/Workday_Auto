@@ -1329,9 +1329,6 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
             }
           }
 
-          const leadSourceAns = leadAnswers.find((la) => /how did you hear/i.test(la.question))?.answer
-            || harvestedQuestions.find((hq) => /how did you hear/i.test(hq.question || hq.label || ''))?.value
-            || 'LinkedIn';
           const todayDate = new Date().toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', year: 'numeric' });
 
           const p = profile?.personal || {};
@@ -1353,7 +1350,13 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
             }
 
             if (!sa.answer || !sa.is_answered) {
-              if (/how did you hear|source|referral/i.test(qText)) {
+              if (/currently\s*work\s*(here)?|current\s*role|current\s*job/i.test(qText)) {
+                sa.step = 'My Experience';
+                sa.answer = profile?.experience?.currently_working === true ? 'Yes' : 'No';
+                sa.is_answered = true;
+                sa.source = 'Tier 1: Profile Experience (Individual)';
+                sa.tier = 1;
+              } else if (/how did you hear|source|referral/i.test(qText)) {
                 sa.step = 'My Information';
                 sa.answer = p.source || 'LinkedIn';
                 sa.is_answered = true;
@@ -1756,12 +1759,13 @@ export async function runClusterBatchRunner({
         const cluster = clusters[myIndex];
         if (!cluster) break;
 
-        // Prevent duplicate scan if already completed in scanned_jobs
-        const checkScanned = await queueDbRequest('scanned_jobs', {
-          query: `?job_url=eq.${encodeURIComponent(cluster.jobUrl)}&select=id,scan_status,screenshot_path&limit=1`,
-        }).catch(() => null);
-        if (checkScanned?.[0]?.scan_status === 'completed') {
-          console.log(`⚡ [${workerId}] Link "${cluster.jobUrl}" is already completed in scanned_jobs (ID: ${checkScanned[0].id}). Updating batch_job_queue status to "already_scanned".`);
+        // Prevent duplicate scan if already present in scanned_jobs (using normalized URL lookup)
+        const { getScannedJob } = await import('./supabaseClient.mjs');
+        const existingScanned = await getScannedJob(cluster.jobUrl).catch(() => null);
+        if (existingScanned && String(existingScanned.scan_status || '').toLowerCase() !== 'failed') {
+          const isScannedExpired = String(existingScanned.scan_status || '').toLowerCase() === 'expired';
+          const targetQueueStatus = isScannedExpired ? 'expired' : 'already_scanned';
+          console.log(`⚡ [${workerId}] Link "${cluster.jobUrl}" is already in scanned_jobs (ID: ${existingScanned.id}, status: ${existingScanned.scan_status || 'completed'}). Updating batch_job_queue status to "${targetQueueStatus}".`);
           const urlsToClaim = Array.from(cluster.rawUrls?.size ? cluster.rawUrls : [cluster.jobUrl]);
           for (const u of urlsToClaim) {
             await queueDbRequest('batch_job_queue', {
@@ -1769,9 +1773,9 @@ export async function runClusterBatchRunner({
               query: `?job_url=eq.${encodeURIComponent(u)}&status=in.(pending,queued,processing)`,
               prefer: 'return=minimal',
               body: {
-                status: 'already_scanned',
-                scanned_job_id: checkScanned[0].id,
-                screenshot_path: checkScanned[0].screenshot_path || null,
+                status: targetQueueStatus,
+                scanned_job_id: existingScanned.id,
+                screenshot_path: existingScanned.screenshot_path || null,
                 worker_id: null,
                 locked_at: null,
                 updated_at: new Date().toISOString(),

@@ -84,26 +84,69 @@ export function sanitizeForFileName(text = '', maxLength = 30) {
 }
 
 /**
- * Resolves the EXACT resume file name as specified in the candidate's authentic
- * record / file source (CRM AWS S3 URL, profile resume_filename, or local file).
- * Strictly preserves the exact original filename for every application in Stage 3.
+ * Normalizes a raw S3/CRM resume filename into the strict generic format:
+ *   resume_<clientname>_<targetrole>.pdf
+ *
+ * Strips any prefix before "resume_" (e.g. "AWL-34133-08102026-0625-") and any
+ * trailing numeric/version/punctuation suffixes after the target role
+ * (e.g. "-1", "-1-2-", "_v2", "(1)").
+ *
+ * @param {string} rawFilename
+ * @param {object} [profile={}]
+ * @returns {string}
+ */
+export function formatNormalizedResumeFileName(rawFilename = '', profile = {}) {
+  const clean = String(rawFilename || '').trim();
+  const extMatch = clean.match(/\.(pdf|docx?)$/i);
+  const ext = extMatch ? extMatch[0].toLowerCase() : '.pdf';
+  const base = clean.replace(/\.(pdf|docx?)$/i, '');
+
+  const resumeIdx = base.search(/resume_/i);
+  if (resumeIdx >= 0) {
+    const afterResume = base.slice(resumeIdx + 'resume_'.length);
+    if (afterResume && !/^(?:v?\d+|\(\d+\))$/i.test(afterResume)) {
+      let stripped = `resume_${afterResume}`;
+      // Strip trailing numeric/version/copy/punctuation suffixes after target role (e.g. -1, -1-2, _2, (1), _v2, -copy, -final)
+      let prev;
+      do {
+        prev = stripped;
+        stripped = stripped.replace(/(?:[-_\s]+(?:v?\d+|\(\d+\)|copy|final|edited|updated|new)|[-_\s]+|\(\d+\))+$/i, '');
+      } while (stripped !== prev && stripped.length > 'resume_'.length);
+      if (stripped.length > 'resume_'.length) {
+        return `${stripped}${ext}`;
+      }
+    }
+  }
+
+  // Fallback: build resume_<clientname>_<targetrole> from profile if available
+  const first = sanitizeForFileName(profile?.personal?.first_name || profile?.first_name || '').toLowerCase();
+  const last = sanitizeForFileName(profile?.personal?.last_name || profile?.last_name || '').toLowerCase();
+  const clientSlug = [first, last].filter(Boolean).join('-');
+  const rawRole = profile?.target_role
+    || (Array.isArray(profile?.job_role_preferences) ? profile.job_role_preferences[0] : '')
+    || profile?._dbClient?.job_role_preferences?.[0]
+    || profile?.experience?.current_title
+    || '';
+  const roleSlug = sanitizeForFileName(rawRole).toLowerCase().replace(/_+/g, '-');
+
+  if (clientSlug && roleSlug) {
+    return `resume_${clientSlug}_${roleSlug}${ext}`;
+  }
+  if (clientSlug) {
+    return `resume_${clientSlug}${ext}`;
+  }
+  return clean || `resume${ext}`;
+}
+
+/**
+ * Resolves the normalized resume file name (`resume_<clientname>_<target_role>.pdf`)
+ * from the candidate's CRM AWS S3 URL, profile resume_filename, or local file.
  *
  * @param {object} profile - Candidate profile
  * @param {string} [absPath=''] - Local disk path if available
- * @returns {string} The exact authentic resume file name
+ * @returns {string} The formatted resume file name
  */
 export function getExactResumeFileName(profile = {}, absPath = '') {
-  // 1. Explicit resume_filename / resume_name on profile or task
-  if (profile?._resumeFileName && typeof profile._resumeFileName === 'string') {
-    return profile._resumeFileName.trim();
-  }
-  if (profile?.resume_filename && typeof profile.resume_filename === 'string') {
-    return profile.resume_filename.trim();
-  }
-  if (profile?.resume_name && typeof profile.resume_name === 'string') {
-    return profile.resume_name.trim();
-  }
-
   // Helper to extract clean filename from URL or path
   const extractName = (urlOrPath) => {
     if (!urlOrPath || typeof urlOrPath !== 'string') return '';
@@ -118,7 +161,14 @@ export function getExactResumeFileName(profile = {}, absPath = '') {
     return '';
   };
 
-  // 2. High priority: Authentic CRM S3 filename from raw_profile_json (Apply Wizz CRM)
+  // 1. Explicit resume_filename / resume_name if it already contains "resume_"
+  for (const explicit of [profile?._resumeFileName, profile?.resume_filename, profile?.resume_name]) {
+    if (explicit && typeof explicit === 'string' && /resume_/i.test(explicit)) {
+      return formatNormalizedResumeFileName(explicit.trim(), profile);
+    }
+  }
+
+  // 2. High priority: Authentic CRM S3 filename from raw_profile_json / _applyWizzClientContext (Apply Wizz CRM)
   const crmUrls = [
     profile?._dbClient?.raw_profile_json?.additional_information?.resume_url,
     profile?._dbClient?.raw_profile_json?.additional_information?.resume_path,
@@ -133,7 +183,7 @@ export function getExactResumeFileName(profile = {}, absPath = '') {
   for (const raw of crmUrls) {
     const fn = extractName(raw);
     if (fn && !/^[a-f0-9-]{36}\.pdf$/i.test(fn)) {
-      return fn;
+      return formatNormalizedResumeFileName(fn, profile);
     }
   }
 
@@ -149,24 +199,31 @@ export function getExactResumeFileName(profile = {}, absPath = '') {
   for (const raw of directUrls) {
     const fn = extractName(raw);
     if (fn && !/^[a-f0-9-]{36}\.pdf$/i.test(fn)) {
-      if (fn.includes('-resume_') || fn.includes('_resume') || !/^AWL-\d+\.pdf$/i.test(fn)) {
-        return fn;
+      if (/resume_/i.test(fn) || fn.includes('_resume') || !/^AWL-\d+\.pdf$/i.test(fn)) {
+        return formatNormalizedResumeFileName(fn, profile);
       }
     }
   }
 
-  // 4. Any direct URL filename
+  // 4. Explicit fallback if present without resume_
+  for (const explicit of [profile?._resumeFileName, profile?.resume_filename, profile?.resume_name]) {
+    if (explicit && typeof explicit === 'string' && explicit.trim()) {
+      return formatNormalizedResumeFileName(explicit.trim(), profile);
+    }
+  }
+
+  // 5. Any direct URL filename
   for (const raw of directUrls) {
     const fn = extractName(raw);
-    if (fn) return fn;
+    if (fn) return formatNormalizedResumeFileName(fn, profile);
   }
 
-  // 5. Disk file basename
+  // 6. Disk file basename
   if (absPath) {
-    return basename(absPath);
+    return formatNormalizedResumeFileName(basename(absPath), profile);
   }
 
-  return 'resume.pdf';
+  return formatNormalizedResumeFileName('resume.pdf', profile);
 }
 
 /**

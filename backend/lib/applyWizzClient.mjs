@@ -724,7 +724,7 @@ export function mapApplyWizzToProfile(client = {}, info = {}) {
       location: info.location || (client.location_preferences || [])[0] || '',
       from_date: info.from_date || '',
       to_date: info.to_date || '',
-      currently_working: typeof info.currently_working === 'boolean' ? info.currently_working : (info.to_date ? false : true),
+      currently_working: typeof info.currently_working === 'boolean' ? info.currently_working : false,
       years: info.experience != null && info.experience !== '' ? String(info.experience) : '',
     },
     education: (() => {

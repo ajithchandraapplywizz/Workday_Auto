@@ -114,7 +114,7 @@ test('DEMO APPLICATION: End-to-end Workday candidate resume naming', () => {
   assert.equal(outputName, 'Resume_Ravi_Teja_Vadla_Senior_Lead_Business_Execution.pdf');
 });
 
-test('getExactResumeFileName: preserves the exact authentic resume filename for Stage 3 submissions', () => {
+test('getExactResumeFileName: normalizes resume filename to resume_<clientname>_<target_role>.pdf', () => {
   // 1. From CRM S3 URL in raw_profile_json
   const profileWithCrm = {
     applywizz_id: 'AWL-35049',
@@ -128,17 +128,27 @@ test('getExactResumeFileName: preserves the exact authentic resume filename for 
   };
   assert.equal(
     getExactResumeFileName(profileWithCrm, 'data/client-resumes/AWL-35049.pdf'),
-    'AWL-35049-17112026-1514-resume_manisha-medasani_fa.pdf'
+    'resume_manisha-medasani_fa.pdf'
   );
 
-  // 2. From direct client resume_url
+  // 2. From direct client resume_url with trailing numerics/punctuation stripped
   const profileWithDirectUrl = {
     applywizz_id: 'AWL-46680',
     resume_url: 'https://applywizz-prod-v2.s3.us-east-2.amazonaws.com/CRM/AWL-46680-17112026-1024-resume_vyshnavi-n_se-1-2-.pdf',
   };
   assert.equal(
     getExactResumeFileName(profileWithDirectUrl, 'resumes/AWL-46680.pdf'),
-    'AWL-46680-17112026-1024-resume_vyshnavi-n_se-1-2-.pdf'
+    'resume_vyshnavi-n_se.pdf'
+  );
+
+  // 2b. Exact user example: AWL-34133
+  const profileNaga = {
+    applywizz_id: 'AWL-34133',
+    resume_url: 'https://applywizz-prod.s3.us-east-2.amazonaws.com/CRM/AWL-34133-08102026-0625-resume_naga-dheeraj-sudanagunta_aiml-1.pdf',
+  };
+  assert.equal(
+    getExactResumeFileName(profileNaga, 'resumes/AWL-34133.pdf'),
+    'resume_naga-dheeraj-sudanagunta_aiml.pdf'
   );
 
   // 3. Explicit resume_filename override

@@ -520,7 +520,7 @@ export async function isWorkdayWizardVisible(page) {
     );
     if (!activeStep) return false;
     const t = (activeStep.textContent || '').trim();
-    return /^(my\s*information|my\s*experience|application\s*questions|voluntary\s*disclosures|self\s*identify|review)$/i.test(t);
+    return /^(autofill\s*with\s*resume|my\s*information|my\s*experience|application\s*questions|voluntary\s*disclosures|self\s*identify|review)$/i.test(t);
   }).catch(() => false);
 
   if (Boolean(hasAuthenticatedActiveStep)) return true;
@@ -533,7 +533,7 @@ export async function isWorkdayWizardVisible(page) {
   // Must verify genuine wizard elements (Save and Continue or legalName), never bare inputs
   const isApplyPath = /\/apply|\/job-apply|\/application/i.test(url);
   if (isApplyPath && !isAuth) {
-    const hasWizardInput = await page.$('input[data-automation-id="legalNameSection_firstName"], button[data-automation-id="pageFooterNextButton"], button[data-automation-id="bottom-navigation-next-button"], div[data-automation-id="file-upload-drop-zone"]').catch(() => null);
+    const hasWizardInput = await page.$('input[data-automation-id="legalNameSection_firstName"], button[data-automation-id="pageFooterNextButton"], button[data-automation-id="bottom-navigation-next-button"], div[data-automation-id="file-upload-drop-zone"], input[data-automation-id="file-upload-input-ref"], button:has-text("Select files"), button:has-text("Continue")').catch(() => null);
     if (hasWizardInput && await hasWizardInput.isVisible().catch(() => false)) return true;
   }
 
@@ -641,27 +641,45 @@ export async function ensureWorkdayApplicationWizard(page, { mode = 'signin', pr
     return { entered: true, method: 'continue-application-retry' };
   }
 
-  // Mandatory Refresh Fallback: If fields/wizard not displaying post-navigation/login, reload page once to trigger Workday client hydration
+  // Wait patiently for Workday DOM text/inputs to hydrate before ever touching header Sign In or reloading
   if (!await isWorkdayWizardVisible(page)) {
-    const utilityBtn = await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null);
+    try {
+      const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+      await waitForWorkdayFormRender(page, { timeoutMs: 20000, triggerHydration: false });
+    } catch {}
+    if (await isWorkdayWizardVisible(page)) {
+      return { entered: true, method: 'post-wait-wizard' };
+    }
+    if (await page.$('input[data-automation-id="password"], input[type="password"]')) {
+      return { entered: false, requiresAuth: true, method: 'post-wait-auth' };
+    }
+
+    // Only click Header "Sign In" if we are NOT already on an /apply/ URL
+    const isApplyUrl = /\/apply/i.test(page.url());
+    const utilityBtn = !isApplyUrl
+      ? await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null)
+      : null;
     if (utilityBtn && await utilityBtn.isVisible().catch(() => false)) {
       console.log('   🔓 [ensureWorkdayApplicationWizard] Header "Sign In" button present — opening authentication modal...');
-      await utilityBtn.click({ force: true }).catch(() => {});
+      await utilityBtn.click({ timeout: 4000 }).catch(() => utilityBtn.click({ force: true, timeout: 4000 })).catch(() => {});
       await page.waitForTimeout(2000).catch(() => {});
       if (await page.$('input[data-automation-id="password"], input[type="password"]')) {
         return { entered: false, requiresAuth: true, method: 'utility-signin' };
       }
     }
 
-    console.log('   🔄 [ensureWorkdayApplicationWizard] Wizard fields not displaying — refreshing page to trigger Workday client hydration...');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-    await page.waitForTimeout(3000).catch(() => {});
-    if (await isWorkdayWizardVisible(page)) {
-      return { entered: true, method: 'post-refresh-wizard' };
-    }
-    const postRefreshContinued = await clickContinueApplicationIfPresent(page);
-    if (postRefreshContinued && await isWorkdayWizardVisible(page)) {
-      return { entered: true, method: 'post-refresh-continue' };
+    const bodyLen = await page.evaluate(() => (document.body?.innerText || '').trim().length).catch(() => 0);
+    if (bodyLen < 120) {
+      console.log('   🔄 [ensureWorkdayApplicationWizard] Page still blank after wait — refreshing page once...');
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      await page.waitForTimeout(3000).catch(() => {});
+      if (await isWorkdayWizardVisible(page)) {
+        return { entered: true, method: 'post-refresh-wizard' };
+      }
+      const postRefreshContinued = await clickContinueApplicationIfPresent(page);
+      if (postRefreshContinued && await isWorkdayWizardVisible(page)) {
+        return { entered: true, method: 'post-refresh-continue' };
+      }
     }
   }
 
@@ -970,6 +988,27 @@ export async function clickGatewayCreateAccount(page) {
     await page.waitForTimeout(1500).catch(() => {});
   }
 
+  // Fast direct locator path for Workday's canonical Create Account link/tab
+  try {
+    const directCreateLink = page.locator('[data-automation-id="createAccountLink"]:visible, [data-automation-id="createAccountTab"]:visible').first();
+    if (await directCreateLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+      gatewayLog('   Clicking canonical [data-automation-id="createAccountLink"]...');
+      await directCreateLink.scrollIntoViewIfNeeded().catch(() => {});
+      await directCreateLink.click({ timeout: 4000 }).catch(() => directCreateLink.evaluate(e => e.click()));
+      try {
+        await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible', { timeout: 6000 });
+        return true;
+      } catch {
+        // Fallback: click via DOM evaluate in case Playwright click hit an inner span or was intercepted
+        await directCreateLink.evaluate(e => e.click()).catch(() => {});
+        await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible', { timeout: 4000 }).catch(() => {});
+        if (await page.$('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible')) {
+          return true;
+        }
+      }
+    }
+  } catch {}
+
   const buttons = await page.$$([
     '[role="dialog"] [data-automation-id="createAccountLink"]',
     '[role="dialog"] [data-automation-id="createAccountTab"]',
@@ -988,13 +1027,18 @@ export async function clickGatewayCreateAccount(page) {
     const autoId = await btn.getAttribute('data-automation-id').catch(() => '');
     const type = await btn.getAttribute('type').catch(() => '');
 
-    if (autoId === 'createAccountSubmitButton' || type === 'submit') continue;
+    if (autoId === 'createAccountSubmitButton' || autoId === 'signInSubmitButton') continue;
+    if (type === 'submit' && autoId !== 'createAccountLink' && autoId !== 'createAccountTab') continue;
     if (await isInNavOrHeader(btn)) continue;
 
     gatewayLog('   Clicking gateway "Create Account" button (not nav bar)...');
     await btn.scrollIntoViewIfNeeded().catch(() => {});
-    await btn.click({ force: true }).catch(() => btn.evaluate(e => e.click()));
-    await page.waitForTimeout(1500).catch(() => {});
+    await btn.click({ timeout: 4000 }).catch(() => btn.click({ force: true, timeout: 4000 })).catch(() => btn.evaluate(e => e.click()));
+    try {
+      await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible', { timeout: 5000 });
+    } catch {
+      await page.waitForTimeout(1500).catch(() => {});
+    }
     return true;
   }
 
@@ -1303,10 +1347,32 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         }
       }
 
-      await applyBtn.click({ force: true }).catch(() => applyBtn.evaluate(el => el.click()));
-      await page.waitForTimeout(2000).catch(() => {});
+      const { humanClickElement } = await import('./workday.mjs');
+      await humanClickElement(page, applyBtn, { timeout: 5000 });
+      await page.waitForTimeout(1200).catch(() => {});
 
-      // Always choose "Apply Manually" to ensure all form fields are freshly scanned and populated
+      // Prefer "Autofill with Resume" for Stage 3 submissions when candidate has a resume
+      // (unless explicitly disabled or in Stage 1 scan-only mode).
+      const preferAutofillWithResume = Boolean(
+        profile?._useAutofillWithResume === true
+        || String(process.env.WORKDAY_AUTOFILL_RESUME || '').toLowerCase() === 'true'
+        || (
+          profile?._isScanOnly !== true
+          && profile?._useAutofillWithResume !== false
+          && (profile?._resumePath || profile?._resumeUrl || profile?.resume_url)
+        )
+      );
+
+      const autofillSelectors = [
+        '[data-automation-id="autofillWithResume"]',
+        'a[data-automation-id="autofillWithResume"]',
+        'button[data-automation-id="autofillWithResume"]',
+        'a:has-text("Autofill with Resume")',
+        'button:has-text("Autofill with Resume")',
+        'a[href*="autofillWithResume"]',
+      ];
+
+      // Choose "Apply Manually" by default (or "Autofill with Resume" when enabled)
       const manualApplySelectors = [
         '[data-automation-id="applyManually"]',
         'a[data-automation-id="applyManually"]',
@@ -1317,27 +1383,31 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         'span:has-text("Apply Manually")',
         'div:has-text("Apply Manually")',
       ];
+      const primarySelectors = preferAutofillWithResume
+        ? [...autofillSelectors, ...manualApplySelectors]
+        : manualApplySelectors;
 
       let optionClicked = false;
-      console.log(`   Selecting "Apply Manually" for client "${clientAwlId || 'candidate'}"...`);
+      console.log(`   Selecting "${preferAutofillWithResume ? 'Autofill with Resume' : 'Apply Manually'}" for client "${clientAwlId || 'candidate'}"...`);
 
       if (!optionClicked) {
-        console.log('   Waiting for "Apply Manually" popup option...');
+        console.log(`   Waiting for "${preferAutofillWithResume ? 'Autofill with Resume' : 'Apply Manually'}" popup option...`);
         for (let attempt = 0; attempt < 12; attempt++) {
           // If direct transition to auth or wizard occurred without popup
           if (page.url().includes('/login') || page.url().includes('/apply') || await isWorkdayWizardVisible(page)) {
             optionClicked = true;
             break;
           }
-          for (const sel of manualApplySelectors) {
+          for (const sel of primarySelectors) {
             try {
               const opt = await page.$(sel);
               if (opt && await opt.isVisible().catch(() => false)) {
                 const optText = (await opt.textContent().catch(() => '')).trim();
                 console.log(`   Selecting Workday apply option: "${optText || 'Apply Manually'}"...`);
-                await opt.click({ force: true }).catch(() => opt.evaluate(el => el.click()));
+                const { humanClickElement } = await import('./workday.mjs');
+                await humanClickElement(page, opt, { timeout: 5000 });
                 optionClicked = true;
-                await page.waitForTimeout(1500).catch(() => {});
+                await page.waitForTimeout(1000).catch(() => {});
                 break;
               }
             } catch {}

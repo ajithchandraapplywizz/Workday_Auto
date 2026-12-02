@@ -141,9 +141,23 @@ export async function fillSelectVerified(page, field, answer, ctx = {}) {
     return failResult(field, 'select_trigger_not_found', { recoverable: true, step: 'locate_trigger' });
   }
 
+  // Pre-check: if the dropdown already displays the target answer in the DOM, do not click or disturb it
+  const currentTriggerText = ((await trigger.innerText().catch(() => '')) || (await trigger.textContent().catch(() => '')) || '').replace(/\s+/g, ' ').trim();
+  const targetStr = String(answer || '').replace(/\s+/g, ' ').trim();
+  if (currentTriggerText && targetStr && !/^select\s*one$/i.test(currentTriggerText) && currentTriggerText.toLowerCase() === targetStr.toLowerCase()) {
+    return {
+      ok: true,
+      questionId: field.questionId || null,
+      requested: answer,
+      actual: currentTriggerText,
+      matched: true,
+      attempts: 0,
+    };
+  }
+
   // Step 1: Open trigger & wait for listbox portal
   await trigger.scrollIntoViewIfNeeded().catch(() => {});
-  await trigger.click({ force: true }).catch(() => {});
+  await trigger.click({ timeout: 3000 }).catch(() => trigger.click({ force: true, timeout: 3000 })).catch(() => {});
   
   const listboxOpened = await page.waitForSelector(LISTBOX_SELECTOR, { timeout: 2500, state: 'visible' }).catch(() => null);
   if (!listboxOpened) {

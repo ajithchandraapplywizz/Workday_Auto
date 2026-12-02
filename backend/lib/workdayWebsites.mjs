@@ -118,6 +118,57 @@ async function deleteWebsites1Row(page) {
 }
 
 /**
+ * Delete extra or resume-scraped hyperlink rows inside Websites section so
+ * unwanted PDF hyperlinks never pollute or block Save and Continue.
+ * @param {import('playwright').Page} page
+ * @param {{ keepFirst?: boolean }} [opts]
+ */
+async function deleteScrapedWebsiteRows(page, { keepFirst = false } = {}) {
+  let deleted = 0;
+  for (let pass = 0; pass < 10; pass++) {
+    const clicked = await page.evaluate((keepOne) => {
+      let websitesSection = document.querySelector('[data-automation-id*="websitesSection"], [data-automation-id*="websiteSection"]');
+      if (!websitesSection) {
+        for (const h of document.querySelectorAll('h1,h2,h3,h4,legend,[data-automation-id*="title"],[data-automation-id*="heading"]')) {
+          const t = (h.textContent || '').replace(/\s+/g, ' ').trim();
+          if (/^websites$/i.test(t)) {
+            websitesSection = h.closest('[data-automation-id*="section"], [data-automation-id*="Section"], [data-automation-id*="panel"], fieldset, [role="group"]')
+              || h.parentElement?.parentElement;
+            break;
+          }
+        }
+      }
+      if (!websitesSection) return false;
+
+      const deleteButtons = Array.from(websitesSection.querySelectorAll(
+        'button[data-automation-id*="delete" i], button[data-automation-id*="remove" i], button[aria-label*="delete" i], button[aria-label*="remove" i], [data-automation-id="panel-set-delete-button"], button'
+      )).filter((btn) => {
+        if (!(btn.offsetParent !== null || btn.getClientRects().length > 0)) return false;
+        const txt = (btn.textContent || '').trim().toLowerCase();
+        const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
+        const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
+        return /delete|remove|trash/i.test(auto) || /delete|remove/i.test(aria) || /^(delete|remove)$/i.test(txt);
+      });
+
+      if (deleteButtons.length === 0) return false;
+      if (keepOne && deleteButtons.length <= 1) return false;
+      const targetBtn = deleteButtons[deleteButtons.length - 1];
+      targetBtn.scrollIntoView?.({ block: 'center' });
+      targetBtn.click();
+      return true;
+    }, keepFirst).catch(() => false);
+
+    if (!clicked) break;
+    deleted++;
+    await page.waitForTimeout(350);
+  }
+  if (deleted > 0) {
+    console.log(`    🗑️  Removed ${deleted} scraped/extra Website hyperlink row(s)`);
+  }
+  return deleted;
+}
+
+/**
  * Handle Websites on My Experience — fill one URL, or leave the row alone unless
  * it blocks the step.
  * @param {import('playwright').Page} page
@@ -127,7 +178,13 @@ async function deleteWebsites1Row(page) {
  * @returns {Promise<boolean>}
  */
 export async function handleWebsitesSection(page, profile = {}, options = {}) {
-  console.log('\n  ▶ WEBSITES — fill URL only when required (no Add another)');
+  console.log('\n  ▶ WEBSITES — strip resume hyperlinks & fill URL only when required (no Add another)');
+
+  const fillOptional = profile?._fillOptionalFields === true;
+  const force = options?.force === true;
+
+  // Always delete extra Websites 2..N rows (e.g. hyperlinks scraped by Autofill with Resume)
+  await deleteScrapedWebsiteRows(page, { keepFirst: fillOptional });
 
   const url = getWebsiteUrl(profile);
   const field = await findWebsitesUrlInput(page);
@@ -139,21 +196,28 @@ export async function handleWebsitesSection(page, profile = {}, options = {}) {
 
   const current = norm(await field.locator.inputValue().catch(() => field.value));
 
-  // Required-only mode: never paste a URL into an optional Websites row; only
-  // clear empty rows so they cannot block Save and Continue.
-  const fillOptional = profile?._fillOptionalFields === true;
-  const force = options?.force === true;
+  // Required-only mode: never keep optional/scraped Websites rows (resume hyperlinks)
+  // so resume hyperlinks never pollute or block Save and Continue.
   if (!fillOptional) {
-    if (!current) {
-      if (!field.blocking && !force) {
-        console.log('    ⏭️  Websites optional and empty — left untouched (no Add, no Delete)');
-        return false;
-      }
+    if (!field.blocking && !force && !current) {
+      console.log('    ⏭️  Websites optional and empty — left untouched (no Add, no Delete)');
+      return false;
+    }
+    if (!field.blocking && current) {
       const deleted = await deleteWebsites1Row(page);
       if (deleted) {
-        console.log('    🗑️  Deleted empty Websites 1 (row was blocking Save and Continue)');
+        console.log('    🗑️  Deleted scraped/optional Websites 1 row (avoids resume hyperlinks & Save blockers)');
         return true;
       }
+    }
+    if (!current || current !== url) {
+      const deleted = await deleteWebsites1Row(page);
+      if (deleted) {
+        console.log('    🗑️  Deleted scraped/empty Websites 1 row (avoids resume hyperlinks & Save blockers)');
+        return true;
+      }
+    }
+    if (!current) {
       console.log('    ⏭️  Websites empty and blocking — Delete button not found');
       return false;
     }

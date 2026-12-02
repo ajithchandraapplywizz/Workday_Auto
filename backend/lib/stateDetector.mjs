@@ -110,10 +110,12 @@ export async function waitForWorkdayFormRender(page, { timeoutMs = 35000, trigge
 
     const elapsed = Date.now() - startTime;
 
-    // Fallback: If page shell/stepper is mounted but inner form remains completely blank after 12s, reload page once to trigger hydration
-    if (triggerHydration && !hasAttemptedReload && elapsed > 12000 && (status.hasStepper || status.hasSpinner) && typeof page.reload === 'function') {
+    // Last-resort fallback: Wait up to ~26s for DOM text/inputs to hydrate naturally;
+    // only reload if the page shell/spinner is still completely blank near the end of the wait.
+    const reloadThresholdMs = Math.max(timeoutMs - 4000, 26000);
+    if (triggerHydration && !hasAttemptedReload && elapsed > reloadThresholdMs && (status.hasStepper || status.hasSpinner) && status.bodyLen < 120 && typeof page.reload === 'function') {
       hasAttemptedReload = true;
-      console.log('   🔄 [WorkdayHydration] Page shell mounted but form content blank after 12s — reloading page to trigger hydration...');
+      console.log(`   🔄 [WorkdayHydration] Form content still blank after ${Math.round(elapsed / 1000)}s — reloading page once as last resort...`);
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
       await page.waitForTimeout(2000).catch(() => {});
       continue;

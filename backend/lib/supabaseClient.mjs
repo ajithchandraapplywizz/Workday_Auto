@@ -3038,6 +3038,7 @@ export async function recordJobDistributions({
   screenshotPath = null,
   status = 'distributed',
   clients = [],
+  allowDeletedRestore = false,
 } = {}) {
   if (!isSupabaseConfigured() || !jobUrl) return false;
   try {
@@ -3318,13 +3319,45 @@ export async function recordJobDistributions({
     }
     const dedupedRows = Array.from(uniqueRowMap.values());
 
-    if (dedupedRows.length === 0) return false;
+    // Respect manual deletions: skip any (applywizz_id, normalized_job_url) recorded in deleted_job_distributions
+    // unless explicitly instructed to restore (allowDeletedRestore === true).
+    let finalRows = dedupedRows;
+    if (!allowDeletedRestore && dedupedRows.length > 0) {
+      try {
+        const normDistUrl = (() => {
+          try {
+            const p = new URL(cleanUrl);
+            return (p.host + p.pathname).toLowerCase().replace(/\/+$/, '').replace(/\/apply$/, '');
+          } catch {
+            return cleanUrl.toLowerCase().trim();
+          }
+        })();
+        const deletedRows = await request('deleted_job_distributions', {
+          query: `?normalized_job_url=eq.${encode(normDistUrl)}&select=applywizz_id`,
+        }).catch(() => []);
+        if (Array.isArray(deletedRows) && deletedRows.length > 0) {
+          const deletedAwlSet = new Set(
+            deletedRows.map((d) => String(d.applywizz_id || '').trim().toUpperCase()).filter(Boolean)
+          );
+          const beforeLen = finalRows.length;
+          finalRows = finalRows.filter((r) => !deletedAwlSet.has(String(r.applywizz_id || '').trim().toUpperCase()));
+          const skippedDeleted = beforeLen - finalRows.length;
+          if (skippedDeleted > 0) {
+            console.log(`   ⏭️ [job_distributions] Respecting manual deletion: skipped ${skippedDeleted} deleted candidate(s) for ${cleanUrl}`);
+          }
+        }
+      } catch {
+        // Ignore if deleted_job_distributions table has not been migrated yet
+      }
+    }
+
+    if (finalRows.length === 0) return false;
 
     // Batch upsert into job_distributions in chunks of 50
     const CHUNK_SIZE = 50;
     let totalIngested = 0;
-    for (let i = 0; i < dedupedRows.length; i += CHUNK_SIZE) {
-      const rawChunk = dedupedRows.slice(i, i + CHUNK_SIZE);
+    for (let i = 0; i < finalRows.length; i += CHUNK_SIZE) {
+      const rawChunk = finalRows.slice(i, i + CHUNK_SIZE);
       const chunk = rawChunk.map(sanitizeJobDistributionRow);
       try {
         await request('job_distributions', {
@@ -3548,9 +3581,9 @@ export async function recordFailedJob({
 export async function syncQueueWithScannedAndFailedJobs() {
   if (!isSupabaseConfigured()) return { scanned: 0, failed: 0 };
   try {
-    const sj = await request('scanned_jobs', { query: '?select=id,job_url,screenshot_path&scan_status=eq.completed&limit=5000' });
+    const sj = await request('scanned_jobs', { query: '?select=id,job_url,screenshot_path,scan_status&limit=5000' });
     const fj = await request('failed_jobs', { query: '?select=id,job_url,failure_reason,failed_at_step,screenshot_path&limit=5000' });
-    const bq = await request('batch_job_queue', { query: '?select=id,job_url,status&limit=5000' });
+    const bq = await request('batch_job_queue', { query: '?select=id,job_url,status,screenshot_path&limit=5000' });
 
     if (!Array.isArray(bq) || bq.length === 0) return { scanned: 0, failed: 0 };
 
@@ -3564,10 +3597,16 @@ export async function syncQueueWithScannedAndFailedJobs() {
     }
 
     const scannedMap = new Map();
+    const scannedExpiredMap = new Map();
     for (const r of (sj || [])) {
       if (r.job_url) {
         const k = normUrl(r.job_url);
-        if (!scannedMap.has(k) || r.screenshot_path) scannedMap.set(k, r);
+        const st = String(r.scan_status || '').toLowerCase();
+        if (st === 'expired') {
+          if (!scannedExpiredMap.has(k) || r.screenshot_path) scannedExpiredMap.set(k, r);
+        } else if (st !== 'failed') {
+          if (!scannedMap.has(k) || r.screenshot_path) scannedMap.set(k, r);
+        }
       }
     }
 
@@ -3586,6 +3625,7 @@ export async function syncQueueWithScannedAndFailedJobs() {
       const rawUrl = String(row.job_url || '').trim();
       const normKey = normUrl(rawUrl);
       const matchedSj = scannedMap.get(normKey);
+      const matchedSjExpired = scannedExpiredMap.get(normKey);
       const matchedFj = failedMap.get(normKey);
 
       if (matchedSj && row.status !== 'reached_review' && row.status !== 'already_reached_review' && row.status !== 'already_scanned' && row.status !== 'scanned' && row.status !== 'submitted') {
@@ -3596,13 +3636,28 @@ export async function syncQueueWithScannedAndFailedJobs() {
           body: {
             status: 'already_scanned',
             scanned_job_id: matchedSj.id || null,
-            screenshot_path: matchedSj.screenshot_path || null,
+            screenshot_path: matchedSj.screenshot_path || row.screenshot_path || null,
             worker_id: null,
             locked_at: null,
             updated_at: new Date().toISOString(),
           },
         }).catch(() => { });
         markedScanned++;
+      } else if (matchedSjExpired && !matchedSj && row.status !== 'expired' && row.status !== 'already_expired' && row.status !== 'submitted') {
+        await request('batch_job_queue', {
+          method: 'PATCH',
+          query: `?id=eq.${row.id}`,
+          prefer: 'return=minimal',
+          body: {
+            status: 'expired',
+            scanned_job_id: matchedSjExpired.id || null,
+            screenshot_path: matchedSjExpired.screenshot_path || row.screenshot_path || null,
+            worker_id: null,
+            locked_at: null,
+            updated_at: new Date().toISOString(),
+          },
+        }).catch(() => { });
+        markedFailed++;
       } else if (matchedFj && !matchedSj && row.status !== 'failed' && row.status !== 'already_expired' && row.status !== 'expired' && row.status !== 'submitted') {
         const text = String(matchedFj.failure_reason || '') + ' ' + String(matchedFj.failed_at_step || '');
         const isBrowserCloseError = /(?:browser|context|target).*closed/i.test(text) && !/link\s*expired|job\s*expired/i.test(text);
@@ -3631,7 +3686,7 @@ export async function syncQueueWithScannedAndFailedJobs() {
     await reapExpiredBatchQueueLeases(15).catch(() => {});
 
     if (markedScanned > 0 || markedFailed > 0) {
-      console.log(`⚡ [queue_sync] Dynamically synchronized batch_job_queue: ${markedScanned} marked reached_review (with screenshots), ${markedFailed} marked failed.`);
+      console.log(`⚡ [queue_sync] Dynamically synchronized batch_job_queue: ${markedScanned} marked already_scanned, ${markedFailed} marked expired.`);
     }
     return { scanned: markedScanned, failed: markedFailed };
   } catch (err) {

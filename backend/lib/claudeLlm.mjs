@@ -345,20 +345,44 @@ export async function resolveUnknownWithLlm(questionText, field = {}, opts = {})
     }
   }
 
+  // Options-first zero-token deterministic match against client's own profile facts
+  if (options.length > 0) {
+    const profileFacts = [
+      profile.experience?.current_title,
+      profile.experience?.company,
+      profile.education?.degree,
+      profile.education?.university,
+      profile.education?.major,
+      profile.personal?.city,
+      profile.personal?.state,
+      profile.personal?.country,
+    ].map((v) => String(v || '').trim()).filter((v) => v.length >= 2);
+    for (const fact of profileFacts) {
+      const hit = localNearestOption(fact, options);
+      if (hit) {
+        inMemoryLlmCache.set(cacheKey, hit);
+        console.log(`    ⚡ [Options-First Profile Match] "${label.slice(0, 45)}" ← "${hit}" ($0.00 / 0 tokens)`);
+        return hit;
+      }
+    }
+  }
+
   const resumeText = profile._resumeText || profile.resume_text || '';
   const applicant = profile.personal || {};
 
   let relevantQaText = '';
-  try {
-    const { getMasterYamlQuestions } = await import('./masterYamlManager.mjs');
-    const qaQuestions = getMasterYamlQuestions();
-    const qaEntries = Object.entries(qaQuestions).slice(0, 15);
-    if (qaEntries.length > 0) {
-      relevantQaText = qaEntries
-        .map(([q, it]) => `- "${it.question || q}": "${it.sample_answer || it.answer || ''}"`)
-        .join('\n');
-    }
-  } catch {}
+  if (options.length === 0) {
+    try {
+      const { getMasterYamlQuestions } = await import('./masterYamlManager.mjs');
+      const qaQuestions = getMasterYamlQuestions();
+      const qaEntries = Object.entries(qaQuestions).slice(0, 3);
+      if (qaEntries.length > 0) {
+        relevantQaText = qaEntries
+          .map(([q, it]) => `- "${String(it.question || q).slice(0, 100)}": "${String(it.sample_answer || it.answer || '').slice(0, 100)}"`)
+          .join('\n');
+      }
+    } catch {}
+  }
 
   const system = `You are an automated application assistant resolving Workday job application questions based strictly on the applicant's resume and verified profile facts.
 
@@ -376,20 +400,23 @@ RULES:
 4. Do NOT invent dates, certifications, employers, or personal identity details.
 5. Never return prose explanations like "The candidate has not provided this". Return null instead.`;
 
-  const user = `Question: ${label}
-Field Type: ${fieldType} (Code ${typeCode}: ${typeDesc})
-${options.length > 0 ? `Available Options:\n- ${options.join('\n- ')}` : 'Field Type: Free-text input'}
+  // Strict 500-char cap on question text; lead with Field Type + Available Options for minimal tokens.
+  const promptOptions = options.length > 60 ? options.slice(0, 60) : options;
+  const condensedQuestion = label.length > 500 ? `${label.slice(0, 497)}...` : label;
+  const resumeExcerptLimit = options.length > 0 ? 600 : 1000;
+
+  const user = `${promptOptions.length > 0 ? `Field Type: ${fieldType} (Code ${typeCode}: ${typeDesc})\nAvailable Options:\n- ${promptOptions.join('\n- ')}\n\nQuestion: ${condensedQuestion}` : `Question: ${condensedQuestion}\nField Type: ${fieldType} (Code ${typeCode}: ${typeDesc})\nField Type: Free-text input`}
 
 Applicant Summary (Supabase Profile DB):
 ${JSON.stringify({
   title: profile.experience?.current_title,
   years: profile.experience?.years,
-  skills: (profile.skills || []).slice(0, 20),
+  skills: (profile.skills || []).slice(0, 15),
   education: profile.education,
 }, null, 2)}
 
 Resume Facts (Parsed Resume):
-${resumeText ? resumeText.slice(0, 3000) : '(No resume excerpt available)'}
+${resumeText ? resumeText.slice(0, resumeExcerptLimit) : '(No resume excerpt available)'}
 
 Universal Reference Knowledge (QA Bank & Master Template):
 ${relevantQaText || '(None)'}`;

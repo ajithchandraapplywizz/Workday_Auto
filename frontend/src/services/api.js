@@ -286,12 +286,6 @@ export async function fetchBatchQueue() {
       .eq('is_fully_answered', true)
       .neq('status', 'archived');
 
-    if (activeBatchUrls && activeBatchUrls.length > 0) {
-      query = query.in('job_url', activeBatchUrls);
-    } else {
-      return { success: true, queue: [] };
-    }
-
     const { data, error } = await query
       .order('created_at', { ascending: false })
       .limit(500);
@@ -1124,18 +1118,6 @@ export async function fetchApplicationsDynamic({
       return true;
     });
 
-    // Filter out older unsubmitted/review links: Only show ready_for_review / queued items for recently uploaded batch!
-    if (activeBatchUrls && activeBatchUrls.length > 0) {
-      list = list.filter((item) => {
-        // Submitted or failed items are historical records for the date filter
-        if (item.status === 'submitted' || item.status === 'failed' || item.status === 'already_applied') {
-          return true;
-        }
-        // Unsubmitted / ready_for_review / queued items must belong strictly to recently uploaded batch
-        return activeBatchUrls.includes(item.job_url?.trim());
-      });
-    }
-
     // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable
     if (bounds) {
       list = list.filter((item) => {
@@ -1271,12 +1253,11 @@ export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', 
       return st === 'failed' && matchesDay(a);
     }).length;
 
-    // 4. Queued: Strictly completely resolved applications with status ready_for_review / ready_to_review AND is_fully_answered === true
+    // 4. Queued: All active ready_for_review / ready_to_review applications with is_fully_answered === true
+    // (Do not hide existing ready_for_review rows when a newer pending batch is uploaded to batch_job_queue)
     const queued = allApps.filter((a) => {
       const st = (a.status || '').toLowerCase();
-      const isQ = (st === 'ready_for_review' || st === 'ready_to_review') && a.is_fully_answered === true;
-      const isRecentBatch = !activeBatchUrls?.length || activeBatchUrls.includes(a.job_url?.trim());
-      return isQ && isRecentBatch;
+      return (st === 'ready_for_review' || st === 'ready_to_review') && a.is_fully_answered === true;
     }).length;
 
     const skipped = allApps.filter((a) => (a.status || '').toLowerCase() === 'skipped').length;
@@ -3720,8 +3701,7 @@ export async function fetchClientApplications(applywizzId, { dateStr = '', timef
           } else if (rawStatus === 'applying' || rawStatus === 'in_flight') {
             if (!isToday && !matchesDate) continue;
           } else {
-            // ready_for_review / queued - strictly filter to recent batch
-            if (activeBatchUrls && activeBatchUrls.length > 0 && !activeBatchUrls.includes(d.job_url?.trim())) continue;
+            // ready_for_review / queued - include all active items
             if (!isToday && !matchesDate) continue;
           }
         }

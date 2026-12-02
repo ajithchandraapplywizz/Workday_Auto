@@ -125,6 +125,7 @@ async function run() {
       status: 'ready_for_review',
     }));
 
+    const allowDeletedRestore = process.argv.includes('--restore-deleted');
     const ok = await recordJobDistributions({
       scannedJobId: sj.id,
       leadApplywizzId: sj.applywizz_id,
@@ -137,6 +138,7 @@ async function run() {
       screenshotUrl: null,
       status: 'ready_for_review',
       clients: clientRows,
+      allowDeletedRestore,
     });
 
     if (ok) {

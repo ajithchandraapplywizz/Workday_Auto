@@ -291,7 +291,7 @@ export async function executeWorkerTask({
     return { status: 'skipped', error: 'Local execution blocked to protect Railway workers' };
   }
 
-  if (await isWorkerPoolStopRequested(workerId)) {
+  if (!options?.ignoreCloudStop && await isWorkerPoolStopRequested(workerId)) {
     console.log(`   🛑 [${workerId}] Stop requested! Aborting task execution.`);
     return { status: 'stopped', error: 'Stopped by user' };
   }
@@ -354,6 +354,7 @@ export async function executeWorkerTask({
     const profilePath = findFilePath('config/profile.yml');
     profile = await loadProfile(existsSync(profilePath) ? profilePath : null, { applywizzId });
     profile._applyWizzId = applywizzId;
+  if (options?.ignoreCloudStop) profile._ignoreCloudStop = true;
     profile._canonicalJobUrl = jobUrl;
     profile._jobUrl = jobUrl;
     profile._isScanOnly = isScanTask;
@@ -507,6 +508,7 @@ export async function executeWorkerTask({
     profile.resume_url = authenticResumeUrl;
   }
   profile._applyWizzId = applywizzId;
+  if (options?.ignoreCloudStop) profile._ignoreCloudStop = true;
   profile.applywizz_id = applywizzId;
   profile._applyWizzClientContext = candidateDbClient.raw_profile_json || { additional_information: rawInfo, client: rawClient };
 

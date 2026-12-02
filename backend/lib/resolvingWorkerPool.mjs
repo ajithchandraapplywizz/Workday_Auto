@@ -23,16 +23,28 @@ export const RESOLVER_WORKER_IDS = (PIPELINE_CONFIG.resolveWorkerIds || Array.fr
 
 /**
  * Universal Question Copying Policy:
- * USER RULE: ONLY TWO details are allowed to copy from lead blueprint to followers:
+ * USER RULE: ONLY 2 universal question types are allowed to copy from lead blueprint to followers:
  * 1. Race / Ethnicity (default Asian for all)
- * 2. Terms & Conditions / Agreements / Declarations
+ * 2. Terms & Conditions / Agreements / Consent / Privacy / Declarations
  *
- * ALL OTHER questions (Gender, Veteran, Disability, How did you hear about us,
- * Personal Identity, Contact details, Work Experience, Education, and custom questions)
- * are strictly RESTRICTED from copying and MUST resolve dynamically per candidate.
+ * ALL OTHER questions (including "How did you hear about us", "I currently work here",
+ * Work Experience, Education, Personal Identity, Contact details, Gender, Veteran,
+ * Disability, and custom questions) are strictly RESTRICTED from copying and MUST
+ * resolve dynamically per candidate from their own profile/5-tier resolution.
  */
 export function isAllowedUniversalLeadQuestion(text = '') {
   const t = String(text || '').trim();
+
+  // Strict restriction first: personal identity, contact, referral source, currently work here, experience, education, gender, disability, veteran must NEVER be copied
+  if (/how\s*did\s*you\s*hear|hear\s*about\s*us|where\s*did\s*you\s*hear|referral\s*source/i.test(t)) {
+    return false;
+  }
+  if (/currently\s*work\s*(here)?|current\s*role|current\s*job|\bname\b|\bphone\b|\bmobile\b|\bemail\b|\baddress\b|\bcity\b|\bstate\b|\bzip\b|\bpostal\b|\bexperience\b|\beducation\b|\bcompany\b|\bschool\b|\buniversity\b|\bdegree\b|\bmajor\b|field\s*of\s*study|\bsalary\b|\bcompensation\b|\bnotice\b|\brelocat/i.test(t)) {
+    return false;
+  }
+  if (/gender|sex\b|disability|veteran|military/i.test(t)) {
+    return false;
+  }
 
   // ALLOWED 1: Race / Ethnicity (default Asian for all)
   if (/race(\s*[\/\-]\s*ethnicity)?|^ethnicity$|ethnic\s*background/i.test(t) && !/hispanic|latino/i.test(t)) {
@@ -43,14 +55,6 @@ export function isAllowedUniversalLeadQuestion(text = '') {
   if (/terms|condition|certif|acknowledge|agree|consent|foregoing|privacy|policy|declaration|electronic\s*signature\s*consent/i.test(t)) {
     if (/first\s*name|last\s*name|full\s*name|type\s*your\s*name|signature\s*name/i.test(t)) return false;
     return true;
-  }
-
-  // Strict restriction: personal identity, contact, experience, education, gender, disability, veteran must NEVER be copied
-  if (/\bname\b|\bphone\b|\bmobile\b|\bemail\b|\baddress\b|\bcity\b|\bstate\b|\bzip\b|\bpostal\b|\bexperience\b|\beducation\b|\bcompany\b|\bschool\b|\buniversity\b|\bdegree\b|\bmajor\b|field\s*of\s*study|\bsalary\b|\bcompensation\b|\bnotice\b|\brelocat/i.test(t)) {
-    return false;
-  }
-  if (/gender|sex\b|disability|veteran|military/i.test(t)) {
-    return false;
   }
 
   // ALL OTHER DETAILS ARE STRICTLY RESTRICTED FROM COPYING FROM LEAD (must remain dynamic per client)
@@ -193,7 +197,7 @@ export async function runResolvingWorkerPool(options = {}) {
           type: a.field_type || 'text',
           required: true,
           is_required: true,
-          value: a.answer || a.value,
+          // Never propagate dummy/lead answers as pre-filled values
         }));
       }
 
@@ -302,7 +306,12 @@ export async function runResolvingWorkerPool(options = {}) {
                 const exp = profile?.experience || {};
                 const edu = profile?.education || {};
 
-                if (/how did you hear|source|referral/i.test(qText)) {
+                if (/currently\s*work\s*(here)?|current\s*role|current\s*job/i.test(qText)) {
+                  sa.answer = exp.currently_working === true ? 'Yes' : 'No';
+                  sa.is_answered = true;
+                  sa.source = 'Tier 1: Profile Experience (Individual)';
+                  sa.tier = 1;
+                } else if (/how did you hear|source|referral/i.test(qText)) {
                   sa.answer = 'LinkedIn';
                   sa.is_answered = true;
                   sa.source = 'Universal Referral Default';
@@ -446,7 +455,7 @@ export async function runResolvingWorkerPool(options = {}) {
                   sa.is_answered = true;
                   sa.source = 'Tier 1: Profile EEO';
                   sa.tier = 1;
-                } else if (/if yes.*explain/i.test(qText) || /explanation|additional comments|describe/i.test(qText)) {
+                } else if (/if yes.*explain/i.test(qText) || /explanation|additional comments/i.test(qText)) {
                   sa.answer = 'N/A';
                   sa.is_answered = true;
                   sa.source = 'Universal N/A Default';
@@ -456,21 +465,16 @@ export async function runResolvingWorkerPool(options = {}) {
                   const noOpt = sa.options.find(o => /^no\b/i.test(String(o).trim()));
                   if (/felon|convict|crime|terminat|fired|conflict|non-?compet|relative|family.*employed/i.test(qText) && noOpt) {
                     sa.answer = String(noOpt);
+                    sa.is_answered = true;
+                    sa.source = 'Tier 1: Compliance Safe Policy';
+                    sa.tier = 1;
                   } else if (/willing|travel|relocat|overtime|weekend|background check|drug (?:screen|test)|18 (?:or older|years of age)/i.test(qText) && yesOpt) {
                     sa.answer = String(yesOpt);
-                  } else if (yesOpt) {
-                    sa.answer = String(yesOpt);
-                  } else {
-                    sa.answer = String(sa.options[0]);
+                    sa.is_answered = true;
+                    sa.source = 'Tier 1: Standard Eligibility Policy';
+                    sa.tier = 1;
                   }
-                  sa.is_answered = true;
-                  sa.source = 'Tier 5: 5-Tier Policy Fallback';
-                  sa.tier = 5;
-                } else {
-                  sa.answer = 'N/A';
-                  sa.is_answered = true;
-                  sa.source = 'Tier 5: 5-Tier Text Fallback';
-                  sa.tier = 5;
+                  // Otherwise leave unanswered rather than picking a random option or fabricating 'N/A'
                 }
               }
             }
@@ -513,7 +517,8 @@ export async function runResolvingWorkerPool(options = {}) {
             }
 // [SILENCED]             console.log(`${'─'.repeat(64)}`);
 
-            // Recalculate unanswered questions strictly after 5-tier resolution
+            // Do not blindly fabricate 'N/A' or random options[0] for unanswered non-universal fields;
+            // leave them unanswered so they are flagged in unansweredQuestions for review.
             const unanswered = structuredAnswers
               .filter(q => (!q.answer || !q.is_answered) && q.is_required)
               .map(q => ({
@@ -526,8 +531,6 @@ export async function runResolvingWorkerPool(options = {}) {
               }));
 
             const unansweredCount = unanswered.length;
-            // STRICT INSTRUCTION: Every application is resolved across 5 tiers with client details and mandatorily marked as ready_for_review
-            const isFully = true;
             const clientStatus = 'ready_for_review';
             const answeredTotal = structuredAnswers.filter(q => q.is_answered).length;
 
@@ -542,8 +545,8 @@ export async function runResolvingWorkerPool(options = {}) {
               roleTitle,
               scrapedQuestions: questions,
               resolvedAnswers: structuredAnswers,
-              unansweredQuestions: [],
-              unansweredCount: 0,
+              unansweredQuestions: unanswered,
+              unansweredCount,
               screenshotUrl: null, // STRICT POLICY: Scanned review screenshot belongs in scanned_jobs only; job_distributions screenshot is authentic post-submission proof only
               status: clientStatus,
               clients: [{
@@ -551,7 +554,7 @@ export async function runResolvingWorkerPool(options = {}) {
                 jobId: job.id,
                 jobUrl: job.job_url,
                 resolvedAnswers: structuredAnswers,
-                unansweredQuestions: [],
+                unansweredQuestions: unanswered,
                 unansweredCount: 0,
                 isFullyAnswered: isFully,
                 screenshotUrl: null,

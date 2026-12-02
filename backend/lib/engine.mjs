@@ -972,6 +972,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           if (!val || val.trim() !== fillVal) {
             await interactAndRescan(page, async () => {
               await inputEl.scrollIntoViewIfNeeded().catch(() => {});
+              await inputEl.fill('').catch(() => {});
               await inputEl.fill(fillVal).catch(() => {});
               await inputEl.press('Enter').catch(() => {});
               await inputEl.press('Tab').catch(() => {});
@@ -1431,6 +1432,13 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
   inPageLog('  🎯 [Field 2c/4] Checking Country at top (address / applicant)...');
   const { normalizeCountryForWorkday } = await import('./clientContact.mjs');
   let selectedCountry = normalizeCountryForWorkday(profile.personal?.country || profile._dbClient?.raw_profile_json?.additional_information?.country || profile._dbClient?.country || profile._applyWizzQa?.['country'] || profile._applyWizzQa?.['country / territory'] || '');
+  if (!selectedCountry && profile._resumeText) {
+    const { extractContactFromResumeText } = await import('./clientContact.mjs');
+    const c = extractContactFromResumeText(profile._resumeText);
+    if (c.country) selectedCountry = normalizeCountryForWorkday(c.country);
+  }
+  if (!selectedCountry) selectedCountry = 'United States of America';
+
   try {
     const countryControl = await locateWorkdayFieldByLabel(page, '^(country|country\\s*\\/\\s*territory)$', { excludePatterns: ['phone', 'code', 'device'] })
       || page.locator('[data-automation-id="addressSection_country"], [data-automation-id="address--country"], #address--country, [data-automation-id="countryDropdown"], button[aria-label*="Country" i]:not([aria-label*="Phone" i]):not([aria-label*="Code" i]), button[aria-label*="Country / Territory" i]:not([aria-label*="Phone" i])')
@@ -1446,19 +1454,14 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       const liveText = ((await countryControl.innerText().catch(() => '')) ||
         (await countryControl.inputValue().catch(() => '')) ||
         (await countryControl.textContent().catch(() => '')) || '').trim();
-      if (liveText && !/select(\s+one)?\.?$/i.test(liveText)) {
-        selectedCountry = normalizeCountryForWorkday(liveText);
+      const normalizedLive = (liveText && !/select(\s+one)?\.?$/i.test(liveText)) ? normalizeCountryForWorkday(liveText) : '';
+      if (normalizedLive && normalizedLive.toLowerCase() === selectedCountry.toLowerCase()) {
         hasValidSelection = true;
-        console.log(`    ✓ Country already selected on form: "${selectedCountry}" — keeping untouched to preserve phone/address cascade`);
+        console.log(`    ✓ Country already matches target: "${selectedCountry}"`);
+      } else if (normalizedLive) {
+        console.log(`    🔄 Country on form is "${normalizedLive}" (expected "${selectedCountry}") — updating Country...`);
       }
     }
-
-    if (!selectedCountry && profile._resumeText) {
-      const { extractContactFromResumeText } = await import('./clientContact.mjs');
-      const c = extractContactFromResumeText(profile._resumeText);
-      if (c.country) selectedCountry = normalizeCountryForWorkday(c.country);
-    }
-    if (!selectedCountry) selectedCountry = 'United States of America';
 
     if (isCountryVisible && !isInPhoneSection && countryControl) {
       profile.personal = profile.personal || {};
@@ -1489,8 +1492,50 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     console.log(`    ⚠️  Country at top check warning: ${err.message?.substring(0, 80)}`);
   }
 
-  inPageLog('  🎯 [Field 3/4] Country Phone Code automatically bound to Country — skipping dropdown click');
+  inPageLog('  🎯 [Field 3/4] Strictly checking Country Phone Code...');
   const expectedPhoneCode = profile.personal?.country_phone_code || workdayPhoneCodeForCountry(selectedCountry) || 'United States of America (+1)';
+  let phoneCodeOk = false;
+  try {
+    const phoneCodeControl = await locateWorkdayFieldByLabel(page, 'country\\s*(?:\\/\\s*territory\\s*)?phone\\s*code|phone\\s*code')
+      || page.locator('[data-automation-id="country-phone-code"], [data-automation-id*="countryPhoneCode" i], #phoneNumber--countryPhoneCode, button[aria-label*="Country" i][aria-label*="Phone" i], input[aria-label*="Country" i][aria-label*="Phone" i]')
+          .first();
+    if (phoneCodeControl && await phoneCodeControl.isVisible({ timeout: 1200 }).catch(() => false)) {
+      const liveCodeText = ((await phoneCodeControl.innerText().catch(() => '')) ||
+        (await phoneCodeControl.inputValue().catch(() => '')) ||
+        (await phoneCodeControl.textContent().catch(() => '')) || '').trim();
+      const dialMatch = expectedPhoneCode.match(/\+\d+/);
+      const expectedDial = dialMatch ? dialMatch[0] : '+1';
+      const matchesCountry = liveCodeText.toLowerCase().includes(selectedCountry.toLowerCase())
+        || (liveCodeText.includes(expectedDial) && !/india/i.test(liveCodeText));
+      if (liveCodeText && !/select(\s+one)?\.?$/i.test(liveCodeText) && matchesCountry) {
+        phoneCodeOk = true;
+        console.log(`    ✓ Country Phone Code already matches: "${liveCodeText}"`);
+      } else {
+        console.log(`    🔄 Country Phone Code is "${liveCodeText || '(empty)'}" (expected "${expectedPhoneCode}") — updating...`);
+        await interactAndRescan(page, async () => {
+          await phoneCodeControl.scrollIntoViewIfNeeded().catch(() => {});
+          await phoneCodeControl.click({ force: true }).catch(() => phoneCodeControl.evaluate((el) => el.click()));
+        });
+        await handleSearchableDropdown(page, phoneCodeControl, selectedCountry.toLowerCase(), expectedPhoneCode, { confirmWithEnter: true, alreadyOpen: true });
+        // Verify Country Phone Code actually changed off India / empty
+        const afterCodeText = ((await phoneCodeControl.innerText().catch(() => '')) ||
+          (await phoneCodeControl.inputValue().catch(() => '')) ||
+          (await phoneCodeControl.textContent().catch(() => '')) || '').trim();
+        if (!afterCodeText || /select(\s+one)?\.?$/i.test(afterCodeText) || (/india/i.test(afterCodeText) && !/india/i.test(selectedCountry))) {
+          await interactAndRescan(page, async () => {
+            await phoneCodeControl.click({ force: true }).catch(() => phoneCodeControl.evaluate((el) => el.click()));
+          });
+          await handleSearchableDropdown(page, phoneCodeControl, expectedDial, expectedPhoneCode, { confirmWithEnter: true, alreadyOpen: true });
+        }
+        phoneCodeOk = true;
+        console.log(`    ✅ Country Phone Code set: "${expectedPhoneCode}"`);
+      }
+    } else {
+      phoneCodeOk = true;
+    }
+  } catch (err) {
+    console.log(`    ⚠️  Country Phone Code check warning: ${err.message?.substring(0, 80)}`);
+  }
   recordFilled(profile, 'Country / Territory Phone Code', expectedPhoneCode);
   logFieldTrace({
     automationId: 'country-phone-code',
@@ -1498,7 +1543,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     controlType: 'combobox',
     tier: 'tier1_profile_fact',
     valueAttempted: expectedPhoneCode,
-    success: true,
+    success: phoneCodeOk,
     step: 'My Information',
   });
 
@@ -2886,6 +2931,29 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
   }
 
   if (confirmationFound) {
+    // Check if a post-submission Sign In pop-up/modal appeared (to save application to candidate history)
+    const hasPostSubmitLogin = await page.evaluate(() => {
+      const pwd = document.querySelector('input[type="password"], input[data-automation-id="password"]');
+      const email = document.querySelector('input[type="email"], input[data-automation-id="email"], input[data-automation-id*="user" i]');
+      const pwdVis = pwd && pwd.offsetParent !== null;
+      const emailVis = email && email.offsetParent !== null;
+      return Boolean(pwdVis && emailVis);
+    }).catch(() => false);
+
+    if (hasPostSubmitLogin) {
+      const postEmail = profile?.personal?.email || profile?.personal?.company_email || profile?.email || '';
+      const postPwd = profile?._workdayPassword || process.env.WORKDAY_PASSWORD || '';
+      if (postEmail && postPwd) {
+        console.log('  🔐 Post-submission Sign In pop-up detected — signing in with human typing to save application history...');
+        profile?._onLog?.(5, 'Step 5: Post-submission Sign In pop-up detected — signing in with human typing...');
+        await handleWorkday(page, { email: postEmail, password: postPwd, mode: 'signin', profile }).catch((e) => {
+          console.warn(`  ⚠️ Post-submission Sign In warning: ${e?.message}`);
+        });
+        await waitForDomSettled(page).catch(() => {});
+        try { await page.waitForLoadState('networkidle', { timeout: 10000 }); } catch {}
+      }
+    }
+
     profile?._onLog?.(5, 'Step 5: Workday submission verified! Screen confirmed: "Application Submitted". Capturing proof screenshot...');
     console.log('✅ Workday application successfully submitted!');
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
@@ -3031,7 +3099,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   while (currentIteration < maxSteps) {
     const isScanOperation = Boolean(profile?._isScanning || mode === 'scan' || mode === 'scanning');
     let isStop = isGlobalStopRequested() || (isScanOperation ? isScanStopRequested() : isSubmitStopRequested());
-    if (!isStop) {
+    if (!isStop && !profile?._ignoreCloudStop) {
       try {
         const { getBotControl } = await import('./supabaseClient.mjs');
         const bc = await getBotControl().catch(() => null);
@@ -3774,9 +3842,18 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
           if (mappedVal) {
             const fileAbs = findExistingResumeFile(mappedVal) || resolve(process.cwd(), mappedVal);
             if (existsSync(fileAbs)) {
-              await el.setInputFiles(fileAbs).catch(() => {});
+              const uploadName = getExactResumeFileName(profile, fileAbs);
+              const fileBuf = await readFile(fileAbs).catch(() => null);
+              if (fileBuf) {
+                const mimeType = uploadName.toLowerCase().endsWith('.docx')
+                  ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                  : 'application/pdf';
+                await el.setInputFiles({ name: uploadName, mimeType, buffer: fileBuf }).catch(() => {});
+              } else {
+                await el.setInputFiles(fileAbs).catch(() => {});
+              }
               anyAction = true;
-              console.log(`Uploaded file for: ${label}`);
+              console.log(`Uploaded file for: ${label} as ${uploadName}`);
             } else {
               console.log(`File not found for ${label}: ${mappedVal}`);
             }
@@ -4382,8 +4459,17 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
             errors++;
             continue;
           }
-          await el.setInputFiles(filePath);
-          console.log(`  📎 Uploaded: ${fieldName} ← ${basename(filePath)}`);
+          const uploadName = getExactResumeFileName(profile, filePath);
+          const fileBuf = await readFile(filePath).catch(() => null);
+          if (fileBuf) {
+            const mimeType = uploadName.toLowerCase().endsWith('.docx')
+              ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+              : 'application/pdf';
+            await el.setInputFiles({ name: uploadName, mimeType, buffer: fileBuf });
+          } else {
+            await el.setInputFiles(filePath);
+          }
+          console.log(`  📎 Uploaded: ${fieldName} ← ${uploadName}`);
           filled++;
 
         } else if (type === 'checkbox') {
