@@ -222,18 +222,10 @@ export async function runResolvingWorkerPool(options = {}) {
         }
       } catch {}
 
-      // Ensure at least 20 clients are included for resolution across the client pool
-      if (candidatesToProcess.length < 20 && activeCandidateIds.length > 0) {
-        for (const cid of activeCandidateIds) {
-          if (!candidatesToProcess.includes(cid)) {
-            candidatesToProcess.push(cid);
-          }
-          if (candidatesToProcess.length >= 20) break;
-        }
-      }
-
-      if (candidatesToProcess.length === 0) {
-        candidatesToProcess = [job.applywizz_id || 'AWL-PRIMARY'];
+      // Strictly resolve ONLY the candidates explicitly queued for this Job URL in batch_job_queue
+      // (never pad with un-queued clients from the clients table).
+      if (candidatesToProcess.length === 0 && job.applywizz_id && !String(job.applywizz_id).toUpperCase().includes('1568')) {
+        candidatesToProcess = [String(job.applywizz_id).toUpperCase().trim()];
       }
 
 // [SILENCED]       console.log(`   🔍 [${workerId}] [Job #${myIndex + 1}/${scannedJobs.length}] Resolving answers for Job URL: ${job.job_url}`);
@@ -531,6 +523,7 @@ export async function runResolvingWorkerPool(options = {}) {
               }));
 
             const unansweredCount = unanswered.length;
+            const isFully = unansweredCount === 0;
             const clientStatus = 'ready_for_review';
             const answeredTotal = structuredAnswers.filter(q => q.is_answered).length;
 
@@ -555,7 +548,7 @@ export async function runResolvingWorkerPool(options = {}) {
                 jobUrl: job.job_url,
                 resolvedAnswers: structuredAnswers,
                 unansweredQuestions: unanswered,
-                unansweredCount: 0,
+                unansweredCount,
                 isFullyAnswered: isFully,
                 screenshotUrl: null,
                 status: clientStatus,

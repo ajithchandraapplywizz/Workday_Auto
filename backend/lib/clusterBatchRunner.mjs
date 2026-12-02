@@ -1283,8 +1283,9 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
         }
       }
 
-      const leadAwl = String(blueprintTask?.applywizz_id || MOCK_SCAN_CLIENT_ID).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-      if (leadAwl && !uniqueCandidateTasksMap.has(leadAwl)) {
+      const leadAwl = String(blueprintTask?.applywizz_id || '').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+      const isMockScannerLead = !leadAwl || leadAwl === String(MOCK_SCAN_CLIENT_ID || 'AWL-1568').toUpperCase();
+      if (leadAwl && !isMockScannerLead && !uniqueCandidateTasksMap.has(leadAwl)) {
         uniqueCandidateTasksMap.set(leadAwl, {
           id: `${leadAwl}:::${jobUrl}`,
           applywizz_id: leadAwl,
