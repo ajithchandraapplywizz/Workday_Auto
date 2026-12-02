@@ -3067,6 +3067,7 @@ export async function triggerSubmissionStage() {
       is_running: true,
       is_paused: false,
       stop_requested: false,
+      universal_stop_requested: false,
       trigger_requested: true,
       last_action_requested: 'start_submit',
       current_action: isScanning
