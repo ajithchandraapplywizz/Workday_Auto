@@ -182,31 +182,51 @@ let scanCompleteMessage = null; // "Scan complete: ready for Submit."
 let submitRefusalReason = null;
 let scanRefusalReason = null;
 
-// In-memory ring buffers for streaming live logs to dashboard (R11 Separate Logs)
+// In-memory 10-minute TTL log cache for streaming overview logs (auto-exhausted every 10 min, zero Supabase ingestion)
 export const daemonLogs = [];
 export const scanLogs = [];
 export const submitLogs = [];
+const LOG_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export function pruneExpiredLogs(nowMs = Date.now()) {
+  const cutoff = nowMs - LOG_CACHE_TTL_MS;
+  for (const buf of [daemonLogs, scanLogs, submitLogs]) {
+    while (buf.length > 0) {
+      const tsMs = Date.parse(buf[0]?.ts || '');
+      if (!Number.isFinite(tsMs) || tsMs < cutoff) {
+        buf.shift();
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+setInterval(() => pruneExpiredLogs(), LOG_CACHE_TTL_MS).unref?.();
 
 const origLog = console.log;
 const origErr = console.error;
 
-// Streamlined Log Filter: Strips micro-step DOM noise and large ASCII banners so Railway logs never exceed limits
-const NOISE_PATTERNS = [
-  /^[═─┌└┼│\s\-─=]{6,}$/,
-  /data-automation-id/i,
-  /querySelector|querySelectorAll/i,
-  /waiting for selector/i,
-  /dispatching (change|blur|input)/i,
-  /fuzzyScore|tokenSetRatio/i,
-  /finding container/i,
-  /clicking option/i,
-  /element evaluated/i,
-  /looking up label/i,
-  /parsing resume/i,
-  /found \d+ inputs/i,
-  /table:\s*job_distributions\s*#\d+/i,
-  /raw_profile_json/i,
-  /^\s*•\s*(Candidate AWL-ID|Target URL|Submission Attempt|Worker Concurrency|Table:)/i,
+// Overview-Only Log Filter: keeps AWL ID, job link, high-level wizard steps, screenshot, status, and errors.
+// Strips internal field-level noise (First Name, Postal Code, DOM selectors, etc.) across all services.
+const OVERVIEW_ALLOW_PATTERNS = [
+  /^\[(Scanner_Resolver|Submitting|SCANNER|SUBMITTER|DAEMON|SUBMISSION WORKER|RESOLVER)/i,
+  /^\[AWL-[A-Za-z0-9_-]+\]/i,
+  /^(🔍\s*Scanning:|📝\s*Fill mode:|🚀\s*Submitting:)\s*https?:\/\//i,
+  /(Logging in to Workday|Workday login successful|Creating Workday account|Authentication|ALREADY APPLIED|already_applied)/i,
+  /(My Information|My Experience|Application Questions|Voluntary Disclosures|Self[- ]?Identify|Review & Submit|Review|Rapid advance:|Application successfully submitted)/i,
+  /(Proof Screenshot:|screenshot uploaded|Status:\s*(submitted|ready_for_review|failed|stopped|already_applied|scanning|resolving))/i,
+  /(\[SUBMISSION RESULT\]|\[SUBMITTER DISPATCH\]|\[SUBMISSION WORKER\]|\[DAEMON.*TRIGGER\])/i,
+  /^\[DAEMON\]\s*(Active Service Role|PORT)/i,
+];
+
+const INTERNAL_FIELD_DENY_PATTERNS = [
+  /^[═─┌└┼│\s\-─=]{4,}$/,
+  /(First Name|Middle Name|Last Name|Address Line|Postal Code|City|State|Country|Phone|Email Address|Referral|How Did You Hear)/i,
+  /(Work Experience|Education|Skills|Websites|Certifications|Languages)\s*[›>]/i,
+  /(\[pw |\[verify\]|\[rescan\]|\[scan\]|\[page_detect\]|\[Tier \d|masterYamlManager|Question engine|Options-First|Fast Cache Hit)/i,
+  /(data-automation-id|querySelector|waiting for selector|dispatching|fuzzyScore|finding container|clicking option|element evaluated|parsing resume|found \d+ inputs|raw_profile_json)/i,
+  /(Field \d|Field summary|disarmed|unfilled|still empty|Attempt \d|Pre-advance:|blocking|SLOT GUARD|Supabase client cache|Apply Wizz loaded|Resume parsed|Supabase resume facts|Supabase client profile|Loaded \d+ cached answer|Candidate authentic resume resolved)/i,
 ];
 
 function isNoisyLog(text) {
@@ -214,80 +234,16 @@ function isNoisyLog(text) {
   const trimmed = text.trim();
   if (!trimmed) return true;
 
-  // 1. Mandatory candidate step & lifecycle logs:
-  // e.g. [AWL-6307] Scanning: MY INFORMATION
-  // e.g. [AWL-6307] Submitting: MY INFORMATION
-  // e.g. [AWL-6307] scanned_completed | Status: ready_for_review
-  // e.g. [AWL-6307] submission_completed | Screenshot: ...
-  // e.g. [AWL-6307] already_applied | Screenshot: ...
-  if (/^\[AWL-[A-Za-z0-9_-]+\]/i.test(trimmed)) {
-    return false;
+  if (INTERNAL_FIELD_DENY_PATTERNS.some((re) => re.test(trimmed))) {
+    return true;
   }
 
-  // 2. 10-Submission Milestone Report, Table Rows, Summaries & Batch Proof Screenshots:
-  if (
-    /MILESTONE REPORT/i.test(trimmed) ||
-    /STATS SUMMARY/i.test(trimmed) ||
-    /PROOF SCREENSHOTS/i.test(trimmed) ||
-    /Batch Items Processed/i.test(trimmed) ||
-    /Batch Success Rate/i.test(trimmed) ||
-    /^#\s*\|\s*Candidate\s*\|\s*Company/i.test(trimmed) ||
-    /^\d+\s*\|\s*AWL-[A-Za-z0-9_-]+/i.test(trimmed) ||
-    /^\[#\d+\]\s*[✅❌ℹ️]/i.test(trimmed)
-  ) {
-    return false;
-  }
-
-  // 3. Candidate submission results and dispatcher announcements:
-  // e.g. ✅ [SUBMISSION RESULT] AWL-ID: AWL-1568 | Status: SUBMITTED | ...
-  // e.g. 📋 [SUBMITTER DISPATCH] AWL-ID: AWL-1568 | Status: SUBMITTED | ...
-  // e.g. 🚀 [SUBMISSION WORKER] submitting_worker_1 atomically claimed task ...
-  // e.g. ⚡ [submitting_worker_1] Completed application & saved proof screenshot ...
-  if (/(\[SUBMISSION RESULT\]|\[SUBMITTER DISPATCH\]|\[SUBMISSION WORKER\]|\[.*-WORKER DISPATCHER\])/i.test(trimmed)) {
-    return false;
-  }
-  if (/^⚡\s*\[(submitting_worker|scanning_worker|resolving_worker)/i.test(trimmed)) {
-    return false;
-  }
-  if (/^📋\s*\[SUBMITTER/i.test(trimmed)) {
-    return false;
-  }
-
-  // 4. Essential high-level setup and phase milestones (cluster assignment, clean links, auth):
-  if (/^(\[SCANNER\]\s*\[.*\]\s*Assigned cluster|📋\s*Found\s*\d+\s*clean|🔍\s*\[PHASE|\[Zoho\]|🔒\s*\[STRICT AUTH GUARD\]|ℹ️\s*Rollover:)/i.test(trimmed)) {
-    return false;
-  }
-
-  // 5. Essential high-level daemon signals, service role startup, stop requests, & milestone status:
-  if (/^\[DAEMON\]\s*(Active Service Role|PORT|⚠️\s*TEST MODE)/i.test(trimmed)) {
-    return false;
-  }
-  if (/^[🛑✅❌⚠️ℹ️🚀⚡]\s*\[(DAEMON|SCANNER|SUBMITTER|STAGE|SUBMISSION)/i.test(trimmed)) {
-    if (/(Field \d|disarmed|unfilled|still empty|waiting for selector|Attempt \d)/i.test(trimmed)) {
-      return true;
-    }
-    return false;
-  }
-  if (/^\[DAEMON.*TRIGGER\]/i.test(trimmed)) {
-    return false;
-  }
-  if (/^\[(SCANNER|SUBMITTER|DAEMON|MAIN APP|SUBMISSION WORKER)\]/i.test(trimmed)) {
-    if (/(Field \d|disarmed|unfilled|still empty|waiting for selector|Attempt \d)/i.test(trimmed)) return true;
-    return false;
-  }
-  if (/^\[DAEMON HEARTBEAT\]/i.test(trimmed)) {
-    return false;
-  }
-  if (/^\[INCOMING HTTP\]/i.test(trimmed)) {
-    return false;
-  }
-
-  // 6. Suppress all other micro-step logs, DOM operations, ASCII banners, and dumps:
-  return true;
+  return !OVERVIEW_ALLOW_PATTERNS.some((re) => re.test(trimmed));
 }
 
 function routeLogEntry(level, args) {
   try {
+    pruneExpiredLogs();
     const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
     const isSubmitRelated = (
       SERVICE_ROLE === 'submitter' ||
@@ -296,9 +252,6 @@ function routeLogEntry(level, args) {
       text.includes('Submit') ||
       text.includes('submitting') ||
       text.includes('already_applied') ||
-      text.includes('MILESTONE REPORT') ||
-      text.includes('STATS SUMMARY') ||
-      text.includes('10-SUBMISSION') ||
       text.includes('Proof Screenshot')
     );
     const cluster = isSubmitRelated ? 'Submit' : (currentStage === 'resolving' ? 'Resolve' : 'Scan');
@@ -306,22 +259,22 @@ function routeLogEntry(level, args) {
     const entry = { ts: new Date().toISOString(), message: text, level, cluster, service_name: SERVICE_NAME };
 
     daemonLogs.push(entry);
-    if (daemonLogs.length > 500) daemonLogs.shift();
+    if (daemonLogs.length > 200) daemonLogs.shift();
 
     if (isSubmitRelated) {
       submitLogs.push({ ...entry, cluster: 'Submit' });
-      if (submitLogs.length > 500) submitLogs.shift();
+      if (submitLogs.length > 200) submitLogs.shift();
     } else {
       scanLogs.push(entry);
-      if (scanLogs.length > 500) scanLogs.shift();
+      if (scanLogs.length > 200) scanLogs.shift();
     }
   } catch { }
 }
 
 console.log = function (...args) {
-  origLog.apply(console, args);
   const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
   if (isNoisyLog(text)) return;
+  origLog.apply(console, args);
   routeLogEntry('info', args);
 };
 
@@ -1891,6 +1844,7 @@ const server = http.createServer(async (req, res) => {
 
   // 2m. Live Streaming Daemon Logs (R11 Separate Logs: Scan/Resolve Logs vs Submit Logs & Isolated Services)
   if ((pathname === '/api/bot/logs' || pathname === '/api/developer/logs') && req.method === 'GET') {
+    pruneExpiredLogs();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (SERVICE_ROLE === 'submitter') {
       res.end(JSON.stringify({
