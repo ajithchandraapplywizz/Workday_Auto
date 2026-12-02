@@ -1665,7 +1665,7 @@ export async function executeWorkerTask({
 
     if (status === 'stopped' || isGlobalStopRequested() || ((options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? isSubmitStopRequested() : isScanStopRequested())) {
       console.log(`🛑 [${workerId}] Task #${taskId || task.id} concluded with status 'stopped' (user requested).`);
-      return { status: 'stopped', error: 'Stopped by user', stoppedAtStep: stoppedBlock };
+      return { status: 'stopped', error: 'Stopped by user', stoppedAtStep: stoppedBlock, proofScreenshot: completionShotUrl || null, screenshotUrl: completionShotUrl || null };
     }
 
     let fullFailureReason = null;

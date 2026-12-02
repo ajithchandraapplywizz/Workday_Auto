@@ -1351,15 +1351,11 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       await humanClickElement(page, applyBtn, { timeout: 5000 });
       await page.waitForTimeout(1200).catch(() => {});
 
-      // Prefer "Autofill with Resume" across both Stage 1 (Scanning) and Stage 3 (Submissions)
-      // when candidate has a resume (unless explicitly disabled).
+      // Always use "Apply Manually" across both Stage 1 (Scanning) and Stage 3 (Submissions)
+      // so all required fields are filled cleanly from resolved answers without Workday resume auto-parse side effects.
       const preferAutofillWithResume = Boolean(
         profile?._useAutofillWithResume === true
         || String(process.env.WORKDAY_AUTOFILL_RESUME || '').toLowerCase() === 'true'
-        || (
-          profile?._useAutofillWithResume !== false
-          && (profile?._resumePath || profile?._resumeUrl || profile?.resume_url)
-        )
       );
 
       const autofillSelectors = [
