@@ -2717,12 +2717,14 @@ export async function initOnStartup() {
       const wasRunning = Boolean(existingBc?.is_running || isSubmitActive || isScanActive);
 
       if (wasRunning) {
-        console.log(`[DAEMON] Active session detected in bot_control (Scan: ${isScanActive ? 'RUNNING' : 'OFF'}, Submit: ${isSubmitActive ? 'RUNNING' : 'OFF'}) — preserving running state across reboot.`);
-        submitStatus = isSubmitActive ? 'running' : 'off';
-        scanStatus = isScanActive ? 'running' : 'off';
+        console.log(`[DAEMON] Active session detected in bot_control (Scan: ${isScanActive ? 'RUNNING' : 'OFF'}, Submit: ${isSubmitActive ? 'RUNNING' : 'OFF'}) — preserving bot_control state so pollCloudBridge resumes workers.`);
+        // Keep in-memory loop flags 'off' on boot because no worker loop is executing yet;
+        // pollCloudBridge() will immediately detect the active bot_control switch and launch them.
+        submitStatus = 'off';
+        scanStatus = 'off';
         currentMode = existingBc?.mode || (isSubmitActive && isScanActive ? 'parallel' : isSubmitActive ? 'submitting' : 'scanning');
         currentStage = existingBc?.stage || currentMode;
-        isPoolRunning = true;
+        isPoolRunning = false;
       } else {
         await syncBotControlState({
           mode: 'idle',
@@ -2817,9 +2819,15 @@ export async function initOnStartup() {
       const submitCtrl = wc?.submit;
 
       // ── 1. GLOBAL / UNIVERSAL STOP SWITCH (Strict Instant Shutdown for All Services) ──
+      const hasExplicitIndividualStart = Boolean(
+        bc?.scan_status === 'running' ||
+        bc?.submit_status === 'running' ||
+        bc?.last_action_requested === 'start_scan' ||
+        bc?.last_action_requested === 'start_submit'
+      );
       const isGlobalStop = Boolean(
         bc?.stop_requested === true ||
-        bc?.universal_stop_requested === true ||
+        (bc?.universal_stop_requested === true && !hasExplicitIndividualStart) ||
         bc?.last_action_requested === 'stop' ||
         bc?.last_action_requested === 'stop_all' ||
         bc?.last_action_requested === 'stop_universal' ||

@@ -2884,6 +2884,7 @@ export async function triggerAutonomousBot() {
           is_running: true,
           is_paused: false,
           stop_requested: false,
+          universal_stop_requested: false,
           scan_status: 'running',
           scan_enabled: true,
           scan_stop_requested: false,
