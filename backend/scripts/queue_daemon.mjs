@@ -207,17 +207,22 @@ setInterval(() => pruneExpiredLogs(), LOG_CACHE_TTL_MS).unref?.();
 const origLog = console.log;
 const origErr = console.error;
 
-// Overview-Only Log Filter: keeps AWL ID, job link, high-level wizard steps, screenshot, status, and errors.
-// Strips internal field-level noise (First Name, Postal Code, Work Experience fields, DOM selectors) across all services.
+// Strict Step-Only Log Filter:
+// - When idle, suppresses all routine logs (only start/stop/boot/error transitions pass).
+// - When running, allows only service/worker status and page/step progress (never field-level or DOM details).
+const IDLE_ALLOW_PATTERNS = [
+  /\[(DAEMON|SWITCH|TRIGGER|STOP)\b/i,
+  /^\[DAEMON\]\s*(Active Service Role|PORT|Ready for instant webhooks)/i,
+  /(STOP.*SIGNAL|Turn ON detected|Turn OFF detected|Global stop complete|Scan stop complete|Submit stop complete)/i,
+];
+
 const OVERVIEW_ALLOW_PATTERNS = [
-  /^\[(Scanner_Resolver|Submitting|SCANNER|SUBMITTER|DAEMON|SUBMISSION WORKER|RESOLVER)/i,
-  /^\[AWL-[A-Za-z0-9_-]+\]/i,
-  /^(🔍\s*Scanning:|📝\s*Fill mode:|🚀\s*Submitting:)\s*https?:\/\//i,
-  /(Logging in to Workday|Workday login successful|Creating Workday account|Authentication|ALREADY APPLIED|already_applied)/i,
-  /(My Information|My Experience|Application Questions|Voluntary Disclosures|Self[- ]?Identify|Review & Submit|Review|Rapid advance:|Application successfully submitted)/i,
-  /(Proof Screenshot:|screenshot uploaded|Status:\s*(submitted|ready_for_review|failed|stopped|already_applied|scanning|resolving))/i,
-  /(\[SUBMISSION RESULT\]|\[SUBMITTER DISPATCH\]|\[SUBMISSION WORKER\]|\[DAEMON.*TRIGGER\])/i,
-  /^\[DAEMON\]\s*(Active Service Role|PORT)/i,
+  /^\[(Scanner_Resolver|Submitting|SCANNER|SUBMITTER|DAEMON|SUBMISSION WORKER|RESOLVER|SWITCH)/i,
+  /(login|login successful|auth passed|Logging in to Workday|Workday login successful)/i,
+  /(my information passed|my experience passed|applications passed|application questions passed|voluntary passed|self identify passed|review passed)/i,
+  /(My Information|My Experience|Application Questions|Voluntary Disclosures|Self[- ]?Identify|Review & Submit|Application successfully submitted)/i,
+  /(ALREADY APPLIED|already_applied|Status:\s*(submitted|ready_for_review|failed|stopped|already_applied|scanning|resolving))/i,
+  /(STOP.*SIGNAL|Turn ON detected|Turn OFF detected|Global stop complete|Scan stop complete|Submit stop complete)/i,
 ];
 
 const INTERNAL_FIELD_DENY_PATTERNS = [
@@ -225,7 +230,7 @@ const INTERNAL_FIELD_DENY_PATTERNS = [
   /(First Name|Middle Name|Last Name|Address Line|Postal Code|City|State|Country|Phone|Email Address|Referral|How Did You Hear)/i,
   /(Work Experience|Education|Skills|Websites|Certifications|Languages)\s*[›>]/i,
   /(\[pw |\[verify\]|\[rescan\]|\[scan\]|\[page_detect\]|\[Tier \d|masterYamlManager|Question engine|Options-First|Fast Cache Hit)/i,
-  /(data-automation-id|querySelector|waiting for selector|dispatching|fuzzyScore|finding container|clicking option|element evaluated|parsing resume|found \d+ inputs|raw_profile_json)/i,
+  /(data-automation-id|querySelector|waiting for selector|dispatching|fuzzyScore|finding container|clicking option|element evaluated|parsing resume|found \d+ inputs|raw_profile_json|field_type|fieldType)/i,
   /(Field \d|Field summary|disarmed|unfilled|still empty|Attempt \d|Pre-advance:|blocking|SLOT GUARD|Supabase client cache|Apply Wizz loaded|Resume parsed|Supabase resume facts|Supabase client profile|Loaded \d+ cached answer|Candidate authentic resume resolved)/i,
 ];
 
@@ -238,6 +243,11 @@ function isNoisyLog(text) {
     return true;
   }
 
+  const isActive = isPoolRunning || scanStatus === 'running' || submitStatus === 'running';
+  if (!isActive) {
+    return !IDLE_ALLOW_PATTERNS.some((re) => re.test(trimmed));
+  }
+
   return !OVERVIEW_ALLOW_PATTERNS.some((re) => re.test(trimmed));
 }
 
@@ -245,23 +255,21 @@ function routeLogEntry(level, args) {
   try {
     pruneExpiredLogs();
     const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
-    const isSubmitRelated = (
-      SERVICE_ROLE === 'submitter' ||
-      text.includes('SUBMISSION') ||
-      text.includes('SUBMIT') ||
-      text.includes('Submit') ||
-      text.includes('submitting') ||
-      text.includes('already_applied') ||
-      text.includes('Proof Screenshot')
-    );
-    const cluster = isSubmitRelated ? 'Submit' : (currentStage === 'resolving' ? 'Resolve' : 'Scan');
+
+    // Strict per-service isolation: never mix Scanner and Submitter logs across buffers
+    const isSubmitService = SERVICE_ROLE === 'submitter'
+      ? true
+      : SERVICE_ROLE === 'scanner'
+        ? false
+        : (text.includes('SUBMISSION') || text.includes('SUBMIT') || text.includes('submitting'));
+    const cluster = isSubmitService ? 'Submit' : (currentStage === 'resolving' ? 'Resolve' : 'Scan');
 
     const entry = { ts: new Date().toISOString(), message: text, level, cluster, service_name: SERVICE_NAME };
 
     daemonLogs.push(entry);
     if (daemonLogs.length > 200) daemonLogs.shift();
 
-    if (isSubmitRelated) {
+    if (isSubmitService) {
       submitLogs.push({ ...entry, cluster: 'Submit' });
       if (submitLogs.length > 200) submitLogs.shift();
     } else {
@@ -397,8 +405,10 @@ async function syncBotControlState(patch = {}) {
 
 
 
-  // If universal/parallel is active across services, preserve stage: 'parallel'
+  // If universal/parallel is active across services, preserve stage: 'parallel' unless stopping
+  const isStoppingAny = sanitizedPatch.universal_status === 'off' || sanitizedPatch.scan_status === 'off' || sanitizedPatch.submit_status === 'off' || sanitizedPatch.is_running === false;
   if (
+    !isStoppingAny &&
     (currentBc?.universal_status === 'running' || currentBc?.universal_enabled === true || currentBc?.stage === 'parallel' || currentMode === 'parallel') &&
     !isGlobalStop &&
     (sanitizedPatch.stage === 'scanning' || sanitizedPatch.stage === 'submitting' || sanitizedPatch.stage === 'resolving')
@@ -508,7 +518,7 @@ export async function stopScanPool() {
     scanStatus = 'off';
     // setScanStop(true) and setClusterStop(true) remain active until a new scan run is triggered
 
-    if (currentMode === 'scanning') {
+    if (currentMode === 'scanning' || currentMode === 'parallel') {
       currentMode = submitStatus === 'running' ? 'submitting' : 'idle';
       currentStage = submitStatus === 'running' ? 'submitting' : 'idle';
       isPoolRunning = submitStatus === 'running';
@@ -520,6 +530,9 @@ export async function stopScanPool() {
       scan_enabled: false,
       scan_status: 'off',
       scan_stop_requested: false,
+      universal_status: (submitStatus === 'running' && currentMode === 'parallel') ? 'running' : 'off',
+      universal_enabled: (submitStatus === 'running' && currentMode === 'parallel'),
+      universal_stop_requested: false,
       last_action_requested: null,
       trigger_requested: false,
       stop_requested: false,
@@ -617,9 +630,9 @@ export async function stopSubmitPool() {
     // Note: setSubmitStop(true) remains active to halt any in-flight loop
     // It is reset to false strictly when a new runStage3Submissions is invoked.
 
-    if (currentMode === 'submitting') {
-      currentMode = 'idle';
-      currentStage = 'idle';
+    if (currentMode === 'submitting' || currentMode === 'parallel') {
+      currentMode = scanStatus === 'running' ? 'scanning' : 'idle';
+      currentStage = scanStatus === 'running' ? 'scanning' : 'idle';
       isPoolRunning = scanStatus === 'running';
     }
 
@@ -629,6 +642,9 @@ export async function stopSubmitPool() {
       submit_enabled: false,
       submit_status: 'off',
       submit_stop_requested: false,
+      universal_status: (scanStatus === 'running' && currentMode === 'parallel') ? 'running' : 'off',
+      universal_enabled: (scanStatus === 'running' && currentMode === 'parallel'),
+      universal_stop_requested: false,
       last_action_requested: null,
       trigger_requested: false,
       stop_requested: false,
@@ -702,6 +718,9 @@ export async function stopAutonomousPool() {
     submit_status: 'off',
     submit_enabled: false,
     submit_stop_requested: false,
+    universal_status: 'off',
+    universal_enabled: false,
+    universal_stop_requested: false,
     trigger_requested: false,
     last_action_requested: null,
     active_worker_count: 0,
@@ -1605,7 +1624,16 @@ const server = http.createServer(async (req, res) => {
     const authUser = authenticateStaffRole(req, res, ['admin', 'developer', 'dev']);
     if (!authUser) return;
     console.log(`\n🛑 [DAEMON WEBHOOK] Direct scan stop requested on ${pathname}`);
-    await stopScanPool();
+    scanStatus = 'off';
+    scanStopRequested = true;
+    setScanStop(true);
+    setClusterStop(true);
+    if (currentMode === 'scanning' || currentMode === 'parallel') {
+      currentMode = submitStatus === 'running' ? 'submitting' : 'idle';
+      currentStage = submitStatus === 'running' ? 'submitting' : 'idle';
+      isPoolRunning = submitStatus === 'running';
+    }
+    Promise.race([stopScanPool().catch(() => {}), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       success: true,
@@ -1619,7 +1647,15 @@ const server = http.createServer(async (req, res) => {
     const authUser = authenticateStaffRole(req, res, ['admin', 'developer', 'dev']);
     if (!authUser) return;
     console.log(`\n🛑 [DAEMON WEBHOOK] Direct submit stop requested on ${pathname}`);
-    await stopSubmitPool();
+    submitStatus = 'off';
+    submitStopRequested = true;
+    setSubmitStop(true);
+    if (currentMode === 'submitting' || currentMode === 'parallel') {
+      currentMode = scanStatus === 'running' ? 'scanning' : 'idle';
+      currentStage = scanStatus === 'running' ? 'scanning' : 'idle';
+      isPoolRunning = scanStatus === 'running';
+    }
+    Promise.race([stopSubmitPool().catch(() => {}), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       success: true,
@@ -2045,7 +2081,17 @@ const server = http.createServer(async (req, res) => {
   ) {
     const authUser = authenticateStaffRole(req, res, ['admin', 'developer', 'dev']);
     if (!authUser) return;
-    await stopAutonomousPool();
+    isPoolRunning = false;
+    isPoolPaused = true;
+    scanStatus = 'off';
+    submitStatus = 'off';
+    currentMode = 'idle';
+    currentStage = 'idle';
+    setGlobalStop(true);
+    setScanStop(true);
+    setSubmitStop(true);
+    setClusterStop(true);
+    Promise.race([stopAutonomousPool().catch(() => {}), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       success: true,
@@ -2061,7 +2107,16 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/bot/scan/stop' || (pathname === '/api/bot/webhook' && (body.action === 'stop_scan' || body.action === 'scan_stop'))) {
     const authUser = authenticateStaffRole(req, res, ['admin', 'developer', 'dev']);
     if (!authUser) return;
-    await stopScanPool();
+    scanStatus = 'off';
+    scanStopRequested = true;
+    setScanStop(true);
+    setClusterStop(true);
+    if (currentMode === 'scanning' || currentMode === 'parallel') {
+      currentMode = submitStatus === 'running' ? 'submitting' : 'idle';
+      currentStage = submitStatus === 'running' ? 'submitting' : 'idle';
+      isPoolRunning = submitStatus === 'running';
+    }
+    Promise.race([stopScanPool().catch(() => {}), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       success: true,
@@ -2076,7 +2131,15 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/bot/submit/stop' || (pathname === '/api/bot/webhook' && (body.action === 'stop_submit' || body.action === 'submit_stop'))) {
     const authUser = authenticateStaffRole(req, res, ['admin', 'developer', 'dev']);
     if (!authUser) return;
-    await stopSubmitPool();
+    submitStatus = 'off';
+    submitStopRequested = true;
+    setSubmitStop(true);
+    if (currentMode === 'submitting' || currentMode === 'parallel') {
+      currentMode = scanStatus === 'running' ? 'scanning' : 'idle';
+      currentStage = scanStatus === 'running' ? 'scanning' : 'idle';
+      isPoolRunning = scanStatus === 'running';
+    }
+    Promise.race([stopSubmitPool().catch(() => {}), new Promise((r) => setTimeout(r, 200))]).catch(() => {});
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       success: true,

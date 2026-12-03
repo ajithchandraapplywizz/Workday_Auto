@@ -2958,18 +2958,18 @@ export async function stopAutonomousBot() {
     const now = new Date().toISOString();
     const actionNonce = Date.now().toString();
 
-    // 1. Webhook stop call to daemon
+    // 1. Broadcast webhook stop call to ALL backend services concurrently
     const backendUrls = getBackendBaseUrls();
     const stopEndpoints = [];
     for (const b of new Set(backendUrls)) {
-      stopEndpoints.push(`${b}/api/bot/scan/stop`, `${b}/api/bot/stop`, `${b}/api/bot/webhook`, `${b}/api/bot/controls`);
+      stopEndpoints.push(`${b}/api/bot/scan/stop`, `${b}/api/bot/webhook`);
     }
-    await Promise.any(
+    await Promise.allSettled(
       stopEndpoints.map((u) =>
         fetch(u, {
           method: 'POST',
           headers: getStaffAuthHeaders(),
-          body: JSON.stringify({ key: 'scan', action: 'stop', stop_requested: true, stop: true, nonce: actionNonce, timestamp: now }),
+          body: JSON.stringify({ key: 'scan', action: 'stop_scan', stop_requested: true, stop: true, nonce: actionNonce, timestamp: now }),
           signal: AbortSignal.timeout(1500),
         })
       )
@@ -2991,6 +2991,9 @@ export async function stopAutonomousBot() {
           scan_status: 'off',
           scan_enabled: false,
           scan_stop_requested: true,
+          universal_status: isSubmitting ? 'running' : 'off',
+          universal_enabled: isSubmitting,
+          universal_stop_requested: false,
           trigger_requested: false,
           last_action_requested: 'stop_scan',
           current_action: isSubmitting ? 'Submissions in progress (Scan stopped by user).' : 'Scan & Resolve stopped by user.',

@@ -78,7 +78,7 @@ const TEST_AWL_ID = 'AWL-9999';
 const TEST_EMAIL = 'Lokesh.matla@applywizard.ai';
 const TEST_RESUME_URL = 'https://applywizz-prod-v2.s3.us-east-2.amazonaws.com/CRM/AWL-34133-03122026-0937-awl-34133-08102026-0625-resume_naga-dheeraj-sudanagunta_aiml-1.pdf';
 const SCREENSHOT_BUCKET = 'test-audit-screenshots';
-const PER_LINK_TIMEOUT_MS = 180_000;
+const PER_LINK_TIMEOUT_MS = 240_000;
 
 function parseArgs(argv) {
   const args = {
@@ -185,7 +185,18 @@ function writeCsv(filePath, headers, records) {
   for (const rec of records) {
     lines.push(headers.map((h) => csvEscape(rec[h] ?? '')).join(','));
   }
-  writeFileSync(filePath, '\uFEFF' + lines.join('\r\n'), 'utf8');
+  const content = '\uFEFF' + lines.join('\r\n');
+  try {
+    writeFileSync(filePath, content, 'utf8');
+  } catch (err) {
+    if (err.code === 'EBUSY' || err.code === 'EPERM') {
+      const livePath = filePath.replace(/(\.[^.]+)$/, '.live$1');
+      writeFileSync(livePath, content, 'utf8');
+      console.warn(`   ⚠️  Main CSV locked (open in Excel?) — checkpointed to ${basename(livePath)}`);
+    } else {
+      throw err;
+    }
+  }
 }
 
 function extractTenantHost(url = '') {
@@ -294,16 +305,23 @@ async function main() {
     if (!outHeaders.includes(col)) outHeaders.push(col);
   }
 
-  // Load existing results for checkpoint resume
+  // Load existing results for checkpoint resume (checking .live.csv as well in case Excel locked main file)
   const existingMap = new Map();
-  if (!args.reset && existsSync(args.output)) {
-    const prev = parseCsv(readFileSync(args.output, 'utf8'));
-    for (const r of prev.records) {
-      if (r[urlCol] && (r['Reached Review'] === 'Yes' || r['Reached Review'] === 'No')) {
-        existingMap.set(r[urlCol], r);
+  const liveOutput = args.output.replace(/(\.[^.]+)$/, '.live$1');
+  if (!args.reset) {
+    for (const candidatePath of [args.output, liveOutput]) {
+      if (existsSync(candidatePath)) {
+        const prev = parseCsv(readFileSync(candidatePath, 'utf8'));
+        for (const r of prev.records) {
+          if (r[urlCol] && (r['Reached Review'] === 'Yes' || r['Reached Review'] === 'No')) {
+            existingMap.set(r[urlCol], r);
+          }
+        }
       }
     }
-    console.log(`♻️  Resuming: found ${existingMap.size} already-processed rows in output CSV.`);
+    if (existingMap.size > 0) {
+      console.log(`♻️  Resuming: found ${existingMap.size} already-processed rows in output CSV.`);
+    }
   }
 
   // Build candidate slice
@@ -328,6 +346,11 @@ async function main() {
     console.log(`🏢 Unique-companies filter active: ${targetIndices.length} unique Workday tenant hosts.`);
   }
   if (args.offset > 0) targetIndices = targetIndices.slice(args.offset);
+  // Filter out already-processed rows BEFORE applying --limit so --limit N runs N fresh links
+  targetIndices = targetIndices.filter((i) => {
+    const r = existingMap.get(records[i][urlCol]);
+    return !(r && (r['Reached Review'] === 'Yes' || r['Reached Review'] === 'No'));
+  });
   if (args.limit > 0) targetIndices = targetIndices.slice(0, args.limit);
 
   // Merge existing results into working records array
@@ -381,8 +404,8 @@ async function main() {
         continue;
       }
 
-      if (processedInBrowser >= 20) {
-        await browser.close().catch(() => {});
+      if (!browser || !browser.isConnected() || processedInBrowser >= 10) {
+        await browser?.close().catch(() => {});
         browser = await chromium.launch({ headless: args.headless });
         processedInBrowser = 0;
       }
@@ -412,6 +435,7 @@ async function main() {
 
       let outcome;
       let screenshotUrl = '';
+      let timedOut = false;
 
       try {
         const resultPromise = fillForm(url, plan, {
@@ -429,7 +453,10 @@ async function main() {
         });
 
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Exceeded ${PER_LINK_TIMEOUT_MS / 1000}s per-link timeout`)), PER_LINK_TIMEOUT_MS),
+          setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`Exceeded ${PER_LINK_TIMEOUT_MS / 1000}s per-link timeout`));
+          }, PER_LINK_TIMEOUT_MS),
         );
 
         const rawResult = await Promise.race([resultPromise, timeoutPromise]);
@@ -453,6 +480,11 @@ async function main() {
       }
 
       await context.close().catch(() => {});
+      if (timedOut) {
+        // Force-recycle browser after timeout so background fillForm promises cannot corrupt next link
+        await browser.close().catch(() => {});
+        browser = null;
+      }
       processedInBrowser++;
 
       row['Reached Review'] = outcome.reachedReview;
