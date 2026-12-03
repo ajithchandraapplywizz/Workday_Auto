@@ -547,7 +547,6 @@ export async function getRemainingReadyForReviewCount() {
       .select('*', { count: 'exact', head: true })
       .in('status', ['ready_for_review', 'applying'])
       .eq('is_fully_answered', true)
-      .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
       .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.not.ilike.%submitted-applications%')
       .neq('status', 'submitted')
       .neq('status', 'completed')
@@ -759,8 +758,7 @@ export async function claimNextTask(workerId) {
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
         .neq('status', 'submitted')
         .neq('status', 'completed')
-        .neq('status', 'archived')
-        .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%');
+        .neq('status', 'archived');
 
       const { data: retryCandidates3, error: r3Err } = await retryQuery3
         .order('updated_at', { ascending: true })

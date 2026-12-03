@@ -218,6 +218,7 @@ const IDLE_ALLOW_PATTERNS = [
 
 const OVERVIEW_ALLOW_PATTERNS = [
   /^\[(Scanner_Resolver|Submitting|SCANNER|SUBMITTER|DAEMON|SUBMISSION WORKER|RESOLVER|SWITCH)/i,
+  /(Checking for ready applications|Launching continuous|applications ready|Claimed|Standing by|parallel workers)/i,
   /(login|login successful|auth passed|Logging in to Workday|Workday login successful)/i,
   /(my information passed|my experience passed|applications passed|application questions passed|voluntary passed|self identify passed|review passed)/i,
   /(My Information|My Experience|Application Questions|Voluntary Disclosures|Self[- ]?Identify|Review & Submit|Application successfully submitted)/i,

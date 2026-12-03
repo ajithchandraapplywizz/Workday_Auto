@@ -250,29 +250,6 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
 
   if (!Array.isArray(rows)) return [];
 
-  // ── STRICT POLICY: ONLY PROCESS RECENTLY UPLOADED LINKS (AVOID OLDER LINKS) ──
-  // Do not touch older links from previous batches in batch_job_queue.
-  // If the user deleted ready_for_review of older tasks, respect that decision
-  // and do NOT re-scan, re-distribute, or re-resolve them.
-  let recentUrls = null;
-  let recentUrlSet = null;
-  let recentCanonicalKeys = new Set();
-  try {
-    const { getRecentBatchJobUrls } = await import('./supabaseClient.mjs');
-    const recentRes = await getRecentBatchJobUrls();
-    if (recentRes?.urls && recentRes.urls.length > 0) {
-      recentUrls = recentRes.urls;
-      recentUrlSet = recentRes.urlSet;
-      for (const u of recentUrls) {
-        const { canonicalKey, cleanUrl } = canonicalizeWorkdayUrl(u);
-        if (canonicalKey) recentCanonicalKeys.add(canonicalKey);
-        if (cleanUrl) recentUrlSet.add(cleanUrl);
-      }
-    }
-  } catch (batchErr) {
-    console.warn(`[fetchQueueClusters] Note on recent batch check: ${batchErr.message}`);
-  }
-
   // Fetch completed scanned_jobs to strictly prevent re-scanning already completed links in the current run (R10)
   const completedScannedUrls = new Set();
   let activeScanRunId = scanRunId;
@@ -318,14 +295,6 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     }
 
     const { canonicalKey, cleanUrl, tenant, reqId } = canonicalizeWorkdayUrl(rawUrl);
-
-    // Strictly skip older links: Only process links that belong to the most recently uploaded batch!
-    if (recentUrlSet && recentUrlSet.size > 0) {
-      const isRecent = recentUrlSet.has(rawUrl) || (cleanUrl && recentUrlSet.has(cleanUrl)) || (canonicalKey && recentCanonicalKeys.has(canonicalKey));
-      if (!isRecent) {
-        continue;
-      }
-    }
 
     // Skip links that are already scanned and completed in scanned_jobs!
     if (completedScannedUrls.has(canonicalKey)) continue;
@@ -993,9 +962,22 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
           String(leadFailReason).toLowerCase().includes('review')
         );
         if (!reachedReview) {
-          console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: pending | Reason: ${leadFailReason} | Screenshot: ${leadProofShot || 'None'}`);
-          // USER STRICT RULE: In Stage 1 scanning, do NOT update status as failed if not expired!
-          // Save proof screenshot to screenshot_path and retain status as 'pending' for retry / inspection.
+          console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: failed (3/3) | Reason: ${leadFailReason} | Screenshot: ${leadProofShot || 'None'}`);
+          const { recordFailedJob } = await import('./supabaseClient.mjs');
+          await recordFailedJob({
+            applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+            clientIds: allSiblingAwlIds,
+            failedClientCount: allSiblingAwlIds.length,
+            jobId: leadTask.job_id || cluster.reqId || null,
+            jobUrl,
+            company,
+            roleTitle: role,
+            failureReason: leadFailReason || 'Scan failed after 3/3 attempts',
+            failedAtStep: leadFailStep || 'Form Wizard',
+            screenshotPath: leadProofShot,
+          }).catch((e) => console.error(`❌ [${workerId}] failed_jobs write error:`, e.message || e));
+
+          // Mark batch_job_queue row(s) as 'failed' after 3/3 attempts exhausted
           if (allTaskIds.length > 0) {
             for (const tId of allTaskIds) {
               await queueDbRequest('batch_job_queue', {
@@ -1003,17 +985,16 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
                 query: `?id=eq.${encodeURIComponent(tId)}`,
                 prefer: 'return=minimal',
                 body: {
-                  status: 'pending',
+                  status: 'failed',
                   attempt_count: MAX_ATTEMPTS,
                   screenshot_path: leadProofShot || null,
-                  error_message: leadFailReason ? `[Scan Halted] ${leadFailReason}` : null,
                   worker_id: null,
                   locked_at: null,
                   updated_at: new Date().toISOString(),
                 },
               }).catch(() => {});
             }
-            console.log(`   ✓ Retained batch_job_queue status as 'pending' with proof screenshot (non-expired scan halted).`);
+            console.log(`   ✓ Marked batch_job_queue status as 'failed' after 3/3 attempts.`);
           }
         } else {
           console.log(`ℹ️ [${workerId}] Link reached Review step ("${leadFailStep}"). Marking batch_job_queue as scanned.`);

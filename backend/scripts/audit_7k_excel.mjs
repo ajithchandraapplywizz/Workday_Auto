@@ -296,12 +296,12 @@ async function main() {
 
   const rawCsv = readFileSync(args.input, 'utf8');
   const { headers, records } = parseCsv(rawCsv);
-  const urlCol = headers.find((h) => /^url$/i.test(h)) || 'url';
+  const urlCol = headers.find((h) => /^(url|job_url)$/i.test(h)) || 'url';
   const companyCol = headers.find((h) => /company/i.test(h)) || 'company name';
   const roleCol = headers.find((h) => /role|title/i.test(h)) || 'job role';
 
   const outHeaders = [...headers];
-  for (const col of ['Reached Review', 'Reason', 'Category', 'Screenshot']) {
+  for (const col of ['Reached Review', 'Stopped At Step', 'Reason', 'Category', 'Same Flow Across Roles?', 'Screenshot']) {
     if (!outHeaders.includes(col)) outHeaders.push(col);
   }
 
@@ -434,6 +434,7 @@ async function main() {
       }).catch(() => ({ company, role, fills: [], fields: [], resumePath: linkProfile._resumePath }));
 
       let outcome;
+      let stoppedAtStep = '';
       let screenshotUrl = '';
       let timedOut = false;
 
@@ -460,15 +461,23 @@ async function main() {
         );
 
         const rawResult = await Promise.race([resultPromise, timeoutPromise]);
+        if (rawResult && typeof rawResult === 'object') {
+          stoppedAtStep = String(rawResult.stoppedAtStep || rawResult.step || rawResult.status || '');
+        } else {
+          stoppedAtStep = String(rawResult || '');
+        }
         outcome = classifyOutcome(rawResult);
       } catch (err) {
+        stoppedAtStep = timedOut ? 'Timeout' : 'Error';
         outcome = classifyOutcome(null, err);
       }
 
-      // Capture in-memory screenshot and stream to isolated Supabase Storage bucket
+      // Capture in-memory screenshot (fullPage when Review & Submit is reached) and stream to isolated Supabase Storage bucket
       try {
         if (!page.isClosed() && isSupabaseConfigured()) {
-          const buf = await page.screenshot({ type: 'jpeg', quality: 70, timeout: 8000 }).catch(() => null);
+          const isFullPage = outcome.reachedReview === 'Yes';
+          const buf = await page.screenshot({ fullPage: isFullPage, type: 'jpeg', quality: 75, timeout: 12000 })
+            .catch(() => page.screenshot({ fullPage: false, type: 'jpeg', quality: 70, timeout: 8000 }).catch(() => null));
           if (buf) {
             const safeHost = extractTenantHost(url).replace(/[^a-z0-9.-]/g, '_').slice(0, 40);
             const filename = `audit_${idx}_${safeHost}_${Date.now()}.jpg`;
@@ -488,9 +497,20 @@ async function main() {
       processedInBrowser++;
 
       row['Reached Review'] = outcome.reachedReview;
+      row['Stopped At Step'] = stoppedAtStep || outcome.category;
       row['Category'] = outcome.category;
       row['Reason'] = outcome.reason;
       row['Screenshot'] = screenshotUrl;
+
+      // Update cross-role flow consistency column for this company
+      const compRows = outRecords.filter((r) => (r[companyCol] || '').trim().toLowerCase() === company.toLowerCase() && (r['Reached Review'] === 'Yes' || r['Reached Review'] === 'No'));
+      if (compRows.length <= 1) {
+        row['Same Flow Across Roles?'] = '1 Role Only';
+      } else {
+        const flowSignatures = new Set(compRows.map((r) => `${r['Reached Review']}|${r['Stopped At Step']}|${r['Category']}`));
+        const label = flowSignatures.size === 1 ? 'Yes - Same Flow' : 'No - Different Flow';
+        for (const cr of compRows) cr['Same Flow Across Roles?'] = label;
+      }
 
       stats.totalRun++;
       if (outcome.reachedReview === 'Yes') {
