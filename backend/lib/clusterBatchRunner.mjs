@@ -686,6 +686,7 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
     : (MOCK_SCAN_CLIENT_ID ? [MOCK_SCAN_CLIENT_ID] : []);
 
   let deadJob = false;
+  let allCandidatesAlreadyApplied = false;
 
   for (let cIdx = 0; cIdx < candidatePool.length; cIdx++) {
     const candidateAwlId = candidatePool[cIdx];
@@ -745,7 +746,38 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
     leadFailReason = result?.failureReason || result?.error || result?.reason || result?.status || 'Scan stopped before review';
     leadFailStep = result?.stoppedAtStep || 'Form Wizard';
 
-    if (deadJob) {
+    if (allCandidatesAlreadyApplied) {
+      console.log(`\nℹ️ [${workerId}] Marking batch_job_queue row(s) as 'already_applied' for "${company}" (${jobUrl})...`);
+      if (allTaskIds.length > 0) {
+        for (const tId of allTaskIds) {
+          await queueDbRequest('batch_job_queue', {
+            method: 'PATCH',
+            query: `?id=eq.${encodeURIComponent(tId)}`,
+            prefer: 'return=minimal',
+            body: {
+              status: 'already_applied',
+              screenshot_path: leadProofShot || null,
+              worker_id: null,
+              locked_at: null,
+              updated_at: new Date().toISOString(),
+            },
+          }).catch(() => {});
+        }
+      }
+      return {
+        workerId,
+        jobUrl,
+        company,
+        role,
+        applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+        screenshotUrl: leadProofShot,
+        succeeded: 0,
+        failed: 0,
+        total: allSiblingAwlIds.length,
+        scrapedQaCount: 0,
+        alreadyApplied: true,
+      };
+    } else if (deadJob) {
       console.log(`❌ [${workerId}] Genuine job expiration confirmed on Workday — skipping remaining sibling candidates.`);
       break;
     }
@@ -785,6 +817,7 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
         continue;
       } else {
         console.log(`\nℹ️ [${workerId}] All ${candidatePool.length} candidate(s) in list have already applied to this job (${company}).`);
+        allCandidatesAlreadyApplied = true;
         break;
       }
     }
@@ -835,7 +868,38 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
       }).catch(() => {});
     } catch {}
   } else {
-    if (deadJob) {
+    if (allCandidatesAlreadyApplied) {
+      console.log(`\nℹ️ [${workerId}] Marking batch_job_queue row(s) as 'already_applied' for "${company}" (${jobUrl})...`);
+      if (allTaskIds.length > 0) {
+        for (const tId of allTaskIds) {
+          await queueDbRequest('batch_job_queue', {
+            method: 'PATCH',
+            query: `?id=eq.${encodeURIComponent(tId)}`,
+            prefer: 'return=minimal',
+            body: {
+              status: 'already_applied',
+              screenshot_path: leadProofShot || null,
+              worker_id: null,
+              locked_at: null,
+              updated_at: new Date().toISOString(),
+            },
+          }).catch(() => {});
+        }
+      }
+      return {
+        workerId,
+        jobUrl,
+        company,
+        role,
+        applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+        screenshotUrl: leadProofShot,
+        succeeded: 0,
+        failed: 0,
+        total: allSiblingAwlIds.length,
+        scrapedQaCount: 0,
+        alreadyApplied: true,
+      };
+    } else if (deadJob) {
       // RULE C: Expired link -> no retry, direct single-row upsert into failed_jobs
       console.log(`\n❌ [${workerId}] Genuine job expiration confirmed for "${company}" (${jobUrl}). Upserting single row to failed_jobs...`);
       const { recordFailedJob, purgeDeadJobUrlFromQueue } = await import('./supabaseClient.mjs');

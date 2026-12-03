@@ -23,7 +23,7 @@ export const WORKDAY_STATES = {
  * @param {boolean} [options.triggerHydration=true] Dispatch micro-scroll/resize to awaken hydration if blank
  * @returns {Promise<boolean>} True if form controls or stable wizard state mounted, false on timeout
  */
-export async function waitForWorkdayFormRender(page, { timeoutMs = 45000, triggerHydration = true } = {}) {
+export async function waitForWorkdayFormRender(page, { timeoutMs = 60000, triggerHydration = true } = {}) {
   if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return false;
 
   const startTime = Date.now();

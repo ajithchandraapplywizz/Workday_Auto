@@ -855,7 +855,7 @@ export async function handleAdaptiveGateway(page, mode = 'signin') {
   // Wait dynamically for gateway or form elements to hydrate before scanning
   try {
     const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    await waitForWorkdayFormRender(page, { timeoutMs: 30000 });
+    await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
   } catch {}
   await page.waitForTimeout(400).catch(() => {});
 
@@ -891,7 +891,7 @@ export async function handleAdaptiveGateway(page, mode = 'signin') {
       if (await btn.isVisible().catch(() => false)) {
         if (await isInNavOrHeader(btn)) continue;
         await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
-        await page.waitForTimeout(2000).catch(() => {});
+        await page.waitForTimeout(5000).catch(() => {});
         break;
       }
     }
@@ -985,7 +985,7 @@ export async function clickGatewayCreateAccount(page) {
   if (ssoBtn) {
     gatewayLog('   Clicking "Sign in with email" before switching to Create Account...');
     await ssoBtn.click({ force: true }).catch(() => ssoBtn.evaluate(e => e.click()));
-    await page.waitForTimeout(1500).catch(() => {});
+    await page.waitForTimeout(5000).catch(() => {});
   }
 
   // Fast direct locator path for Workday's canonical Create Account link/tab
@@ -1426,7 +1426,7 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       // Patiently wait dynamically up to 45s for the page content, inputs, or wizard to hydrate
       try {
         const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-        await waitForWorkdayFormRender(page, { timeoutMs: 45000 });
+        await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
       } catch {}
 
       if (await isWorkdayWizardVisible(page)) {
