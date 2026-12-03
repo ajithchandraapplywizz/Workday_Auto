@@ -1352,7 +1352,7 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       await page.waitForTimeout(1200).catch(() => {});
 
       // Prefer "Autofill with Resume" for Stage 3 submissions when candidate has a resume
-      // (unless explicitly disabled or in Stage 1 scan-only mode).
+      // (use "Apply Manually" in Stage 1 scanning mode).
       const preferAutofillWithResume = Boolean(
         profile?._useAutofillWithResume === true
         || String(process.env.WORKDAY_AUTOFILL_RESUME || '').toLowerCase() === 'true'
