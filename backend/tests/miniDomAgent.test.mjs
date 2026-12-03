@@ -27,10 +27,17 @@ test('Stage 1 Scan Mode: synthesizeRemediationAnswer applies scan bypass policy'
   assert.equal(ddRes.answer, 'Shift A');
   assert.equal(ddRes.source, 'scan_bypass');
 
-  // Text date bypass
+  // Text date bypass uses today's date (MM/DD/YYYY)
+  const d = new Date();
+  const expectedToday = `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}/${d.getFullYear()}`;
   const dtRes = await synthesizeRemediationAnswer({ controlType: 'text', label: 'Available Date' }, profile);
-  assert.equal(dtRes.answer, '01/01/2026');
+  assert.equal(dtRes.answer, expectedToday);
   assert.equal(dtRes.source, 'scan_bypass');
+
+  // Desired salary bypass uses numeric value
+  const salRes = await synthesizeRemediationAnswer({ controlType: 'text', label: 'Desired Salary' }, profile);
+  assert.equal(salRes.answer, '80000');
+  assert.equal(salRes.source, 'scan_bypass');
 });
 
 test('Stage 3 Submission Mode: prioritize pre-resolved answers from Stage 2 resolved_answers', async () => {

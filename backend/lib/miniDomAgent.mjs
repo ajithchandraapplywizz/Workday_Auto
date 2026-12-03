@@ -213,12 +213,12 @@ export async function inspectUncommittedOrErrorFields(page) {
  * @returns {Promise<{ answer: any, source: string, confidence: number }>}
  */
 export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}) {
-  const isScanMode = Boolean(profile?._isScanOnly || profile?._isClusterBlueprint);
+  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
   const label = field.label || '';
   const lower = label.toLowerCase();
   const options = field.options || [];
 
-  // 1. Stage 1: Exploratory Scanning Bypass Mode
+  // 1. Stage 1: Exploratory Scanning Bypass Mode (never saved to QA Bank or used in Stage 3)
   if (isScanMode) {
     if (field.controlType === 'checkbox') {
       return { answer: 'true', source: 'scan_bypass', confidence: 1.0 };
@@ -227,10 +227,16 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
       const preferred = options.find((o) => !/select|choose/i.test(o)) || options[0];
       return { answer: preferred, source: 'scan_bypass', confidence: 1.0 };
     }
-    if (/date/i.test(lower)) {
-      return { answer: '01/01/2026', source: 'scan_bypass', confidence: 1.0 };
+    if (field.controlType === 'date' || /date|available.*start|when\s*can\s*you/i.test(lower)) {
+      const d = new Date();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return { answer: `${mm}/${dd}/${d.getFullYear()}`, source: 'scan_bypass', confidence: 1.0 };
     }
-    if (/year|experience|number/i.test(lower)) {
+    if (/salary|compensation|pay|wage|hourly|rate|desired/i.test(lower)) {
+      return { answer: '80000', source: 'scan_bypass', confidence: 1.0 };
+    }
+    if (/year|experience|number/i.test(lower) || field.controlType === 'number') {
       return { answer: '1', source: 'scan_bypass', confidence: 1.0 };
     }
     return { answer: 'N/A', source: 'scan_bypass', confidence: 1.0 };

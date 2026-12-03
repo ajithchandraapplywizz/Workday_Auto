@@ -1358,6 +1358,7 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         || String(process.env.WORKDAY_AUTOFILL_RESUME || '').toLowerCase() === 'true'
         || (
           profile?._isScanOnly !== true
+          && profile?._isScanning !== true
           && profile?._useAutofillWithResume !== false
           && (profile?._resumePath || profile?._resumeUrl || profile?.resume_url)
         )
@@ -1422,10 +1423,10 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       try { await page.waitForLoadState('domcontentloaded', { timeout: 10000 }); } catch {}
       try { await page.waitForLoadState('networkidle', { timeout: 4000 }); } catch {}
 
-      // Patiently wait dynamically up to 30s for the page content, inputs, or wizard to hydrate
+      // Patiently wait dynamically up to 45s for the page content, inputs, or wizard to hydrate
       try {
         const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-        await waitForWorkdayFormRender(page, { timeoutMs: 30000 });
+        await waitForWorkdayFormRender(page, { timeoutMs: 45000 });
       } catch {}
 
       if (await isWorkdayWizardVisible(page)) {
