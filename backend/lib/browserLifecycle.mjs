@@ -360,8 +360,8 @@ export async function acquireBrowserSlot(workerId = 'worker', maxSlots = null) {
 
   return new Promise((resolve, reject) => {
     let checkTimer = null;
-    const waitStartTime = Date.now();
-    const SLOT_WAIT_TIMEOUT_MS = 120000; // 2 minutes max
+    let waitStartTime = Date.now();
+    const SLOT_WAIT_TIMEOUT_MS = 180000; // 3 minutes max per wait cycle
     const cleanup = () => {
       if (checkTimer) {
         clearInterval(checkTimer);
@@ -400,12 +400,16 @@ export async function acquireBrowserSlot(workerId = 'worker', maxSlots = null) {
         return;
       }
 
-      // Safety timeout (120s): if slots leaked or blocked, clear stale slots and grant slot
+      // Safety check (180s): NEVER force-grant a concurrent browser while a live browser is still active.
+      // Only reclaim if activeBrowsers.size === 0 (meaning a slot leaked without a live browser).
       if (Date.now() - waitStartTime > SLOT_WAIT_TIMEOUT_MS) {
+        if (activeBrowsers.size >= effectiveMax) {
+          waitStartTime = Date.now();
+          return;
+        }
         cleanup();
         const idx = waitingQueue.indexOf(queueItem);
         if (idx !== -1) waitingQueue.splice(idx, 1);
-        console.warn(`⚠️ [SLOT GUARD] ${workerId} timed out waiting for browser slot (>120s). Force-granting slot.`);
         activeSlots.clear();
         activeSlots.add(workerId);
         markInstanceActive();

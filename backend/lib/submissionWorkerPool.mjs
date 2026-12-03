@@ -547,6 +547,7 @@ export async function getRemainingReadyForReviewCount() {
       .select('*', { count: 'exact', head: true })
       .in('status', ['ready_for_review', 'applying'])
       .eq('is_fully_answered', true)
+      .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
       .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.not.ilike.%submitted-applications%')
       .neq('status', 'submitted')
       .neq('status', 'completed')
@@ -615,8 +616,8 @@ export async function claimNextTask(workerId) {
       .eq('status', 'applying');
 
     if (typeof rawApplyingCount === 'number' && rawApplyingCount >= maxConcurrent) {
-      // Proactively reap any stale / expired leases right now (>2m cutoff)
-      const reaped = await reapExpiredLeases(2).catch(() => []);
+      // Proactively reap any stale / expired leases right now (>8m cutoff)
+      const reaped = await reapExpiredLeases(8).catch(() => []);
       const remainingApplying = rawApplyingCount - (reaped?.length || 0);
       if (remainingApplying >= maxConcurrent) {
         return null;
@@ -749,7 +750,7 @@ export async function claimNextTask(workerId) {
       candidates = retryCandidates2 || [];
     }
 
-    // 4. Fallback for any unsubmitted ready_for_review applications (e.g. tasks reset to ready_for_review)
+    // 4. Fallback for any unsubmitted ready_for_review applications (respecting 60s retry cooldown & 3/3 attempt cap)
     if (!candidates || candidates.length === 0) {
       let retryQuery3 = supabase
         .from('job_distributions')
@@ -758,7 +759,9 @@ export async function claimNextTask(workerId) {
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
         .neq('status', 'submitted')
         .neq('status', 'completed')
-        .neq('status', 'archived');
+        .neq('status', 'archived')
+        .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
+        .lte('updated_at', retryCooldownCutoff);
 
       const { data: retryCandidates3, error: r3Err } = await retryQuery3
         .order('updated_at', { ascending: true })
@@ -770,6 +773,17 @@ export async function claimNextTask(workerId) {
     if (!candidates || candidates.length === 0) return null;
 
     for (const cand of candidates) {
+      // Hard guard: never claim a task that already exhausted 3/3 attempts — finalize it as failed instead
+      if (getSubmissionAttemptCount(cand.error_message) >= 3) {
+        await supabase
+          .from('job_distributions')
+          .update({ status: 'failed', worker_id: null, worker_leased_at: null, updated_at: now })
+          .eq('id', cand.id)
+          .eq('status', 'ready_for_review')
+          .neq('status', 'submitted')
+          .neq('status', 'completed');
+        continue;
+      }
       // Atomic CAS claim directly on job_distributions row:
       // Strictly claims ONLY IF status is currently 'ready_for_review' and application is not already submitted
       const { data: claimed, error: claimErr } = await supabase
@@ -884,7 +898,7 @@ export async function sendTaskHeartbeat(taskId, workerId) {
 
  */
 
-export async function reapExpiredLeases(timeoutMinutes = 3) {
+export async function reapExpiredLeases(timeoutMinutes = 8) {
 
   if (!supabase || !canExecuteWorkers()) return [];
 
@@ -898,7 +912,7 @@ export async function reapExpiredLeases(timeoutMinutes = 3) {
 
     const { data: expiredByTime } = await supabase
       .from('job_distributions')
-      .select('id, worker_id, applywizz_id, application_submitted_screenshot_url')
+      .select('id, worker_id, applywizz_id, error_message, application_submitted_screenshot_url')
       .eq('status', 'applying')
       .neq('status', 'submitted')
       .neq('status', 'completed')
@@ -906,7 +920,7 @@ export async function reapExpiredLeases(timeoutMinutes = 3) {
 
     const { data: expiredByNull } = await supabase
       .from('job_distributions')
-      .select('id, worker_id, applywizz_id, application_submitted_screenshot_url')
+      .select('id, worker_id, applywizz_id, error_message, application_submitted_screenshot_url')
       .eq('status', 'applying')
       .neq('status', 'submitted')
       .neq('status', 'completed')
@@ -923,14 +937,18 @@ export async function reapExpiredLeases(timeoutMinutes = 3) {
 
     const reapedRows = [];
     for (const exp of expired) {
+      const exhausted = getSubmissionAttemptCount(exp.error_message) >= 3;
+      const preservedErr = exp.error_message && /\[Attempt\s*\d+\/\d+/i.test(exp.error_message)
+        ? exp.error_message
+        : `Worker lease expired (> ${timeoutMinutes}m). Returned to ready_for_review.`;
       // Single-ID CAS update checking previous status 'applying'
       const { data: updated, error: updErr } = await supabase
         .from('job_distributions')
         .update({
-          status: 'ready_for_review',
+          status: exhausted ? 'failed' : 'ready_for_review',
           worker_id: null,
           worker_leased_at: null,
-          error_message: `Worker lease expired (> ${timeoutMinutes}m). Returned to ready_for_review.`,
+          error_message: preservedErr,
           updated_at: now,
         })
         .eq('id', exp.id)

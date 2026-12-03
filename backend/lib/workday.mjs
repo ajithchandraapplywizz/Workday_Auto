@@ -192,7 +192,7 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
   // Wait patiently for Workday wizard / DOM text to hydrate post-login before ever reloading
   try {
     const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    await waitForWorkdayFormRender(page, { timeoutMs: 22000, triggerHydration: false });
+    await waitForWorkdayFormRender(page, { timeoutMs: 180000, triggerHydration: false });
   } catch {}
 
   if (await isWorkdayAlreadyApplied(page)) {
@@ -375,7 +375,11 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
   }
 
   // 4. Return to Sign In page and attempt login with registered credentials
+  if (await isWorkdayWizardVisible(page)) {
+    return finishSuccessfulLogin(page, mode, profile);
+  }
   console.log('   🔁 Navigating to Sign In page to log in with registered credentials...');
+  await clickGatewaySignIn(page).catch(() => {});
   await handleAdaptiveGateway(page, 'signin');
   const retryLogin = await workdayLogin(page, email, effectivePassword);
   if (retryLogin === true || await isWorkdayWizardVisible(page)) {
@@ -478,7 +482,7 @@ export async function isWorkdayLogin(page) {
   // Patiently wait for form fields or stepper to render if page is loading
   try {
     const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
+    await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
   } catch {}
 
   const scan = await prescanGatewayElements(page);
@@ -557,7 +561,7 @@ export async function workdayLogin(page, email, password) {
   // Wait dynamically for sign-in or create account form to finish rendering
   try {
     const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
+    await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
   } catch {}
 
   // 0. Safety Net: If on Password Reset Form, complete password reset first
@@ -653,7 +657,7 @@ export async function workdayLogin(page, email, password) {
     const { isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
     if (await isPageBlankOrHydrating(page).catch(() => false)) {
       console.log('    ⏳ [WorkdayLogin] Sign-in inputs not visible yet — page is still blank / hydrating. Waiting dynamically up to 30s...');
-      await waitForWorkdayFormRender(page, { timeoutMs: 60000 }).catch(() => {});
+      await waitForWorkdayFormRender(page, { timeoutMs: 180000 }).catch(() => {});
       // Re-scan inputs after dynamic hydration
       const freshEmailInputs = await page.$$([
         'input[data-automation-id*="email" i]',
@@ -681,6 +685,37 @@ export async function workdayLogin(page, email, password) {
         'input[id*="password" i]:not([id*="verify" i])'
       ].join(', '));
       for (const inp of freshPwdInputs) {
+        if (await inp.isVisible().catch(() => false)) {
+          await humanTypeLoginInput(page, inp, password);
+          passwordFilled = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!emailFilled || !passwordFilled) {
+    if (await isWorkdayWizardVisible(page).catch(() => false)) {
+      console.log('    ✅ Already on Workday application wizard — skipping Sign In form.');
+      return true;
+    }
+    if (await isWorkdayVerificationPage(page).catch(() => false)) {
+      return 'needs-verification';
+    }
+    // If still on Create Account or gateway screen, click Sign In link/button once and re-scan
+    const switched = await clickGatewaySignIn(page).catch(() => false);
+    if (switched) {
+      await page.waitForTimeout(1500);
+      const retryEmail = await page.$$('input[data-automation-id*="email" i], input[type="email"], input[name*="email" i], input[aria-label*="email" i]');
+      for (const inp of retryEmail) {
+        if (await inp.isVisible().catch(() => false)) {
+          await humanTypeLoginInput(page, inp, email);
+          emailFilled = true;
+          break;
+        }
+      }
+      const retryPwd = await page.$$('input[data-automation-id*="password" i]:not([data-automation-id*="verify" i]), input[type="password"]');
+      for (const inp of retryPwd) {
         if (await inp.isVisible().catch(() => false)) {
           await humanTypeLoginInput(page, inp, password);
           passwordFilled = true;
@@ -888,7 +923,7 @@ export async function workdayCreateAccount(page, email, givenPassword) {
     const { isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
     if (await isPageBlankOrHydrating(page).catch(() => false)) {
       console.log('   ⏳ [WorkdayCreateAccount] Create Account form still hydrating. Waiting dynamically up to 25s...');
-      await waitForWorkdayFormRender(page, { timeoutMs: 25000 }).catch(() => {});
+      await waitForWorkdayFormRender(page, { timeoutMs: 180000 }).catch(() => {});
       const retrySubmitBtns = (await page.$$([
         'button[data-automation-id="createAccountSubmitButton"]',
         '[data-automation-id="createAccountSubmitButton"]',
@@ -937,6 +972,12 @@ export async function workdayCreateAccount(page, email, givenPassword) {
   // Check for email verification
   if (await isWorkdayVerificationPage(page)) {
     console.log(`   📩 Workday account created for ${email}, tenant requires email verification.`);
+    return password;
+  }
+
+  // If still on Create Account tab after submission, switch to Sign In tab so retryLogin can find inputs
+  if (!(await isWorkdayWizardVisible(page).catch(() => false))) {
+    await clickGatewaySignIn(page).catch(() => {});
   }
 
   return password;
@@ -1019,7 +1060,7 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
         const { waitForWorkdayFormRender, isPageBlankOrHydrating } = await import('./stateDetector.mjs');
         if (await isPageBlankOrHydrating(page).catch(() => false)) {
           console.log('   ⏳ [handleWorkday] Page shell mounted but content blank / hydrating. Waiting dynamically up to 30s...');
-          await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
+          await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
         }
       } catch {}
       if (!await isWorkdayLogin(page)) {

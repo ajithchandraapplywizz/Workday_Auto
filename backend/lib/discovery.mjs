@@ -645,7 +645,7 @@ export async function ensureWorkdayApplicationWizard(page, { mode = 'signin', pr
   if (!await isWorkdayWizardVisible(page)) {
     try {
       const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-      await waitForWorkdayFormRender(page, { timeoutMs: 20000, triggerHydration: false });
+      await waitForWorkdayFormRender(page, { timeoutMs: 180000, triggerHydration: false });
     } catch {}
     if (await isWorkdayWizardVisible(page)) {
       return { entered: true, method: 'post-wait-wizard' };
@@ -855,7 +855,7 @@ export async function handleAdaptiveGateway(page, mode = 'signin') {
   // Wait dynamically for gateway or form elements to hydrate before scanning
   try {
     const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
+    await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
   } catch {}
   await page.waitForTimeout(400).catch(() => {});
 
@@ -1426,7 +1426,7 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       // Patiently wait dynamically up to 45s for the page content, inputs, or wizard to hydrate
       try {
         const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-        await waitForWorkdayFormRender(page, { timeoutMs: 60000 });
+        await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
       } catch {}
 
       if (await isWorkdayWizardVisible(page)) {

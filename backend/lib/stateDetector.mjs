@@ -23,12 +23,12 @@ export const WORKDAY_STATES = {
  * @param {boolean} [options.triggerHydration=true] Dispatch micro-scroll/resize to awaken hydration if blank
  * @returns {Promise<boolean>} True if form controls or stable wizard state mounted, false on timeout
  */
-export async function waitForWorkdayFormRender(page, { timeoutMs = 60000, triggerHydration = true } = {}) {
+export async function waitForWorkdayFormRender(page, { timeoutMs = 180000, triggerHydration = true } = {}) {
   if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return false;
 
   const startTime = Date.now();
   let hydrated = false;
-  let hasAttemptedReload = false;
+  let reloadCount = 0;
 
   // 1. Initial wait for loading spinners/progressbars to detach
   try {
@@ -110,12 +110,11 @@ export async function waitForWorkdayFormRender(page, { timeoutMs = 60000, trigge
 
     const elapsed = Date.now() - startTime;
 
-    // Last-resort fallback: Wait up to ~26s for DOM text/inputs to hydrate naturally;
-    // only reload if the page shell/spinner is still completely blank near the end of the wait.
-    const reloadThresholdMs = Math.max(timeoutMs - 4000, 26000);
-    if (triggerHydration && !hasAttemptedReload && elapsed > reloadThresholdMs && (status.hasStepper || status.hasSpinner) && status.bodyLen < 120 && typeof page.reload === 'function') {
-      hasAttemptedReload = true;
-      console.log(`   🔄 [WorkdayHydration] Form content still blank after ${Math.round(elapsed / 1000)}s — reloading page once as last resort...`);
+    // Reload up to 2 times (at ~60s and ~120s) if the page shell/spinner is still blank
+    const nextReloadThresholdMs = reloadCount === 0 ? Math.min(60000, Math.max(timeoutMs - 4000, 26000)) : 120000;
+    if (triggerHydration && reloadCount < 2 && elapsed > nextReloadThresholdMs && (status.hasStepper || status.hasSpinner) && status.bodyLen < 120 && typeof page.reload === 'function') {
+      reloadCount++;
+      console.log(`   🔄 [WorkdayHydration] Form content still blank after ${Math.round(elapsed / 1000)}s — reloading page (attempt ${reloadCount}/2)...`);
       await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
       await page.waitForTimeout(2000).catch(() => {});
       continue;

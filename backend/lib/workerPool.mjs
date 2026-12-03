@@ -1011,7 +1011,7 @@ export async function executeWorkerTask({
       // Patiently wait for dynamic page hydration before jumping to auth recovery or declaring failure
       try {
         const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-        await waitForWorkdayFormRender(page, { timeoutMs: 12000 });
+        await waitForWorkdayFormRender(page, { timeoutMs: 180000 });
       } catch {}
       let wizardNow = await isWorkdayWizardVisible(page).catch(() => false);
 
@@ -1566,7 +1566,7 @@ export async function executeWorkerTask({
           const { detectWorkdayStep, isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
           if (!isSuccessStatus && await isPageBlankOrHydrating(page).catch(() => false)) {
             console.log(`   ⏳ [${workerId}] Page shell mounted but content still blank / hydrating. Waiting dynamically up to 35s before screenshot...`);
-            await waitForWorkdayFormRender(page, { timeoutMs: 35000 }).catch(() => {});
+            await waitForWorkdayFormRender(page, { timeoutMs: 180000 }).catch(() => {});
           }
           detectedStep = await detectWorkdayStep(page).catch(() => null);
           onReviewPage = String(detectedStep || profile?._currentStep || '').toLowerCase().includes('review');

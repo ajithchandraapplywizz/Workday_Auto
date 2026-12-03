@@ -3115,7 +3115,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     currentIteration++;
 
     // Guard: Wait for dynamic form render & hydration on every wizard iteration
-    await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 180000 }).catch(() => {});
 
     const refreshed = await refreshWorkdayPageOnce(page);
     let stepName = await detectWorkdayStep(page);
@@ -4335,7 +4335,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
       }
 
       inPageLog('  ✅ Workday authentication confirmed — waiting for first wizard step hydration...');
-      await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+      await waitForWorkdayFormRender(page, { timeoutMs: 180000 }).catch(() => {});
       await page.waitForTimeout(300);
 
       const status = await runWorkdayWizardLoop(page, profile, plan, { confirmSubmit, dryRun, workdayEmail, workdayPassword, mode });

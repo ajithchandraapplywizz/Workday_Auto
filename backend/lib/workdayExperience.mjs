@@ -2245,38 +2245,47 @@ export async function deleteCategoryRowsIfPresent(page) {
  * delete rows 2..N via their trash/delete icon so ONLY the single latest Work Experience
  * block remains, preventing multi-row validation errors and speeding up Step 2.
  */
-async function deleteExtraWorkExperienceRows(page) {
+/**
+ * Shared helper: deletes extra (>1) cards in Work Experience or Education via their
+ * trash/delete button so ONLY the 1st (most recent) card remains.
+ */
+async function deleteExtraSectionRows(page, sectionType) {
+  const isWork = sectionType === 'work';
+  const label = isWork ? 'Work Experience' : 'Education';
   let deleted = 0;
-  for (let pass = 0; pass < 12; pass++) {
-    const clicked = await page.evaluate(() => {
-      let workSection = document.querySelector(
-        '[data-automation-id*="workExperienceSection" i], [data-automation-id*="work-experience-section" i], [data-automation-id*="workExperiencePanelSet" i], [data-automation-id="workExperience"]'
-      );
-      if (!workSection) {
-        const heading = Array.from(document.querySelectorAll('h2, h3, h4, legend, span[data-automation-id*="section" i]'))
-          .find((el) => /^\s*work\s*experience\s*$/i.test(el.textContent || ''));
-        workSection = heading?.closest('section, [role="group"], [data-automation-id*="Section" i], [data-automation-id*="Panel" i]') || heading?.parentElement?.parentElement;
-      }
-      if (!workSection) return false;
 
-      // Collect all delete/trash buttons inside the Work Experience section
-      const deleteButtons = Array.from(workSection.querySelectorAll(
-        'button[data-automation-id*="delete" i], button[data-automation-id*="remove" i], button[aria-label*="delete" i], button[aria-label*="remove" i], [data-automation-id="panel-set-delete-button"]'
+  for (let pass = 0; pass < 12; pass++) {
+    const clicked = await page.evaluate((isWorkFlag) => {
+      const sectionSelectors = isWorkFlag
+        ? '[data-automation-id*="workExperienceSection" i], [data-automation-id*="work-experience-section" i], [data-automation-id*="workExperiencePanelSet" i], [data-automation-id="workExperience"]'
+        : '[data-automation-id*="educationSection" i], [data-automation-id*="education-section" i], [data-automation-id*="educationPanelSet" i], [data-automation-id="education"]';
+      let section = document.querySelector(sectionSelectors);
+      if (!section) {
+        const headingRe = isWorkFlag ? /^\s*work\s*experience\s*$/i : /^\s*education\s*$/i;
+        const heading = Array.from(document.querySelectorAll('h2, h3, h4, legend, span[data-automation-id*="section" i]'))
+          .find((el) => headingRe.test(el.textContent || ''));
+        section = heading?.closest('section, [role="group"], [data-automation-id*="Section" i], [data-automation-id*="Panel" i]') || heading?.parentElement?.parentElement;
+      }
+      if (!section) return false;
+
+      const deleteButtons = Array.from(section.querySelectorAll(
+        'button[data-automation-id*="delete" i], button[data-automation-id*="remove" i], button[aria-label*="delete" i], button[aria-label*="remove" i], button[title*="delete" i], button[title*="remove" i], [data-automation-id="panel-set-delete-button"], [data-automation-id="delete-button"]'
       )).filter((btn) => {
         if (!(btn.offsetParent !== null || btn.getClientRects().length > 0)) return false;
         const txt = (btn.textContent || '').trim().toLowerCase();
         const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
+        const title = (btn.getAttribute('title') || '').trim().toLowerCase();
         const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
-        return /delete|remove|trash/i.test(auto) || /delete|remove/i.test(aria) || /^(delete|remove)$/i.test(txt);
+        return /delete|remove|trash/i.test(auto) || /delete|remove|trash/i.test(aria) || /delete|remove|trash/i.test(title) || /^(delete|remove)$/i.test(txt);
       });
 
-      // Keep the 1st work experience row; delete any row from index 1 onwards
+      // Keep index 0 (most recent card); strictly delete extra cards from index 1 onwards
       if (deleteButtons.length <= 1) return false;
       const targetBtn = deleteButtons[deleteButtons.length - 1];
       targetBtn.scrollIntoView?.({ block: 'center' });
       targetBtn.click();
       return true;
-    }).catch(() => false);
+    }, isWork).catch(() => false);
 
     if (!clicked) break;
     deleted++;
@@ -2292,70 +2301,21 @@ async function deleteExtraWorkExperienceRows(page) {
       });
       if (confirmBtn) confirmBtn.click();
     }).catch(() => {});
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(350);
   }
+
   if (deleted > 0) {
-    console.log(`    🗑️  Deleted ${deleted} extra Work Experience row(s) — keeping only 1 latest experience`);
+    console.log(`    🗑️  Deleted ${deleted} extra ${label} row(s) — keeping only 1 latest card`);
   }
   return deleted;
 }
 
-/**
- * When Autofill with Resume (or prior draft) populates multiple Education blocks,
- * delete rows 2..N via their trash/delete icon so ONLY the single latest Education
- * block remains. If only 1 Education row exists, do NOT delete it.
- */
+async function deleteExtraWorkExperienceRows(page) {
+  return deleteExtraSectionRows(page, 'work');
+}
+
 async function deleteExtraEducationRows(page) {
-  let deleted = 0;
-  for (let pass = 0; pass < 12; pass++) {
-    const clicked = await page.evaluate(() => {
-      let eduSection = document.querySelector(
-        '[data-automation-id*="educationSection" i], [data-automation-id*="education-section" i], [data-automation-id*="educationPanelSet" i], [data-automation-id="education"]'
-      );
-      if (!eduSection) {
-        const heading = Array.from(document.querySelectorAll('h2, h3, h4, legend, span[data-automation-id*="section" i]'))
-          .find((el) => /^\s*education\s*$/i.test(el.textContent || ''));
-        eduSection = heading?.closest('section, [role="group"], [data-automation-id*="Section" i], [data-automation-id*="Panel" i]') || heading?.parentElement?.parentElement;
-      }
-      if (!eduSection) return false;
-
-      const deleteButtons = Array.from(eduSection.querySelectorAll(
-        'button[data-automation-id*="delete" i], button[data-automation-id*="remove" i], button[aria-label*="delete" i], button[aria-label*="remove" i], [data-automation-id="panel-set-delete-button"]'
-      )).filter((btn) => {
-        if (!(btn.offsetParent !== null || btn.getClientRects().length > 0)) return false;
-        const txt = (btn.textContent || '').trim().toLowerCase();
-        const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-        const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
-        return /delete|remove|trash/i.test(auto) || /delete|remove/i.test(aria) || /^(delete|remove)$/i.test(txt);
-      });
-
-      // Keep the 1st education row; only delete extras from index 1 onwards
-      if (deleteButtons.length <= 1) return false;
-      const targetBtn = deleteButtons[deleteButtons.length - 1];
-      targetBtn.scrollIntoView?.({ block: 'center' });
-      targetBtn.click();
-      return true;
-    }).catch(() => false);
-
-    if (!clicked) break;
-    deleted++;
-    await page.waitForTimeout(450);
-
-    await page.evaluate(() => {
-      const modal = document.querySelector('[role="dialog"], [data-automation-id*="modal"], [data-automation-id*="dialog"]');
-      if (!modal) return;
-      const confirmBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
-        const t = (b.textContent || '').trim().toLowerCase();
-        return /^(delete|yes|confirm|ok|remove)$/i.test(t);
-      });
-      if (confirmBtn) confirmBtn.click();
-    }).catch(() => {});
-    await page.waitForTimeout(300);
-  }
-  if (deleted > 0) {
-    console.log(`    🗑️  Deleted ${deleted} extra Education row(s) — keeping only 1 latest education`);
-  }
-  return deleted;
+  return deleteExtraSectionRows(page, 'education');
 }
 
 export async function handleStep2MyExperience(page, profile = {}) {
@@ -2512,9 +2472,13 @@ export async function handleStep2MyExperience(page, profile = {}) {
     await deleteCategoryRowsIfPresent(page);
     console.log('\n  ▶ EDUCATION (school from Supabase/default; degree from resume + LLM analysis)');
     for (const spec of EDUCATION_CORE_FIELDS) {
-    const ok = await fillFieldAtAnyCost(page, 'Education', 'education', spec, profile, qaStore, url);
-    if (ok) filled++;
-    else failed++;
+      if (profile._repairedEduTo && spec.label === 'To') {
+        console.log('  ┌── Education › To ──\n  │  repaired previously — skipping overwrite\n  └──');
+        continue;
+      }
+      const ok = await fillFieldAtAnyCost(page, 'Education', 'education', spec, profile, qaStore, url);
+      if (ok) filled++;
+      else failed++;
     }
   } else {
     if (!educationOnPage) console.log('  ℹ️  Education section not on this application — skipping');
@@ -2571,6 +2535,22 @@ export async function handleStep2MyExperience(page, profile = {}) {
         requiredOnly: false,
       });
       await page.waitForTimeout(400);
+
+      // If Education also has a date validation error, repair Education To and lock it against rescan overwrites
+      const eduStillError = await page.evaluate(() => /must end after start date/i.test(document.body?.innerText || '')).catch(() => false);
+      if (eduStillError && hasEducationSection) {
+        const safeEduTo = String(new Date().getFullYear());
+        console.log(`    Fixing Education To year with: ${safeEduTo}`);
+        await fillWorkdayDateField(page, {
+          labelPattern: '^To\\b|^End\\s*(Date|Year)?',
+          sectionType: 'education',
+          value: safeEduTo,
+          mode: 'year',
+          requiredOnly: false,
+        });
+        profile._repairedEduTo = true;
+        await page.waitForTimeout(400);
+      }
     }
   }
 
