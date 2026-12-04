@@ -20,14 +20,17 @@ import {
   isWorkdayJobPageMissing,
   isWorkdayWizardVisible,
   ensureWorkdayApplicationWizard,
+  dismissAuthPopupIfInPageExists,
   extractWorkdayCompanyName,
   extractJobRoleFromDom,
   isWorkdayAlreadyApplied,
+  isForbiddenSocialSsoElement,
 } from './discovery.mjs';
 import { findField, handleDropdown, handleHierarchicalDropdown, handleSearchableDropdown, clickVisiblePromptOption, verifyDropdownFilled, fuzzyScore } from './fields.mjs';
 import { takeScreenshot, logToCSV } from './reporter.mjs';
 import { isSubmitButton } from './scanner.mjs';
 import { handleWorkday, isWorkdayLogin } from './workday.mjs';
+import { handlePostSubmitCandidateHomeAuth } from './postSubmitAuth.mjs';
 import { loadProfile, mapLabelToProfileValue, resolveField, safeAskHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
 import { peekClientAnswer } from './clientAnswer.mjs';
 import { getResumePathForApply, findExistingResumeFile } from './resumeParser.mjs';
@@ -45,7 +48,7 @@ import {
 import { runStepDomPrep } from './stepDomPrep.mjs';
 import { rapidAdvanceOnce, RAPID, waitForWizardProgress } from './workdayRapidAdvance.mjs';
 import { recordClientApplication, tryUsePreviousApplication } from './applicationHistory.mjs';
-import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, registerActiveBrowser, unregisterActiveBrowser, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, registerActiveBrowser, unregisterActiveBrowser, markBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import {
   fillSourceFieldAuto,
   getReferralSourceDisplay,
@@ -463,14 +466,14 @@ async function findResumeFileInput(page) {
       const text = (current.textContent || '').toLowerCase().replace(/\s+/g, ' ');
       const auto = (current.getAttribute?.('data-automation-id') || '').toLowerCase();
       const hasCoverLetter = /cover\s*letter|additional\s*attachment|supporting\s*document/i.test(text) || /coverletter|additionalattachment/i.test(auto);
-      const hasResume = /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files here|select files/i.test(text) || /resume|\bcv\b|fileupload|file-upload/i.test(auto);
+      const hasResume = /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files? here|select files?/i.test(text) || /resume|\bcv\b|fileupload|file-upload/i.test(auto);
 
       if (hasCoverLetter && !hasResume) {
         return -100;
       }
       if (hasResume) score += 50;
-      if (/upload a file|drop files here|select files|attachments?/i.test(text)) score += 20;
-      if (/file-?upload|fileupload|attachment/i.test(auto)) score += 25;
+      if (/upload a file|drop files? here|select files?|attachments?/i.test(text)) score += 20;
+      if (/file-?upload|fileupload|attachment|drop-?zone/i.test(auto)) score += 25;
     }
     const accept = (node.getAttribute('accept') || '').toLowerCase();
     if (/pdf|doc|\*/.test(accept) || !accept) score += 5;
@@ -553,6 +556,15 @@ async function waitForResumeUploadComplete(page, expectedFileName = '') {
   return false;
 }
 
+function getResumeMimeType(fileName = '') {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower.endsWith('.doc')) return 'application/msword';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  return 'application/pdf';
+}
+
 /**
  * Upload resume PDF from resumes/ into Workday file input (no OS picker).
  * Re-resolves absolute path if the given path is stale/missing.
@@ -625,35 +637,75 @@ export async function handleWorkdayResumeUpload(page, resumePath, profile = null
 
   const resumeUploadSectionMatches = await page.evaluate(() => {
     const hasUploadWidget = Boolean(document.querySelector(
-      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload"]'
+      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="select-file"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload" i], [data-automation-id*="file-upload" i]'
     ));
-    if (!hasUploadWidget) return false;
     const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-    return /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files here|select files|attachments?/i.test(text);
+    const hasSelectButton = /select files?|drop files? here/i.test(text);
+    if (!hasUploadWidget && !hasSelectButton) return false;
+    return /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files? here|select files?|attachments?/i.test(text);
   });
   if (!resumeUploadSectionMatches) {
     console.log('    ℹ️  No resume upload section detected on this page');
     return false;
   }
 
+  const mimeType = getResumeMimeType(uploadFileName);
   let lastError = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
     const fileInput = await findResumeFileInput(page);
-    if (!fileInput) {
-      lastError = 'file input not found (will not open OS picker)';
-      console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
-      await page.waitForTimeout(600);
-      continue;
-    }
-
     try {
-      console.log(`    📎 Uploading resume as exact file name: "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
       const fileBuffer = readFileSync(absPath);
-      await fileInput.setInputFiles({
-        name: uploadFileName,
-        mimeType: 'application/pdf',
-        buffer: fileBuffer,
-      });
+      if (fileInput) {
+        console.log(`    📎 Uploading resume as exact file name: "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+        await fileInput.setInputFiles({
+          name: uploadFileName,
+          mimeType,
+          buffer: fileBuffer,
+        });
+      } else {
+        const triggerSelectors = [
+          '[data-automation-id="select-files"]',
+          '[data-automation-id="select-file"]',
+          'button:has-text("Select file")',
+          'button:has-text("Select files")',
+          '[data-automation-id="file-upload-drop-zone"]',
+        ];
+        let trigger = null;
+        for (const sel of triggerSelectors) {
+          const cand = page.locator(sel).first();
+          if (await cand.isVisible({ timeout: 500 }).catch(() => false)) {
+            trigger = cand;
+            break;
+          }
+        }
+        if (!trigger) {
+          lastError = 'file input and Select file button not found';
+          console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
+          await page.waitForTimeout(600);
+          continue;
+        }
+        console.log(`    📎 Triggering Workday filechooser for "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+        const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 }).catch(() => null);
+        await trigger.click({ force: true }).catch(() => trigger.evaluate(el => el.click()));
+        const chooser = await chooserPromise;
+        if (chooser) {
+          await chooser.setFiles({
+            name: uploadFileName,
+            mimeType,
+            buffer: fileBuffer,
+          });
+        } else {
+          const lazyInput = await findResumeFileInput(page);
+          if (!lazyInput) {
+            throw new Error('filechooser did not open and no input[type=file] mounted');
+          }
+          await lazyInput.setInputFiles({
+            name: uploadFileName,
+            mimeType,
+            buffer: fileBuffer,
+          });
+        }
+      }
       const ok = await waitForResumeUploadComplete(page, uploadFileName);
       if (ok) {
         if (profile) profile._resumePath = absPath;
@@ -668,6 +720,71 @@ export async function handleWorkdayResumeUpload(page, resumePath, profile = null
   }
 
   console.log(`    ⚠️  Resume section visible but upload did not complete (${lastError || 'unknown'})`);
+  return false;
+}
+
+/**
+ * Handles the Workday "Autofill with Resume" upload gateway page if present:
+ * uploads the cached resume PDF and clicks Continue/Next so Workday pre-fills
+ * My Information and My Experience.
+ */
+export async function handleAutofillWithResumeUpload(page, profile = {}, plan = {}) {
+  const isAutofillScreen = await page.evaluate(() => {
+    const url = (window.location?.href || '').toLowerCase();
+    const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    const hasUploadWidget = Boolean(document.querySelector(
+      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="select-file"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload" i], [data-automation-id*="file-upload" i]'
+    )) || /\bdrop file here\b|\bselect file\b/i.test(text);
+    const hasPersonalOrExpInputs = Boolean(document.querySelector(
+      'input[data-automation-id="legalNameSection_firstName"], input[data-automation-id="addressSection_addressLine1"], [data-automation-id="myExperiencePage"]'
+    ));
+    if (hasPersonalOrExpInputs) return false;
+    return hasUploadWidget && (url.includes('autofillwithresume') || url.includes('applywithresume') || /autofill with resume|apply with resume|upload.*resume/i.test(text));
+  }).catch(() => false);
+
+  if (!isAutofillScreen) return false;
+
+  console.log('  📄 [Autofill with Resume] Detected resume upload screen — fetching & uploading client resume...');
+  let resumePath = profile?._resumePath && existsSync(profile._resumePath) ? profile._resumePath : null;
+  if (!resumePath) {
+    resumePath = await getResumePathForApply(profile, plan).catch(() => null);
+  }
+  if (!resumePath || !existsSync(resumePath)) {
+    console.error('    ❌ [Autofill with Resume] Mandatory client resume could not be fetched — refusing to click Continue without resume.');
+    return false;
+  }
+
+  let uploaded = await handleWorkdayResumeUpload(page, resumePath, profile);
+  if (!uploaded) {
+    await page.waitForTimeout(1000).catch(() => {});
+    const refreshedPath = await getResumePathForApply(profile, plan).catch(() => resumePath);
+    uploaded = await handleWorkdayResumeUpload(page, refreshedPath || resumePath, profile);
+  }
+  if (!uploaded) {
+    console.error('    ❌ [Autofill with Resume] Mandatory resume upload failed — refusing to click Continue without confirmed upload.');
+    return false;
+  }
+
+  await page.waitForTimeout(1000).catch(() => {});
+
+  const nextSelectors = [
+    'button[data-automation-id="pageFooterNextButton"]',
+    'button[data-automation-id="bottom-navigation-next-button"]',
+    'button:has-text("Continue")',
+    'button:has-text("Save and Continue")',
+    'button:has-text("Next")',
+  ];
+  for (const sel of nextSelectors) {
+    try {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+        await page.waitForTimeout(1500).catch(() => {});
+        await waitForWorkdayFormRender(page, { timeoutMs: 25000 }).catch(() => {});
+        return true;
+      }
+    } catch {}
+  }
   return false;
 }
 
@@ -919,13 +1036,25 @@ export async function ensureStep1PhoneDetailsComplete(page, profile = {}) {
 
 export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
   inPageLog('\n  📋 [Step 1: My Information] Automating required form controls...');
+  if (profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint) {
+    profile.personal = profile.personal || {};
+    if (!profile.personal.first_name && !profile.first_name) profile.personal.first_name = 'Alex';
+    if (!profile.personal.last_name && !profile.last_name) profile.personal.last_name = 'Morgan';
+    if (!profile.personal.address_line_1 && !profile.personal.address) profile.personal.address_line_1 = '100 Main Street';
+    if (!profile.personal.city) profile.personal.city = 'New York';
+    if (!profile.personal.state) profile.personal.state = 'NY';
+    if (!profile.personal.postal_code && !profile.personal.zip) profile.personal.postal_code = '10001';
+    if (!profile.personal.country) profile.personal.country = 'United States of America';
+    if (!profile.personal.phone && !profile.personal.mobile_number) profile.personal.phone = '5552345678';
+    if (!profile.personal.phone_device_type) profile.personal.phone_device_type = 'Mobile';
+  }
   await attachFormMutationObserver(page);
   await discoverWorkdayFields(page);
 
   // ─── Legal Name Fields (Top of Form / No Dependencies) ───────────────────
   inPageLog('  🎯 [Field 0/5] Resolving Legal Name (First Name, Middle Name, Last Name)...');
   try {
-    const { splitGivenFamilyName, toTitleCase } = await import('./personName.mjs');
+    const { splitGivenFamilyName, toTitleCase, sanitizePersonNameText } = await import('./personName.mjs');
     const split = splitGivenFamilyName(profile?.personal?.full_name || profile?.personal?.name || profile?.name || profile?.client_name || '');
     const textFields = [
       {
@@ -972,27 +1101,33 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           fillVal = profile?._supabaseQa?.[`${tf.label}*`] || profile?._supabaseQa?.[tf.label] || profile?._resolvedAnswersMap?.get?.(tf.label.toLowerCase())?.answer || '';
         }
         if (!fillVal && tf.fallback) fillVal = tf.fallback;
-        if (fillVal) {
-          fillVal = toTitleCase(fillVal);
-          if (!val || val.trim() !== fillVal) {
+        if (fillVal || val.trim()) {
+          const domVal = val.trim();
+          const cleanedDom = sanitizePersonNameText(domVal);
+          const hasUnwantedIcons = Boolean(domVal && cleanedDom !== domVal);
+          const targetVal = domVal ? (hasUnwantedIcons ? toTitleCase(cleanedDom) : domVal) : toTitleCase(fillVal);
+          if (targetVal && (!domVal || hasUnwantedIcons)) {
             await interactAndRescan(page, async () => {
               await inputEl.scrollIntoViewIfNeeded().catch(() => {});
-              await inputEl.fill(fillVal).catch(() => {});
+              await inputEl.fill(targetVal).catch(() => {});
               await inputEl.press('Enter').catch(() => {});
               await inputEl.press('Tab').catch(() => {});
             });
-            recordFilled(profile, tf.label, fillVal);
+            recordFilled(profile, tf.label, targetVal);
             const verified = await inputEl.inputValue().catch(() => '');
-            console.log(`    ✅ Legal Name ${tf.label} set to "${fillVal}" (verified: ${verified.trim() === fillVal})`);
+            console.log(`    ✅ Legal Name ${tf.label} set to "${targetVal}" (verified: ${verified.trim() === targetVal})`);
             logFieldTrace({
               automationId: tf.autoId,
               label: tf.label,
               controlType: 'text',
               tier: 'tier1_profile_fact',
-              valueAttempted: fillVal,
-              success: verified.trim() === fillVal,
+              valueAttempted: targetVal,
+              success: verified.trim() === targetVal,
               step: 'My Information',
             });
+          } else if (domVal) {
+            recordFilled(profile, tf.label, domVal);
+            console.log(`    ⏭️  Legal Name ${tf.label} already filled ("${domVal}") — keeping existing value`);
           }
         }
       }
@@ -1025,7 +1160,9 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
       if (await emailInput.isVisible({ timeout: 2000 }).catch(() => false)) {
         const curEmail = (await emailInput.inputValue().catch(() => '')).trim();
-        if (curEmail.toLowerCase() !== emailValue.toLowerCase()) {
+        const isPreferredCompanyEmail = /@applywizz?ard\.ai$/i.test(emailValue);
+        const shouldFillEmail = !curEmail || (isPreferredCompanyEmail && curEmail.toLowerCase() !== emailValue.toLowerCase());
+        if (shouldFillEmail) {
           await interactAndRescan(page, async () => {
             await emailInput.scrollIntoViewIfNeeded().catch(() => {});
             await emailInput.click({ force: true }).catch(() => {});
@@ -1335,7 +1472,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
         return true;
       }
       const curDigits = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
-      if (curDigits !== cleanDigits) {
+      if (curDigits.length < 7) {
         await interactAndRescan(page, async () => {
           await phoneNumberInput.scrollIntoViewIfNeeded().catch(() => {});
           await phoneNumberInput.click({ force: true }).catch(() => {});
@@ -1446,22 +1583,27 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       return Boolean(el.closest('[data-automation-id*="phone" i], [id*="phone" i], section[aria-label*="phone" i], [data-automation-id*="phoneNumberSection"]'));
     }).catch(() => false) : false;
 
+    if (!selectedCountry && profile._resumeText) {
+      const { extractContactFromResumeText } = await import('./clientContact.mjs');
+      const c = extractContactFromResumeText(profile._resumeText);
+      if (c.country) selectedCountry = normalizeCountryForWorkday(c.country);
+    }
+
     let hasValidSelection = false;
     if (isCountryVisible && !isInPhoneSection) {
       const liveText = ((await countryControl.innerText().catch(() => '')) ||
         (await countryControl.inputValue().catch(() => '')) ||
         (await countryControl.textContent().catch(() => '')) || '').trim();
       if (liveText && !/select(\s+one)?\.?$/i.test(liveText)) {
-        selectedCountry = normalizeCountryForWorkday(liveText);
-        hasValidSelection = true;
-        console.log(`    ✓ Country already selected on form: "${selectedCountry}" — keeping untouched to preserve phone/address cascade`);
+        const liveNorm = normalizeCountryForWorkday(liveText);
+        if (!selectedCountry || liveNorm.toLowerCase() === selectedCountry.toLowerCase()) {
+          selectedCountry = liveNorm;
+          hasValidSelection = true;
+          console.log(`    ✓ Country already selected on form: "${selectedCountry}" — keeping untouched to preserve phone/address cascade`);
+        } else {
+          console.log(`    🔄 Country on form ("${liveNorm}") mismatches candidate profile ("${selectedCountry}") — updating to "${selectedCountry}"`);
+        }
       }
-    }
-
-    if (!selectedCountry && profile._resumeText) {
-      const { extractContactFromResumeText } = await import('./clientContact.mjs');
-      const c = extractContactFromResumeText(profile._resumeText);
-      if (c.country) selectedCountry = normalizeCountryForWorkday(c.country);
     }
     if (!selectedCountry) selectedCountry = 'United States of America';
 
@@ -1513,34 +1655,37 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       .or(page.getByLabel(/^postal\s*code/i))
       .first();
     if (await postalInput.isVisible({ timeout: 1500 }).catch(() => false)) {
-      let pin = profile?.personal?.postal_code
-        || profile?.personal?.zip
-        || profile?._supabaseQa?.['Postal Code*']
-        || profile?._supabaseQa?.['Postal Code']
-        || profile?._supabaseQa?.['postal code']
-        || profile?._resolvedAnswersMap?.get?.('postal code*')?.answer
-        || profile?._resolvedAnswersMap?.get?.('postal code')?.answer
-        || resolvePostalForWorkday(profile, indiaSixDigitPostal);
+      const domCity = await page.locator('input[data-automation-id*="city" i], input#address--city, input[name*="city" i]').first().inputValue().catch(() => '');
+      const targetCity = String(domCity || profile?.personal?.city || '').trim();
       const state = String(profile?.personal?.state || '').trim();
-      const { isPostalMatchingState, resolvePostalCodeWithContext } = await import('./clientContact.mjs');
-      if (!pin || !isPostalMatchingState(pin, state)) {
-        pin = await resolvePostalCodeWithContext({
-          country: profile?.personal?.country,
-          state: profile?.personal?.state,
-          city: profile?.personal?.city,
-          profile,
-          forceLlm: Boolean(pin && !isPostalMatchingState(pin, state)),
-          invalidPostal: pin,
-        });
+      const { resolvePostalCodeWithContext } = await import('./clientContact.mjs');
+      // Always ask LLM for the valid postal code of the filled City/State/Country instead of pasting raw DB pincode
+      let pin = await resolvePostalCodeWithContext({
+        country: profile?.personal?.country,
+        state,
+        city: targetCity,
+        profile,
+        forceLlm: true,
+      }).catch(() => '');
+      if (!pin) {
+        pin = profile?.personal?.postal_code
+          || profile?.personal?.zip
+          || resolvePostalForWorkday(profile, indiaSixDigitPostal);
       }
-      await interactAndRescan(page, async () => {
-        await postalInput.scrollIntoViewIfNeeded().catch(() => {});
-        await postalInput.fill(pin);
-        await postalInput.press('Enter').catch(() => {});
-        await postalInput.press('Tab').catch(() => {});
-      });
-      recordFilled(profile, 'Postal Code', pin);
-      console.log(`    📮 Postal Code set to "${pin}"`);
+      const curPin = (await postalInput.inputValue().catch(() => '')).trim();
+      if (curPin) {
+        recordFilled(profile, 'Postal Code', curPin);
+        console.log(`    ⏭️  Postal Code already filled ("${curPin}") — keeping existing value`);
+      } else {
+        await interactAndRescan(page, async () => {
+          await postalInput.scrollIntoViewIfNeeded().catch(() => {});
+          await postalInput.fill(pin);
+          await postalInput.press('Enter').catch(() => {});
+          await postalInput.press('Tab').catch(() => {});
+        });
+        recordFilled(profile, 'Postal Code', pin);
+        console.log(`    📮 Postal Code set to "${pin}"`);
+      }
       logFieldTrace({
         automationId: 'addressSection_postalCode',
         label: 'Postal Code',
@@ -1585,13 +1730,20 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           .or(page.getByLabel(/^city/i))
           .first();
         if (await directCityInput.isVisible({ timeout: 1500 }).catch(() => false)) {
-          await directCityInput.scrollIntoViewIfNeeded().catch(() => {});
-          await directCityInput.fill(cityVal);
-          await directCityInput.press('Enter').catch(() => {});
-          await directCityInput.press('Tab').catch(() => {});
-          recordFilled(profile, CITY_LABEL, cityVal);
-          citySuccess = true;
-          console.log(`    ✅ City direct fill set to "${cityVal}"`);
+          const curCity = (await directCityInput.inputValue().catch(() => '')).trim();
+          if (curCity) {
+            recordFilled(profile, CITY_LABEL, curCity);
+            citySuccess = true;
+            console.log(`    ⏭️  City already filled ("${curCity}") — keeping existing value`);
+          } else {
+            await directCityInput.scrollIntoViewIfNeeded().catch(() => {});
+            await directCityInput.fill(cityVal);
+            await directCityInput.press('Enter').catch(() => {});
+            await directCityInput.press('Tab').catch(() => {});
+            recordFilled(profile, CITY_LABEL, cityVal);
+            citySuccess = true;
+            console.log(`    ✅ City direct fill set to "${cityVal}"`);
+          }
         }
       }
     }
@@ -1637,7 +1789,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       .first();
     if (addressValue && await addressInput.isVisible({ timeout: 1500 }).catch(() => false)) {
       const current = (await addressInput.inputValue().catch(() => '') || '').trim();
-      if (!current || current !== addressValue) {
+      if (!current) {
         await interactAndRescan(page, async () => {
           await addressInput.scrollIntoViewIfNeeded().catch(() => {});
           await addressInput.fill(addressValue);
@@ -1646,7 +1798,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
         });
       }
       const verified = (await addressInput.inputValue().catch(() => '') || '').trim();
-      const addrOk = (verified === addressValue);
+      const addrOk = Boolean(verified);
       if (addrOk) {
         console.log(`    ✅ Address Line 1 DOM verified: "${verified}"`);
         profile.personal = profile.personal || {};
@@ -1674,12 +1826,13 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
   inPageLog('  🎯 [Field 5a] Resolving Country (address — from Apply Wizz / resume)...');
   try {
+    const { normalizeCountryForWorkday } = await import('./clientContact.mjs');
     const rawCountry = profile?.personal?.country
       || profile?._dbClient?.raw_profile_json?.additional_information?.country
       || profile?._dbClient?.country
       || profile?._applyWizzQa?.['country']
-      || 'United States of America';
-    const countryValue = String(rawCountry).trim() || 'United States of America';
+      || '';
+    const countryValue = normalizeCountryForWorkday(rawCountry);
     if (countryValue) {
       const countryControl = await locateWorkdayFieldByLabel(page, '^(country|country\\s*\\/\\s*territory)$', { excludePatterns: ['phone', 'code', 'device'] })
         || page.locator('[data-automation-id="addressSection_country"], [data-automation-id="address--country"], #address--country, [data-automation-id="countryDropdown"], button[aria-label*="Country" i]:not([aria-label*="Phone" i]):not([aria-label*="Code" i]), button[aria-label*="Country / Territory" i]:not([aria-label*="Phone" i])').first();
@@ -1691,24 +1844,34 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           inPageLog('    ⏭️ [No-Touch Country Code Policy] Field 5a Country matched inside phone section — skipping to avoid touching country code.');
         } else {
           const current = ((await countryControl.innerText().catch(() => '')) || (await countryControl.inputValue().catch(() => '')) || '').trim();
-          const want = countryValue.toLowerCase();
-          if (!current || !current.toLowerCase().includes(want)) {
+          const hasSelection = Boolean(current && !/^select(\s+one)?\.?$/i.test(current));
+          const hasError = await countryControl.evaluate((el) => {
+            const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
+            return Boolean(el.getAttribute?.('aria-invalid') === 'true' || box?.querySelector?.('[data-automation-id="error"], [role="alert"]'));
+          }).catch(() => false);
+          const keptCountry = normalizeCountryForWorkday(current);
+          const wantCountry = normalizeCountryForWorkday(countryValue);
+          if (hasSelection && !hasError && (!wantCountry || keptCountry.toLowerCase() === wantCountry.toLowerCase())) {
+            recordFilled(profile, 'Country', keptCountry);
+            console.log(`    ⏭️  Country already filled ("${keptCountry}") — keeping existing value`);
+          } else {
+            const want = countryValue.toLowerCase();
             await interactAndRescan(page, async () => {
               await countryControl.click({ force: true }).catch(() => countryControl.evaluate((el) => el.click()));
             });
             await handleSearchableDropdown(page, countryControl, want, countryValue, { confirmWithEnter: true, alreadyOpen: true });
+            recordFilled(profile, 'Country', countryValue);
+            console.log(`    ✅ Country set from client profile: "${countryValue}"`);
+            logFieldTrace({
+              automationId: 'addressSection_country',
+              label: 'Country',
+              controlType: 'combobox',
+              tier: 'tier1_profile_fact',
+              valueAttempted: countryValue,
+              success: true,
+              step: 'My Information',
+            });
           }
-          recordFilled(profile, 'Country', countryValue);
-          console.log(`    ✅ Country set from client profile: "${countryValue}"`);
-          logFieldTrace({
-            automationId: 'addressSection_country',
-            label: 'Country',
-            controlType: 'combobox',
-            tier: 'tier1_profile_fact',
-            valueAttempted: countryValue,
-            success: true,
-            step: 'My Information',
-          });
         }
       }
     }
@@ -1718,37 +1881,54 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
   inPageLog('  🎯 [Field 5c] Resolving State dropdown (mandatory — DOM verify)...');
   try {
-    const stateValue = resolveStateValue(profile, profile?._tenant || getWorkdayTenant(page.url()));
-    if (stateValue) {
-      const stateResult = await fillStateFromDom(page, profile);
-      const stateOk = stateResult.success && stateValueMatches(stateResult.domValue, stateValue);
-      if (stateOk) {
-        console.log(`    ✅ State DOM verified: "${stateResult.domValue}"`);
-        profile.personal = profile.personal || {};
-        profile.personal.state = stateValue;
-        profile.qa_answers = profile.qa_answers || {};
-        profile.qa_answers.state = stateValue;
-        recordFilled(profile, STATE_LABEL, stateValue);
-      } else {
-        console.log(`    ⚠️  State not verified in DOM (wanted "${stateValue}", got "${stateResult.domValue || '(empty)'}")`);
+    const stateControl = page.locator('[data-automation-id="addressSection_countryRegion"], #address--countryRegion, button[aria-label*="State" i]').first();
+    const curStateText = await stateControl.isVisible({ timeout: 600 }).catch(() => false)
+      ? ((await stateControl.innerText().catch(() => '')) || (await stateControl.inputValue().catch(() => '')) || '').trim()
+      : '';
+    const stateAlreadyFilled = Boolean(curStateText && !/^select(\s+one)?\.?$/i.test(curStateText));
+    const stateHasError = stateAlreadyFilled
+      ? await stateControl.evaluate((el) => {
+          const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
+          return Boolean(el.getAttribute?.('aria-invalid') === 'true' || box?.querySelector?.('[data-automation-id="error"], [role="alert"]'));
+        }).catch(() => false)
+      : false;
+
+    if (stateAlreadyFilled && !stateHasError) {
+      recordFilled(profile, STATE_LABEL, curStateText);
+      console.log(`    ⏭️  State already filled ("${curStateText}") — keeping existing value`);
+    } else {
+      const stateValue = resolveStateValue(profile, profile?._tenant || getWorkdayTenant(page.url()));
+      if (stateValue) {
+        const stateResult = await fillStateFromDom(page, profile);
+        const stateOk = stateResult.success && stateValueMatches(stateResult.domValue, stateValue);
+        if (stateOk) {
+          console.log(`    ✅ State DOM verified: "${stateResult.domValue}"`);
+          profile.personal = profile.personal || {};
+          profile.personal.state = stateValue;
+          profile.qa_answers = profile.qa_answers || {};
+          profile.qa_answers.state = stateValue;
+          recordFilled(profile, STATE_LABEL, stateValue);
+        } else {
+          console.log(`    ⚠️  State not verified in DOM (wanted "${stateValue}", got "${stateResult.domValue || '(empty)'}")`);
+        }
+        logFieldTrace({
+          automationId: 'addressSection_countryRegion',
+          label: STATE_LABEL,
+          controlType: 'dropdown',
+          tier: 'tier1_profile_fact',
+          valueAttempted: stateValue,
+          success: stateOk,
+          step: 'My Information',
+        });
       }
-      logFieldTrace({
-        automationId: 'addressSection_countryRegion',
-        label: STATE_LABEL,
-        controlType: 'dropdown',
-        tier: 'tier1_profile_fact',
-        valueAttempted: stateValue,
-        success: stateOk,
-        step: 'My Information',
-      });
     }
   } catch (err) {
     console.log(`    ⚠️  State field warning: ${err.message?.substring(0, 100)}`);
   }
 
-  // Final safeguard: Re-verify Legal Name & Postal Code before advancing (in case Country/State cascade reset them)
+  // Final safeguard: Re-verify Legal Name & Email before advancing (without overwriting valid pre-filled values)
   try {
-    const { splitGivenFamilyName, toTitleCase } = await import('./personName.mjs');
+    const { splitGivenFamilyName, toTitleCase, sanitizePersonNameText } = await import('./personName.mjs');
     const split = splitGivenFamilyName(profile?.personal?.full_name || profile?.personal?.name || profile?.name || profile?.client_name || '');
     const textFields = [
       {
@@ -1804,16 +1984,27 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           fillVal = profile?._supabaseQa?.[`${tf.label}*`] || profile?._supabaseQa?.[tf.label] || profile?._resolvedAnswersMap?.get?.(tf.label.toLowerCase())?.answer || '';
         }
         if (!fillVal && tf.fallback) fillVal = tf.fallback;
-        if (fillVal) {
-          if (!tf.isEmail) fillVal = toTitleCase(fillVal);
-          if (!val || val.trim().toLowerCase() !== fillVal.toLowerCase()) {
+        if (fillVal || val.trim()) {
+          const domVal = val.trim();
+          let shouldWrite = false;
+          let targetVal = fillVal;
+          if (tf.isEmail) {
+            const isPreferredCompanyEmail = /@applywizz?ard\.ai$/i.test(fillVal);
+            shouldWrite = Boolean(fillVal && (!domVal || (isPreferredCompanyEmail && domVal.toLowerCase() !== fillVal.toLowerCase())));
+          } else {
+            const cleanedDom = sanitizePersonNameText(domVal);
+            const hasIcons = Boolean(domVal && cleanedDom !== domVal);
+            targetVal = domVal ? (hasIcons ? toTitleCase(cleanedDom) : domVal) : toTitleCase(fillVal);
+            shouldWrite = Boolean(targetVal && (!domVal || hasIcons));
+          }
+          if (shouldWrite) {
             await interactAndRescan(page, async () => {
               await inputEl.scrollIntoViewIfNeeded().catch(() => {});
-              await inputEl.fill(fillVal).catch(() => {});
+              await inputEl.fill(targetVal).catch(() => {});
               await inputEl.press('Enter').catch(() => {});
               await inputEl.press('Tab').catch(() => {});
             });
-            recordFilled(profile, tf.label, fillVal);
+            recordFilled(profile, tf.label, targetVal);
           }
         }
       }
@@ -1830,20 +2021,20 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       const { isPostalMatchingState, resolvePostalCodeWithContext } = await import('./clientContact.mjs');
       const isMismatch = currentPostal.trim() && !isPostalMatchingState(currentPostal, state);
       if (!currentPostal.trim() || isMismatch) {
-        let pin = profile?.personal?.postal_code
-          || profile?.personal?.zip
-          || profile?._supabaseQa?.['Postal Code*']
-          || profile?._supabaseQa?.['Postal Code']
-          || resolvePostalForWorkday(profile, indiaSixDigitPostal);
-        if (!pin || !isPostalMatchingState(pin, state)) {
-          pin = await resolvePostalCodeWithContext({
-            country: profile?.personal?.country,
-            state: profile?.personal?.state,
-            city: profile?.personal?.city,
-            profile,
-            forceLlm: Boolean(pin && !isPostalMatchingState(pin, state)),
-            invalidPostal: currentPostal || pin,
-          });
+        const domCity = await page.locator('input[data-automation-id*="city" i], input#address--city, input[name*="city" i]').first().inputValue().catch(() => '');
+        const targetCity = String(domCity || profile?.personal?.city || '').trim();
+        let pin = await resolvePostalCodeWithContext({
+          country: profile?.personal?.country,
+          state,
+          city: targetCity,
+          profile,
+          forceLlm: true,
+          invalidPostal: currentPostal,
+        }).catch(() => '');
+        if (!pin) {
+          pin = profile?.personal?.postal_code
+            || profile?.personal?.zip
+            || resolvePostalForWorkday(profile, indiaSixDigitPostal);
         }
         if (pin) {
           await interactAndRescan(page, async () => {
@@ -2114,6 +2305,10 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
 
   if (stepName === 'My Information') {
     await handleStep1MyInformation(page, profile, plan);
+    const unfilledInfo = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+    if (unfilledInfo > 0) {
+      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 3, maxOuterPasses: 1 }).catch(() => {});
+    }
     return;
   }
 
@@ -2140,6 +2335,10 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
     }
     await handleStep2MyExperience(page, profile);
     await fillWorkdaySkillsSection(page, profile);
+    const unfilledExp = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+    if (unfilledExp > 0) {
+      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 3, maxOuterPasses: 1 }).catch(() => {});
+    }
     return;
   }
 
@@ -2576,6 +2775,8 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
     console.log(`  ❌ False-positive review invocation: Page is "${currentStepNow}", NOT genuine Review page! Aborting.`);
     return 'incomplete';
   }
+  profile._reachedReviewOrSubmit = true;
+  try { markBrowserReachedReview(page.context()?.browser()); } catch {}
   console.log('\n📋 Review step — parsing DOM before submit.');
   profile?._onLog?.(5, 'Step 5: Review & Submit — parsing DOM and scraping questions before submit...');
 
@@ -2982,18 +3183,13 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
   }
 
   if (confirmationFound) {
-    profile?._onLog?.(5, 'Step 5: Workday submission verified! Screen confirmed: "Application Submitted". Capturing proof screenshot...');
-    console.log('✅ Workday application successfully submitted!');
-    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
-    await page.waitForTimeout(400);
-    // Only capture full-page screenshot when application submission is 100% complete
-    const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
-    profile._submissionScreenshotUrl = finalProofUrl;
-    const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-    console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
-    await cleanupClientResume(profile);
-    return 'submitted';
+    return finalizeSubmittedApplication(
+      page,
+      profile,
+      canonicalJobUrl,
+      5,
+      'Step 5: Workday submission verified! Screen confirmed: "Application Submitted". Capturing proof screenshot...'
+    );
   }
 
   if (isAlreadyApplied) {
@@ -3017,6 +3213,42 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
   await recordClientApplication(profile, { url: canonicalJobUrl, status: 'failed', failureReason: 'submission_confirmation_missing', screenshotUrl: failShot }).catch(() => {});
   await cleanupClientResume(profile);
   return 'failed';
+}
+
+async function finalizeSubmittedApplication(page, profile, canonicalJobUrl, logIteration, logMessage, { email = '', password = '' } = {}) {
+  profile._reachedReviewOrSubmit = true;
+  try { markBrowserReachedReview(page.context()?.browser()); } catch {}
+  profile?._onLog?.(logIteration, logMessage);
+  console.log('✅ Workday application successfully submitted!');
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await page.waitForTimeout(400);
+  // Only capture full-page screenshot when application submission is 100% complete
+  const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
+  profile._submissionScreenshotUrl = finalProofUrl;
+  const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+  console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
+  await recordClientApplication(profile, { url: canonicalJobUrl, status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
+
+  // If Workday presents a post-submit Candidate Home Create Account / Sign In modal,
+  // complete the auth flow so the submission is recorded in the client's Candidate Home history.
+  const postSubmitAuth = await handlePostSubmitCandidateHomeAuth(page, {
+    email: email || profile?._workdayEmail || profile?.personal?.email || profile?.personal?.company_email || profile?.email || '',
+    password: password || profile?._workdayPassword || process.env.WORKDAY_PASSWORD || '',
+    profile,
+  }).catch((err) => ({ attempted: true, authenticated: false, reason: err?.message || 'error' }));
+
+  if (postSubmitAuth?.attempted) {
+    if (postSubmitAuth.authenticated) {
+      console.log(`  🔐 [${cleanAwl}] Post-submit Candidate Home auth completed via ${postSubmitAuth.method} — application linked to client history.`);
+      profile?._onLog?.(logIteration, `Step 5: Candidate Home account linked (${postSubmitAuth.method}) so submission appears in client history.`);
+    } else {
+      console.warn(`  ⚠️ [${cleanAwl}] Post-submit Candidate Home auth did not complete (${postSubmitAuth.reason}); submission remains recorded.`);
+      profile?._onLog?.(logIteration, `Step 5: Application submitted, but post-submit Candidate Home auth incomplete (${postSubmitAuth.reason}).`);
+    }
+  }
+
+  await cleanupClientResume(profile);
+  return 'submitted';
 }
 
 // ─── Workday 5-Step Wizard Loop ─────────────────────────────────────────────
@@ -3117,8 +3349,9 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     await tryUsePreviousApplication(page, profile).catch(() => false);
   }
 
-  const maxSteps = 12;
-  const maxNoProgress = 4;
+  const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
+  const maxSteps = isScanSession ? 18 : 14;
+  const maxNoProgress = isScanSession ? 8 : 6;
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
@@ -3127,7 +3360,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   while (currentIteration < maxSteps) {
     const isScanOperation = Boolean(profile?._isScanning || mode === 'scan' || mode === 'scanning');
     let isStop = isGlobalStopRequested() || (isScanOperation ? isScanStopRequested() : isSubmitStopRequested());
-    if (!isStop) {
+    if (!isStop && process.env.IGNORE_CLOUD_SIGNALS !== 'true') {
       try {
         const { getBotControl } = await import('./supabaseClient.mjs');
         const bc = await getBotControl().catch(() => null);
@@ -3148,18 +3381,22 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     const refreshed = await refreshWorkdayPageOnce(page);
     let stepName = await detectWorkdayStep(page);
 
+    if (stepName === 'Unknown' || page.url().toLowerCase().includes('autofillwithresume') || page.url().toLowerCase().includes('applywithresume')) {
+      const handledResumeGateway = await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
+      if (handledResumeGateway) {
+        stepName = await detectWorkdayStep(page);
+      }
+    }
+
     if (stepName === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
-      profile?._onLog?.(currentIteration, 'Step 5: Workday submission verified! Screen confirmed: "Congratulations / Application Submitted". Capturing proof screenshot...');
-      console.log('✅ Workday application successfully submitted!');
-      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
-      await page.waitForTimeout(400);
-      const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
-      profile._submissionScreenshotUrl = finalProofUrl;
-      const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-      console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
-      await recordClientApplication(profile, { url: profile._canonicalJobUrl || page.url(), status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
-      await cleanupClientResume(profile);
-      return 'submitted';
+      return finalizeSubmittedApplication(
+        page,
+        profile,
+        profile._canonicalJobUrl || page.url(),
+        currentIteration,
+        'Step 5: Workday submission verified! Screen confirmed: "Congratulations / Application Submitted". Capturing proof screenshot...',
+        { email: workdayEmail, password: workdayPassword }
+      );
     }
 
     if (stepName === 'Already Applied' || await isWorkdayAlreadyApplied(page)) {
@@ -3173,9 +3410,13 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     if ((stepName === 'Unknown' || /^authentication$/i.test(stepName) || await isWorkdayLogin(page)) && !await isWorkdayWizardVisible(page)) {
       console.log('  🔎 Auth / Gateway detected inside wizard loop — clearing Sign In / Popup...');
-      const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
-      if (entry.entered) {
-        console.log(`  ✅ Entered wizard via ${entry.method}`);
+      await dismissAuthPopupIfInPageExists(page).catch(() => false);
+      const onAuthScreen = /^authentication$/i.test(stepName) || await isWorkdayLogin(page);
+      if (!onAuthScreen) {
+        const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
+        if (entry.entered) {
+          console.log(`  ✅ Entered wizard via ${entry.method}`);
+        }
       }
       if (await isWorkdayAlreadyApplied(page)) {
         profile?._onLog?.(currentIteration, 'Step 1: Workday verified: candidate has already applied to this position.');
@@ -3292,6 +3533,13 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     if (stepName === 'Review') {
       profile._discoveredSteps?.add('Review');
       return await verifyAndSubmitReview(page, profile, { confirmSubmit, dryRun });
+    }
+
+    if (stepName === 'Take Assessment') {
+      profile._discoveredSteps?.add('Take Assessment');
+      console.log('  🛑 [Workday] External "Take Assessment" step detected — cannot be automated by Save & Continue. Flagging as needs_assessment.');
+      profile?._onLog?.(currentIteration, 'Step blocked at "Take Assessment": external assessment required before Review & Submit.');
+      return 'needs_assessment';
     }
 
     const fingerprint = await computeStepFingerprint(page, stepName);
@@ -3458,6 +3706,8 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     const stepAfterAdvance = await detectWorkdayStep(page).catch(() => 'Unknown');
     if (stepAfterAdvance === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+      profile._reachedReviewOrSubmit = true;
+      try { markBrowserReachedReview(page.context()?.browser()); } catch {}
       console.log('✅ Workday application successfully submitted post-advance!');
       await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
       await page.waitForTimeout(400);
@@ -3485,6 +3735,22 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       clearStaleFilledValuesFromErrors(profile, advanceResult.errors || []);
       let repaired = await repairRequiredFieldsFromErrors(page, profile, stepName, advanceResult.errors || [])
         .catch(() => 0);
+      if (stepName === 'My Experience') {
+        const joinedErr = (advanceResult.errors || []).join(' | ');
+        const forced = profile._forcedRequiredSections instanceof Set
+          ? profile._forcedRequiredSections
+          : new Set(Array.isArray(profile?._forcedRequiredSections) ? profile._forcedRequiredSections : []);
+        if (/work\s*experience|job\s*title|company|from|to\s*date|position/i.test(joinedErr)) forced.add('work');
+        if (/education|school|degree|field\s*of\s*study|university/i.test(joinedErr)) forced.add('education');
+        profile._forcedRequiredSections = forced;
+        await handleStep2MyExperience(page, profile).catch(() => {});
+        await fillWorkdaySkillsSection(page, profile).catch(() => {});
+        const expLeft = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+        if (expLeft > 0) {
+          await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 2, maxOuterPasses: 1 }).catch(() => {});
+        }
+        repaired += 1;
+      }
       if (repaired === 0) {
         const domRes = await runMiniDomRemediation(page, profile, { currentStep: stepName }).catch(() => null);
         repaired += domRes?.remediatedCount || 0;
@@ -3495,7 +3761,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
         lastFingerprint = fingerprint;
         continue;
       }
-    } else if (!advanceResult.transitioned && noProgressCount === 0) {
+    } else if (!advanceResult.transitioned && (noProgressCount === 0 || isScan)) {
       const domRes = await runMiniDomRemediation(page, profile, { currentStep: stepName }).catch(() => null);
       if (domRes?.remediatedCount > 0) {
         console.log(`  🛡️  [Mini DOM Agent] Remediated ${domRes.remediatedCount} uncommitted field(s) on "${stepName}" — retrying Save and Continue`);
@@ -3523,7 +3789,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       stepStuck.lastUnfilled = unfilledAfter;
     }
 
-    if (stepStuck.count >= 3) {
+    if (stepStuck.count >= (isScan || stepName === 'My Information' || stepName === 'My Experience' ? 6 : 5)) {
       console.log(`  ⛔ Stuck on "${stepName}" (${stepStuck.count} passes, ${unfilledAfter} required empty) — stop refill loop`);
       break;
     }
@@ -3555,6 +3821,8 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
   const finalStep = await detectWorkdayStep(page);
   if (finalStep === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+    profile._reachedReviewOrSubmit = true;
+    try { markBrowserReachedReview(page.context()?.browser()); } catch {}
     console.log('  🎯 Workday application confirmed submitted during wizard exit check!');
     const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
     profile._submissionScreenshotUrl = finalProofUrl;
@@ -3907,6 +4175,10 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
     // 4) Try action buttons
     const actionClicked = await (async () => {
       const actions = [
+        'button:has-text("Sign up with email")',
+        'button:has-text("Sign up with mail")',
+        'button:has-text("Sign in with email")',
+        'button:has-text("Sign in with mail")',
         'button:has-text("Sign In")',
         'button:has-text("Sign in")',
         'button:has-text("Create Account")',
@@ -3918,6 +4190,7 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
         try {
           const btn = await page.$(sel);
           if (btn && await btn.isVisible().catch(() => false)) {
+            if (await isForbiddenSocialSsoElement(btn)) continue;
             const text = await btn.textContent().catch(() => sel);
             console.log(`Clicking action button: ${text.trim()}`);
             await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
@@ -4324,6 +4597,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         if (entry.entered) {
           console.log(`  ✅ Entered application wizard via ${entry.method}`);
         }
+        await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
       }
 
       if (await isWorkdayAlreadyApplied(page)) {
@@ -4375,6 +4649,8 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
 
       inPageLog('  ✅ Workday authentication confirmed — waiting for first wizard step hydration...');
       await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+      await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
+      await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
       await page.waitForTimeout(300);
 
       const status = await runWorkdayWizardLoop(page, profile, plan, { confirmSubmit, dryRun, workdayEmail, workdayPassword, mode });
@@ -4403,13 +4679,31 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         holdMs = 8000;
       }
       if (ownBrowser) {
-        console.log(`\n   — Closing browser in ${Math.round(holdMs / 1000)}s...`);
+        const reachedReviewOrTerminal = Boolean(
+          profile._reachedReviewOrSubmit ||
+          statusLabel === 'submitted' ||
+          statusLabel === 'already_applied' ||
+          statusLabel === 'reached-review' ||
+          statusLabel === 'reached_review' ||
+          statusLabel === 'stopped' ||
+          isGlobalStopRequested() ||
+          isScanStopRequested() ||
+          isSubmitStopRequested()
+        );
+        if (!headless && !isBatch && !reachedReviewOrTerminal && browser.isConnected()) {
+          console.log(`\n🛡️ [BROWSER GUARD] Browser has NOT reached Review & Submit yet (${statusLabel}). Keeping browser open until Review & Submit is reached or window is closed.`);
+          while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
+            await page.waitForTimeout(2000).catch(() => {});
+          }
+        } else {
+          console.log(`\n   — Closing browser in ${Math.round(holdMs / 1000)}s...`);
+          try {
+            await page.waitForTimeout(holdMs);
+          } catch {}
+        }
         try {
-          await page.waitForTimeout(holdMs);
-        } catch {}
-        try {
-          unregisterActiveBrowser(browser);
           await browser.close();
+          unregisterActiveBrowser(browser);
         } catch {}
       }
       return status;

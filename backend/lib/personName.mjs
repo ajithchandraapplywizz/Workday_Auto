@@ -5,13 +5,28 @@
  */
 
 /**
+ * Strip decorative icons, golden stars, emojis, logos, and stray symbols from person names.
+ * Preserves Unicode letters, combining marks, spaces, periods, apostrophes, and hyphens.
+ * @param {string} str
+ * @returns {string}
+ */
+export function sanitizePersonNameText(str = '') {
+  if (!str) return '';
+  return String(str)
+    .replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\p{So}\p{Sk}\uFE0E\uFE0F\u200D]/gu, ' ')
+    .replace(/[^\p{L}\p{M}\s.'’-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * @param {string} str
  * @returns {string} First letter capitalized, remaining letters lowercase
  */
 export function toTitleCase(str) {
-  if (!str) return '';
-  return String(str)
-    .trim()
+  const cleaned = sanitizePersonNameText(str);
+  if (!cleaned) return '';
+  return cleaned
     .toLowerCase()
     .split(/\s+/)
     .map(word => {

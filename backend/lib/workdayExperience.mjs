@@ -1326,9 +1326,10 @@ async function fillDropdownAggressive(page, fieldLoc, value, label, { searchable
 
     const clicked = await clickVisiblePromptOption(page, uniqueOptions);
     const after = await readFieldValue(fieldLoc);
-    if (clicked || valuesMatch(after, value) || uniqueOptions.some((o) => valuesMatch(after, o))) {
-      attempts.push(`single-shot prompt click "${clicked || after || value}" ✓`);
-      return { ok: true, selected: clicked || after || value, attempts };
+    const isAfterPopulated = Boolean(after && !/^(select(\s+one)?|none)$/i.test(after));
+    if (isAfterPopulated && (clicked || valuesMatch(after, value) || uniqueOptions.some((o) => valuesMatch(after, o)))) {
+      attempts.push(`single-shot prompt click "${after || clicked || value}" ✓`);
+      return { ok: true, selected: after || clicked || value, attempts };
     }
     await page.keyboard.press('Escape').catch(() => {});
   }
@@ -1799,6 +1800,21 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
   }
 
   const before = fieldLoc ? await readFieldValue(fieldLoc) : '';
+  const beforeClean = String(before || '').trim();
+  const isPlaceholderSelect = /^select(\s+one)?\.?$/i.test(beforeClean);
+  if (!isDateField && beforeClean && !isPlaceholderSelect) {
+    const fieldHasError = fieldLoc
+      ? await fieldLoc.evaluate((el) => {
+          if (el.getAttribute?.('aria-invalid') === 'true') return true;
+          const box = el.closest?.('[data-automation-id*="formField"], [role="group"], .css-1iyoj2o') || el.parentElement;
+          return Boolean(box?.querySelector?.('[data-automation-id="error"], [role="alert"], [aria-invalid="true"]'));
+        }).catch(() => false)
+      : false;
+    if (!fieldHasError) {
+      logBlock(sectionName, label, [`already filled: "${beforeClean}" — keeping existing value`]);
+      return true;
+    }
+  }
   if (!isDateField && type !== 'fieldofstudy' && valuesMatch(before, Array.isArray(answer) ? answer[answer.length - 1] : answer)) {
     logBlock(sectionName, label, [`already correct: "${before}" — next field`]);
     return true;
@@ -1813,6 +1829,7 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
         sectionType,
         value: answer,
         mode: type,
+        preserveExisting: true,
         requiredOnly: Boolean(answer) ? false : (profile?._fillOptionalFields !== true && !alwaysFill),
       });
       if (result.skippedOptional) {
@@ -2244,6 +2261,78 @@ export async function deleteCategoryRowsIfPresent(page) {
   return totalDeleted;
 }
 
+/**
+ * When Autofill with Resume populates multiple Work Experience or Education entries,
+ * keep only the 1st (latest) entry in each section and click the Delete icon on extras.
+ */
+export async function pruneExtraExperienceAndEducationEntries(page) {
+  let totalRemoved = 0;
+  const sections = [
+    {
+      name: 'Work Experience',
+      scopeSel: '[data-automation-id="workExperienceSection"], [data-automation-id*="workExperience" i]',
+    },
+    {
+      name: 'Education',
+      scopeSel: '[data-automation-id="educationSection"], [data-automation-id*="education" i]',
+    },
+  ];
+
+  for (const sec of sections) {
+    for (let pass = 0; pass < 15; pass++) {
+      const removedOne = await page.evaluate((sel) => {
+        const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+        const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        const scopes = Array.from(document.querySelectorAll(sel));
+        if (!scopes.length) return false;
+
+        const btnSet = new Set();
+        for (const scope of scopes) {
+          const btns = scope.querySelectorAll(
+            'button[data-automation-id="panel-set-delete-button"], button[data-automation-id*="delete" i], button[aria-label*="delete" i], button[aria-label*="remove" i]'
+          );
+          for (const btn of btns) {
+            if (!isVisible(btn)) continue;
+            const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
+            const aria = norm(btn.getAttribute('aria-label') || '').toLowerCase();
+            if (auto.includes('file') || aria.includes('file') || aria.includes('resume')) continue;
+            btnSet.add(btn);
+          }
+        }
+
+        const deleteBtns = Array.from(btnSet).sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        if (deleteBtns.length <= 1) return false;
+
+        // Keep index 0 (first/latest entry); delete the second entry (index 1)
+        const target = deleteBtns[1];
+        target.scrollIntoView?.({ block: 'center' });
+        target.click();
+        return true;
+      }, sec.scopeSel).catch(() => false);
+
+      if (!removedOne) break;
+      totalRemoved++;
+      await page.waitForTimeout(450).catch(() => {});
+
+      await page.evaluate(() => {
+        const modal = document.querySelector('[role="dialog"], [data-automation-id*="modal"], [data-automation-id*="dialog"]');
+        if (!modal) return;
+        const confirmBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.textContent || '').trim().toLowerCase();
+          return /^(delete|yes|confirm|ok|remove)$/i.test(t);
+        });
+        if (confirmBtn) confirmBtn.click();
+      }).catch(() => {});
+      await page.waitForTimeout(350).catch(() => {});
+    }
+  }
+
+  if (totalRemoved > 0) {
+    console.log(`    🗑️  Pruned ${totalRemoved} extra Work Experience / Education entry(s) — keeping only 1st (latest) entry per section.`);
+  }
+  return totalRemoved;
+}
+
 export async function handleStep2MyExperience(page, profile = {}) {
   console.log('  📋 [Step 2: My Experience] Automating required experience & education fields...');
 
@@ -2291,6 +2380,33 @@ export async function handleStep2MyExperience(page, profile = {}) {
   const deletedCat = await deleteCategoryRowsIfPresent(page);
   if (deletedCat > 0) {
     console.log(`    🗑️ [Step 2 Secret Feature] Cleaned up ${deletedCat} Category row(s) before My Experience fill`);
+  }
+
+  // Keep only the 1st (latest) Work Experience and 1st Education entry if Autofill with Resume created multiples
+  await pruneExtraExperienceAndEducationEntries(page);
+
+  const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  if (isScanBypass) {
+    profile.experience = profile.experience || {};
+    if (!profile.experience.current_title && !profile.experience.role && !profile.experience.latest_job_title) {
+      profile.experience.current_title = 'Software Engineer';
+      profile.experience.latest_job_title = 'Software Engineer';
+    }
+    if (!profile.experience.current_company && !profile.experience.company && !profile.experience.latest_company) {
+      profile.experience.current_company = 'Technology Corp';
+      profile.experience.latest_company = 'Technology Corp';
+    }
+    if (!profile.experience.location) profile.experience.location = 'New York, NY';
+    if (!profile.experience.from_date) profile.experience.from_date = '01/2022';
+    if (!profile.experience.to_date && profile.experience.currently_working !== true) profile.experience.to_date = '12/2024';
+    if (!profile.experience.description) profile.experience.description = 'Software engineering, application development, and technical delivery.';
+
+    profile.education = profile.education || {};
+    if (!profile.education.university && !profile.education.school) profile.education.university = 'State University';
+    if (!profile.education.degree) profile.education.degree = "Bachelor's Degree";
+    if (!profile.education.field_of_study) profile.education.field_of_study = 'Computer Science';
+    if (!profile.education.from_year) profile.education.from_year = '2018';
+    if (!profile.education.to_year) profile.education.to_year = '2022';
   }
 
   const fillOptional = profile?._fillOptionalFields === true;

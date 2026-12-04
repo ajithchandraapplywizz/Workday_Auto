@@ -100,18 +100,33 @@ export const LEAN_CHROMIUM_ARGS = [
   '--disable-threaded-scrolling',
 ];
 
+const browsersReachedReview = new WeakSet();
+
+export function markBrowserReachedReview(browser) {
+  if (browser && typeof browser === 'object') {
+    browsersReachedReview.add(browser);
+  }
+}
+
+export function hasBrowserReachedReview(browser) {
+  return Boolean(browser && typeof browser === 'object' && browsersReachedReview.has(browser));
+}
+
 /**
  * Reaps orphan/zombie chromium processes on Linux to prevent EAGAIN / PID / pthread_create limit exhaustion.
- * STRICT GUARD: Never reap processes if any active browser context is currently alive, unless forced.
+ * STRICT GUARD: Never reap processes if ANY active browser, worker context, or slot is currently alive.
  */
 export function cleanupOrphanChromeProcesses({ force = false, ignoreSlots = false } = {}) {
-  if (!force) {
-    if (activeBrowsers.size > 0 || activeWorkerContexts.size > 0) {
-      return;
-    }
-    if (!ignoreSlots && activeSlots.size > 0) {
-      return;
-    }
+  // Never kill Chromium processes while ANY browser, worker context, or slot is active,
+  // unless an explicit global stop is active and zero contexts remain.
+  if (activeBrowsers.size > 0 || activeWorkerContexts.size > 0) {
+    return;
+  }
+  if (!ignoreSlots && activeSlots.size > 0) {
+    return;
+  }
+  if (!force && activeSlots.size > 0) {
+    return;
   }
   if (process.platform === 'linux') {
     try {
@@ -540,7 +555,7 @@ export function unregisterActiveBrowser(browser, workerId = null) {
   if (workerId) {
     releaseBrowserSlot(workerId);
   }
-  if (activeBrowsers.size === 0 && activeSlots.size === 0) {
+  if (activeBrowsers.size === 0 && activeSlots.size === 0 && activeWorkerContexts.size === 0) {
     deepCleanWhenZeroActiveInstances();
   }
 }

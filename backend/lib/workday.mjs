@@ -13,6 +13,7 @@
 
 import {
   discoverApplicationForm,
+  dismissAuthPopupIfInPageExists,
   isInNavOrHeader,
   isSignInFormVisible,
   clickGatewaySignIn,
@@ -24,6 +25,10 @@ import {
   ensureWorkdayApplicationWizard,
   extractWorkdayCompanyName,
   isWorkdayAlreadyApplied,
+  isForbiddenSocialSsoElement,
+  humanAuthPause,
+  humanAuthClick,
+  humanAuthType,
 } from './discovery.mjs';
 import {
   resolveWorkdayVerification,
@@ -253,8 +258,8 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
     return finishSuccessfulLogin(page, mode, profile);
   }
 
-  // 2. If account already exists on this tenant, trigger automated Forgot Password immediately
-  if (page._accountAlreadyExists) {
+  // 2. If account already exists on this tenant, check verification first, then trigger Forgot Password
+  if (page._accountAlreadyExists && !(await isWorkdayVerificationPage(page).catch(() => false))) {
     console.log('   🔐 Account already exists on this tenant — initiating automated Forgot Password recovery via Zoho Mail...');
     const forgotResult = await executeWorkdayForgotPassword(page, {
       email,
@@ -348,6 +353,16 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
     if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
       return forgotResult;
     }
+  }
+
+  // Wait briefly for post-registration transition into Autofill with Resume / My Information wizard
+  try {
+    const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    await waitForWorkdayFormRender(page, { timeoutMs: 8000 });
+  } catch {}
+  if (await isWorkdayWizardVisible(page)) {
+    console.log('   ✅ Successfully entered application wizard post-registration!');
+    return finishSuccessfulLogin(page, mode, profile);
   }
 
   // 4. Return to Sign In page and attempt login with registered credentials
@@ -466,7 +481,6 @@ export async function isWorkdayLogin(page) {
     scan.hasSignInUnderCreateAccount ||
     scan.hasSocialSSO ||
     scan.hasStepperAuth ||
-    (scan.hasUtilitySignIn && /apply/i.test(url)) ||
     (scan.hasEmailInput && (scan.hasForgotPasswordBtn || scan.hasResetPasswordBtn))
   );
 }
@@ -477,6 +491,7 @@ export async function isWorkdayLogin(page) {
  */
 export async function workdayLogin(page, email, password) {
   console.log('   Logging into Workday...');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
 
   // Wait dynamically for sign-in or create account form to finish rendering
   try {
@@ -499,6 +514,7 @@ export async function workdayLogin(page, email, password) {
 
   // Adaptively ensure we are on the sign-in form (handles SSO "Sign in with email" and "Sign In" link below Create Account)
   await handleAdaptiveGateway(page, 'signin');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
 
   // Wait for signin form to appear (email + password inputs)
   try {
@@ -526,20 +542,7 @@ export async function workdayLogin(page, email, password) {
   ].map(m => emailSelectors.split(', ').map(s => `${m} ${s}`)).flat().join(', ');
 
   const fillAuthInput = async (inp, value) => {
-    await inp.scrollIntoViewIfNeeded().catch(() => {});
-    await inp.click({ force: true }).catch(() => {});
-    await inp.fill('').catch(() => {});
-    await inp.fill(value).catch(() => {});
-    const val = await inp.inputValue().catch(() => '');
-    if (val !== value) {
-      await inp.click({ force: true }).catch(() => {});
-      await page.keyboard.type(value, { delay: 15 }).catch(() => {});
-    }
-    await inp.evaluate((el) => {
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      el.dispatchEvent(new Event('blur', { bubbles: true }));
-    }).catch(() => {});
+    await humanAuthType(page, inp, value);
   };
 
   const emailInputs = [
@@ -597,9 +600,10 @@ export async function workdayLogin(page, email, password) {
       'button:has-text("Sign In"):visible',
     ].join(', ')).catch(() => null);
 
-    if (advanceBtn && !await isInNavOrHeader(advanceBtn)) {
-      await advanceBtn.click({ force: true }).catch(() => advanceBtn.evaluate(el => el.click()));
+    if (advanceBtn && !await isInNavOrHeader(advanceBtn) && !await isForbiddenSocialSsoElement(advanceBtn)) {
+      await humanAuthClick(page, advanceBtn, { postDelayMin: 600, postDelayMax: 1100 });
     } else {
+      await humanAuthPause(page, 300, 600);
       await page.keyboard.press('Enter');
     }
 
@@ -609,8 +613,7 @@ export async function workdayLogin(page, email, password) {
     const newPasswordInputs = await page.$$('input[data-automation-id="password"], input[type="password"], input[name="password"]');
     for (const inp of newPasswordInputs) {
       if (await inp.isVisible().catch(() => false)) {
-        await inp.fill(password);
-        await page.waitForTimeout(200);
+        await humanAuthType(page, inp, password);
         passwordFilled = true;
         break;
       }
@@ -698,15 +701,13 @@ export async function workdayLogin(page, email, password) {
   for (const btn of signInButtons) {
     if (await btn.isVisible().catch(() => false)) {
       if (await isInNavOrHeader(btn)) continue;
+      if (await isForbiddenSocialSsoElement(btn)) continue;
       const text = (await btn.textContent().catch(() => '')).trim();
       const autoId = await btn.getAttribute('data-automation-id').catch(() => '');
       const type = await btn.getAttribute('type').catch(() => '');
-      if (autoId === 'signInSubmitButton' || type === 'submit' || /sign\s*in|log\s*in/i.test(text)) {
-        await btn.scrollIntoViewIfNeeded().catch(() => {});
-        // Clear any Workday click_filter overlay by dispatching real click first, then force/DOM click fallback
-        await btn.click({ timeout: 3000 }).catch(async () => {
-          await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
-        });
+      if (autoId === 'signInSubmitButton' || type === 'submit' || /^(sign\s*in|log\s*in)(\s+with\s+e?mail)?$/i.test(text)) {
+        await humanAuthPause(page, 350, 750);
+        await humanAuthClick(page, btn, { postDelayMin: 900, postDelayMax: 1500 });
         clickedSignIn = true;
         break;
       }
@@ -714,11 +715,13 @@ export async function workdayLogin(page, email, password) {
   }
 
   if (!clickedSignIn) {
+    await humanAuthPause(page, 350, 700);
     await page.keyboard.press('Enter');
   }
 
   // Dynamic post-login wait (up to 12s): exit as soon as wizard loads, modal closes, or explicit error appears
   const loginWaitStart = Date.now();
+  let detectedReason = 'unknown';
   while (Date.now() - loginWaitStart < 12000) {
     await page.waitForTimeout(500);
     if (await isWorkdayWizardVisible(page).catch(() => false)) {
@@ -734,15 +737,17 @@ export async function workdayLogin(page, email, password) {
     }
     const quickReason = await detectLoginFailureReason(page).catch(() => 'unknown');
     if (quickReason === 'needs-verification' || quickReason === 'locked' || quickReason === 'wrong-password-or-locked') {
+      detectedReason = quickReason;
       break;
     }
   }
   try { await page.waitForLoadState('networkidle', { timeout: 8000 }); } catch {}
 
-  if (await isStillOnSignInForm(page)) {
-    // Retry pressing Enter on password field in case button click was intercepted
+  if (detectedReason === 'unknown' && await isStillOnSignInForm(page)) {
+    // Retry pressing Enter on password field ONLY if no explicit failure reason was detected yet
     const pwdInput = await page.$('input[data-automation-id="password"]:visible, input[type="password"]:visible');
     if (pwdInput) {
+      await humanAuthPause(page, 400, 700);
       await pwdInput.focus().catch(() => {});
       await page.keyboard.press('Enter').catch(() => {});
       await page.waitForTimeout(3000);
@@ -786,6 +791,11 @@ export async function workdayLogin(page, email, password) {
     return false;
   }
 
+  if (await isWorkdayVerificationPage(page).catch(() => false)) {
+    console.log('    ⚠️  Workday transitioned to email verification screen.');
+    return 'needs-verification';
+  }
+
   console.log('   Workday login successful.');
   return true;
 }
@@ -793,45 +803,87 @@ export async function workdayLogin(page, email, password) {
 // ─── Create Workday account ─────────────────────────────────────────────────
 export async function workdayCreateAccount(page, email, givenPassword) {
   console.log('   Creating Workday account...');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+  await humanAuthPause(page, 400, 800);
 
   // 1. If on two-button page, Social SSO, or Sign In tab, click "Create Account" button/link (not nav bar)
   await clickGatewayCreateAccount(page);
 
+  const verifyPwdSelectors = [
+    'input[data-automation-id="verifyPassword"]:visible',
+    'input[data-automation-id="confirmPassword"]:visible',
+    'input[name="verifyPassword"]:visible',
+    'input[name="confirmPassword"]:visible',
+    'input[placeholder*="verify" i]:visible',
+    'input[placeholder*="confirm" i]:visible',
+    'input[aria-label*="verify" i]:visible',
+  ].join(', ');
+
   // 2. Wait explicitly for create account form (verifyPassword input) to appear
   try {
-    await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible', { timeout: 8000 });
+    await page.waitForSelector(verifyPwdSelectors, { timeout: 8000 });
   } catch {}
 
-  const verifyVisible = await page.$('input[data-automation-id="verifyPassword"]:visible').catch(() => null);
+  const verifyVisible = await page.$(verifyPwdSelectors).catch(() => null);
   if (!verifyVisible) {
+    await humanAuthPause(page, 350, 700);
     await clickGatewayCreateAccount(page);
     try {
-      await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible', { timeout: 5000 });
+      await page.waitForSelector(verifyPwdSelectors, { timeout: 5000 });
     } catch {}
   }
 
-  const emailInputs = await page.$$('input[data-automation-id="email"], input[type="email"], input[name="email"]');
+  const finalVerifyVisible = await page.$(verifyPwdSelectors).catch(() => null);
+  if (!finalVerifyVisible) {
+    const reason = await detectLoginFailureReason(page).catch(() => 'unknown');
+    // Only mark _accountAlreadyExists on explicit account lock; never infer it from a Sign In error banner when Create Account never opened
+    if (reason === 'locked') {
+      page._accountAlreadyExists = true;
+    }
+    console.log('   ℹ️  Create Account form not available on this screen — skipping registration submit.');
+    return null;
+  }
+
+  const fillCreateInput = async (inp, value) => {
+    await humanAuthType(page, inp, value);
+  };
+
+  const modalScope = '[role="dialog"], .modal, [data-automation-id*="modal" i], [data-automation-id*="dialog" i]';
+  const emailSel = 'input[data-automation-id="email"], input[type="email"], input[name="email"], input[aria-label*="email" i]';
+  const emailInputs = [
+    ...(await page.$$(modalScope.split(', ').map(m => emailSel.split(', ').map(s => `${m} ${s}`)).flat().join(', ')).catch(() => [])),
+    ...(await page.$$(emailSel).catch(() => [])),
+  ];
   for (const inp of emailInputs) {
     if (await inp.isVisible().catch(() => false)) {
-      await inp.fill(email);
+      if (await isInNavOrHeader(inp)) continue;
+      await fillCreateInput(inp, email);
+      await page.waitForTimeout(150);
       break;
     }
   }
 
   const password = givenPassword || process.env.WORKDAY_PASSWORD || 'Applywizz@2026789';
-  const pwdInputs = await page.$$('input[data-automation-id="password"], input[type="password"]');
+  const pwdSel = 'input[data-automation-id="password"], input[type="password"]';
+  const pwdInputs = [
+    ...(await page.$$(modalScope.split(', ').map(m => pwdSel.split(', ').map(s => `${m} ${s}`)).flat().join(', ')).catch(() => [])),
+    ...(await page.$$(pwdSel).catch(() => [])),
+  ];
   for (const inp of pwdInputs) {
     if (await inp.isVisible().catch(() => false)) {
+      if (await isInNavOrHeader(inp)) continue;
       const autoId = (await inp.getAttribute('data-automation-id').catch(() => '') || '').toLowerCase();
       if (autoId.includes('verify') || autoId.includes('confirm')) continue;
-      await inp.fill(password);
+      await fillCreateInput(inp, password);
+      await page.waitForTimeout(150);
       break;
     }
   }
 
-  const verifyPwdInput = await page.$('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible, input[name="verifyPassword"]:visible, input[name="confirmPassword"]:visible, input[placeholder*="verify" i]:visible, input[placeholder*="confirm" i]:visible');
+  const verifyPwdInput = await page.$('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible, input[name="verifyPassword"]:visible, input[name="confirmPassword"]:visible, input[placeholder*="verify" i]:visible, input[placeholder*="confirm" i]:visible, input[aria-label*="verify" i]:visible');
   if (verifyPwdInput && await verifyPwdInput.isVisible().catch(() => false)) {
-    await verifyPwdInput.fill(password);
+    await fillCreateInput(verifyPwdInput, password);
+    await page.waitForTimeout(150);
   }
 
   // Check all consent/terms checkboxes on Create Account form so submit button is enabled
@@ -841,8 +893,7 @@ export async function workdayCreateAccount(page, email, givenPassword) {
       if (await cb.isVisible().catch(() => false)) {
         const isChecked = await cb.isChecked().catch(() => false);
         if (!isChecked) {
-          await cb.click({ force: true }).catch(() => cb.evaluate(el => el.click()));
-          await page.waitForTimeout(150);
+          await humanAuthClick(page, cb, { postDelayMin: 250, postDelayMax: 450 });
         }
       }
     } catch {}
@@ -859,11 +910,13 @@ export async function workdayCreateAccount(page, email, givenPassword) {
   for (const btn of submitBtns) {
     if (await btn.isVisible().catch(() => false)) {
       if (await isInNavOrHeader(btn)) continue;
+      if (await isForbiddenSocialSsoElement(btn)) continue;
       const registrationTime = Date.now();
       page._lastRegistrationTime = registrationTime - 30000;
-      await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+      await humanAuthPause(page, 400, 800);
+      await humanAuthClick(page, btn, { postDelayMin: 1000, postDelayMax: 1600 });
       submitted = true;
-      await page.waitForTimeout(4000);
+      await page.waitForTimeout(3000);
       try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
       break;
     }
@@ -883,6 +936,7 @@ export async function workdayCreateAccount(page, email, givenPassword) {
       for (const btn of retrySubmitBtns) {
         if (await btn.isVisible().catch(() => false)) {
           if (await isInNavOrHeader(btn)) continue;
+          if (await isForbiddenSocialSsoElement(btn)) continue;
           page._lastRegistrationTime = Date.now() - 30000;
           await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
           submitted = true;
@@ -899,16 +953,26 @@ export async function workdayCreateAccount(page, email, givenPassword) {
     return null;
   }
 
-  // Check if an error banner or message explicitly states the account already exists
+  // Check if an error banner or message explicitly states the account already exists or is locked
   const alreadyExists = await page.evaluate(() => {
-    const errorEl = document.querySelector('.error-message, [data-automation-id*="error" i], [role="alert"]');
-    if (!errorEl) return false;
-    const text = (errorEl.textContent || '').toLowerCase();
+    const errorText = Array.from(
+      document.querySelectorAll('.error-message, [data-automation-id*="error" i], [role="alert"], [aria-live="assertive"], [aria-live="polite"]')
+    )
+      .map((el) => el.textContent || '')
+      .join(' ')
+      .toLowerCase();
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    const combined = `${errorText} ${bodyText}`;
     return (
-      text.includes('already exists') ||
-      text.includes('already registered') ||
-      text.includes('an account with this email') ||
-      text.includes('user already exists')
+      combined.includes('already exists') ||
+      combined.includes('already registered') ||
+      combined.includes('already in use') ||
+      combined.includes('already associated') ||
+      combined.includes('an account with this email') ||
+      combined.includes('user already exists') ||
+      combined.includes('account has been locked') ||
+      combined.includes('account is locked') ||
+      combined.includes('temporarily locked')
     );
   }).catch(() => false);
 
@@ -949,7 +1013,14 @@ export async function isWorkdaySignInPage(page) {
   const pwdInput = await page.$('input[type="password"]:visible, input[data-automation-id="password"]:visible, input[name="password"]:visible').catch(() => null);
   const emailInput = await page.$('input[data-automation-id="email"]:visible, input[data-automation-id="userName"]:visible, input[type="email"]:visible').catch(() => null);
   const signInSubmitBtn = await page.$('button[data-automation-id="signInSubmitButton"]:visible').catch(() => null);
-  const ssoBtn = await page.$('button[data-automation-id="SignInWithEmailButton"]:visible, button:has-text("Sign in with email"):visible').catch(() => null);
+  const ssoBtn = await page.$([
+    'button[data-automation-id="SignUpWithEmailButton"]:visible',
+    'button[data-automation-id="SignInWithEmailButton"]:visible',
+    'button:has-text("Sign up with email"):visible',
+    'button:has-text("Sign up with mail"):visible',
+    'button:has-text("Sign in with email"):visible',
+    'button:has-text("Sign in with mail"):visible',
+  ].join(', ')).catch(() => null);
 
   return !!((pwdInput && emailInput) || (pwdInput && signInSubmitBtn) || ssoBtn);
 }
@@ -961,6 +1032,8 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
     console.error('   ❌ [STRICT AUTH GUARD] handleWorkday called with NO EMAIL. Aborting auth to protect candidate accounts.');
     return false;
   }
+
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
 
   if (await isWorkdayWizardVisible(page)) {
     console.log('   Already on Workday application form wizard — skipping discovery.');
@@ -1104,6 +1177,39 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
         }
 
         // STRICT RESUMPTION GUARD: If password reset was requested and is waiting for Zoho delivery, return immediately!
+        if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
+          return forgotResult;
+        }
+      }
+
+      // Case 2: Account explicitly locked — skip Create Account and go directly to Forgot Password recovery
+      if (loginResult === 'locked') {
+        console.log('   🔐 Account is locked on this tenant — triggering Forgot Password recovery via Zoho Mail...');
+        const forgotResult = await executeWorkdayForgotPassword(page, {
+          email,
+          password: effectivePassword,
+          company,
+          timeoutMs: 55000,
+          applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+          jobUrl: page.url(),
+          distributionId: profile?._distributionId || '',
+        }).catch(() => null);
+
+        if (forgotResult?.reason === 'mailbox_not_connected' || forgotResult?.reason === 'zoho mail not connected' || forgotResult?.isZohoNotConnected) {
+          return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+        }
+
+        if (forgotResult?.success) {
+          if (forgotResult.onWizard || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+          await handleAdaptiveGateway(page, 'signin');
+          const postForgotLogin = await workdayLogin(page, email, effectivePassword);
+          if (postForgotLogin === true || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+        }
+
         if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
           return forgotResult;
         }

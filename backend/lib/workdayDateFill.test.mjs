@@ -188,3 +188,14 @@ test('fills single date input control with MM/YYYY properly', async () => {
   }
 });
 
+test('strictDateMatch rejects corrupted spinbutton values without separator like 0812', () => {
+  assert.equal(
+    strictDateMatch({ text: '0812', month: '', year: '' }, { month: '08', year: '2012' }, { requireMonth: true }),
+    false
+  );
+  assert.equal(
+    strictDateMatch({ text: '08/2012', month: '08', year: '2012' }, { month: '08', year: '2012' }, { requireMonth: true }),
+    true
+  );
+});
+

@@ -18,15 +18,57 @@
  */
 
 import { lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
-import { clickVisiblePromptOption, findBestOptionMatch } from './fields.mjs';
+import { clickVisiblePromptOption, clickFirstVisiblePromptOption, findBestOptionMatch } from './fields.mjs';
 import { waitForDomSettled } from './workdayDom.mjs';
-import { pickNearestSelectOption } from './claudeLlm.mjs';
+import { pickNearestSelectOption, claudeChat } from './claudeLlm.mjs';
 import { isComplianceSensitive } from './qaStore.mjs';
 import { upsertSupabaseAnswers } from './supabaseClient.mjs';
 
 const DEFAULT_MAX_FIELDS = 6;
 const DEFAULT_TIMEOUT_MS = 25000;
 const MIN_REMEDIATION_CONFIDENCE = 0.70;
+
+/**
+ * Builds a compact, structured Candidate Evidence Summary from Supabase profile,
+ * CRM context, parsed resume facts, and already-committed form answers.
+ *
+ * @param {Object} profile
+ * @returns {string}
+ */
+export function buildCandidateEvidenceSummary(profile = {}) {
+  const p = profile?.personal || {};
+  const w = profile?.work_auth || {};
+  const eeo = profile?.eeo || {};
+  const fullName = p.full_name || [p.first_name, p.last_name].filter(Boolean).join(' ') || profile?.name || '';
+  const location = [p.city, p.state, p.country || 'United States'].filter(Boolean).join(', ');
+  const lines = [];
+
+  lines.push(`Identity & Contact: Name="${fullName}", Location="${location}", Email="${p.email || ''}", Phone="${p.phone || p.mobile_number || ''}", LinkedIn="${p.linkedin || ''}", GitHub="${p.github || ''}", Website="${p.website || p.portfolio || ''}"`);
+  lines.push(`Work Authorization: Authorized_US=${w.authorized_us ?? 'unknown'}, Requires_Sponsorship=${w.requires_sponsorship ?? 'unknown'}, Visa_Status="${w.visa_status || ''}"`);
+
+  const addInfo = profile?._dbClient?.raw_profile_json?.additional_information || profile?._applyWizzClientContext?.additional_information || {};
+  const addSummary = Object.entries(addInfo)
+    .filter(([k, v]) => v != null && String(v).trim() && !/resume|password/i.test(k))
+    .slice(0, 10)
+    .map(([k, v]) => `${k}=${String(v).slice(0, 80)}`)
+    .join('; ');
+  if (addSummary || Object.keys(eeo).length > 0) {
+    lines.push(`Additional Profile Details: ${[addSummary, Object.entries(eeo).map(([k, v]) => `${k}=${v}`).join('; ')].filter(Boolean).join(' | ')}`);
+  }
+
+  const skills = Array.isArray(profile?.skills) ? profile.skills.slice(0, 20).join(', ') : '';
+  const edu = profile?.education ? `${profile.education.degree || ''} in ${profile.education.field_of_study || ''} (${profile.education.university || ''})` : '';
+  const expList = Array.isArray(profile?.work_experience) ? profile.work_experience.slice(0, 3) : (profile?.experience ? [profile.experience] : []);
+  const expText = expList.map((e) => `${e.job_title || e.current_title || e.title || ''} at ${e.company || e.current_company || ''}`).filter((s) => s.trim() !== 'at').join('; ');
+  const resumeExcerpt = String(profile?._resumeText || '').replace(/\s+/g, ' ').trim().slice(0, 1000);
+  lines.push(`Parsed Resume Facts: Education="${edu}", Skills=[${skills}], Experience=[${expText}]`);
+  if (resumeExcerpt) lines.push(`Resume Excerpt: ${resumeExcerpt}`);
+
+  const committed = Object.entries(profile?._filledValues || {}).slice(0, 10).map(([k, v]) => `${k}: ${String(v).slice(0, 60)}`);
+  if (committed.length > 0) lines.push(`Already-Committed Answers: ${committed.join(' | ')}`);
+
+  return lines.join('\n');
+}
 
 /**
  * Stage 1: Inspect DOM for uncommitted required fields or active validation errors.
@@ -53,9 +95,10 @@ export async function inspectUncommittedOrErrorFields(page) {
         '[data-automation-id*="error" i], [role="alert"], [aria-invalid="true"], .css-error'
       ));
 
-      // 2. Locate unfilled required inputs / comboboxes
+      // 2. Locate unfilled required inputs / comboboxes / formFields with * or error
       const requiredInputs = Array.from(document.querySelectorAll(
-        'input[aria-required="true"], select[aria-required="true"], textarea[aria-required="true"], button[aria-required="true"], div[aria-required="true"]'
+        'input[aria-required="true"], select[aria-required="true"], textarea[aria-required="true"], button[aria-required="true"], div[aria-required="true"], ' +
+        '[data-automation-id*="formField"]:has(abbr[title*="required" i]), [data-automation-id*="formField"]:has([data-automation-id*="required"])'
       ));
 
       const candidates = [...errorElements, ...requiredInputs];
@@ -113,9 +156,12 @@ export async function inspectUncommittedOrErrorFields(page) {
         // Determine control type
         let controlType = 'text';
         const selectEl = container.querySelector('select');
-        const comboboxBtn = container.querySelector('button[aria-haspopup="listbox"], [role="combobox"], [data-automation-id*="select" i]');
+        const comboboxBtn = container.querySelector('button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="combobox"], [data-automation-id*="select" i]')
+          || Array.from(container.querySelectorAll('button')).find((b) => /^select(\s+one)?\.?$/i.test(cleanText(b.textContent)));
         const radioEls = Array.from(container.querySelectorAll('input[type="radio"], [role="radio"]'));
-        const checkboxEl = container.querySelector('input[type="checkbox"], [role="checkbox"]');
+        const checkboxEls = Array.from(container.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+        const checkboxEl = checkboxEls[0] || null;
+        const spinEls = Array.from(container.querySelectorAll('[role="spinbutton"], input[data-automation-id*="dateSection"]'));
         const textareaEl = container.querySelector('textarea');
         const fileInput = container.querySelector('input[type="file"]');
 
@@ -126,6 +172,10 @@ export async function inspectUncommittedOrErrorFields(page) {
           controlType = 'select';
           liveOptions = Array.from(selectEl.options).map((o) => cleanText(o.text || o.value)).filter(Boolean);
           currentValue = cleanText(selectEl.value);
+        } else if (spinEls.length >= 2) {
+          controlType = 'date';
+          const parts = spinEls.map((s) => cleanText(s.value || s.getAttribute('aria-valuenow') || s.textContent)).filter((v) => v && !/^(mm|dd|yyyy)$/i.test(v));
+          currentValue = parts.length >= 2 ? parts.join('/') : '';
         } else if (comboboxBtn) {
           controlType = 'combobox';
           currentValue = cleanText(comboboxBtn.textContent);
@@ -140,6 +190,14 @@ export async function inspectUncommittedOrErrorFields(page) {
             const rLabel = checkedRadio.closest('label') || checkedRadio.parentElement;
             currentValue = cleanText(rLabel ? rLabel.textContent : checkedRadio.value);
           }
+        } else if (checkboxEls.length > 1) {
+          controlType = 'checkbox-group';
+          liveOptions = checkboxEls.map((cb) => {
+            const cLabel = (cb.id && container.querySelector(`label[for="${CSS.escape(cb.id)}"]`)) || cb.closest('label') || cb.parentElement;
+            return cleanText(cLabel ? cLabel.textContent : cb.value);
+          }).filter(Boolean);
+          const checkedBoxes = checkboxEls.filter((cb) => cb.checked || cb.getAttribute('aria-checked') === 'true');
+          currentValue = checkedBoxes.length > 0 ? 'checked' : '';
         } else if (checkboxEl) {
           controlType = 'checkbox';
           currentValue = checkboxEl.checked || checkboxEl.getAttribute('aria-checked') === 'true' ? 'true' : 'false';
@@ -162,13 +220,13 @@ export async function inspectUncommittedOrErrorFields(page) {
           el.getAttribute('role') === 'alert';
 
         const isUnfilled = (
-          (controlType === 'text' || controlType === 'textarea') && !currentValue
+          (controlType === 'text' || controlType === 'textarea' || controlType === 'date') && !currentValue
         ) || (
           controlType === 'combobox' && (!currentValue || /select(\s+one)?/i.test(currentValue))
         ) || (
           controlType === 'select' && (!currentValue || /select/i.test(currentValue) || currentValue === '0')
         ) || (
-          controlType === 'radio' && !currentValue
+          (controlType === 'radio' || controlType === 'checkbox-group') && !currentValue
         ) || (
           controlType === 'checkbox' && currentValue !== 'true' && /terms|agree|consent|certif|acknowledge/i.test(label)
         );
@@ -214,7 +272,7 @@ export async function inspectUncommittedOrErrorFields(page) {
  * @returns {Promise<{ answer: any, source: string, confidence: number }>}
  */
 export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}) {
-  const isScanMode = Boolean(profile?._isScanOnly || profile?._isClusterBlueprint);
+  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
   const label = field.label || '';
   const lower = label.toLowerCase();
   const options = field.options || [];
@@ -228,7 +286,14 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
       const preferred = options.find((o) => !/select|choose/i.test(o)) || options[0];
       return { answer: preferred, source: 'scan_bypass', confidence: 1.0 };
     }
-    if (/date/i.test(lower)) {
+    if (/earliest.*start|available.*start|start\s*working/i.test(lower)) {
+      const dt = new Date(Date.now() + 14 * 86400000);
+      const mm = String(dt.getMonth() + 1).padStart(2, '0');
+      const dd = String(dt.getDate()).padStart(2, '0');
+      const yyyy = String(dt.getFullYear());
+      return { answer: `${mm}/${dd}/${yyyy}`, source: 'scan_bypass', confidence: 1.0 };
+    }
+    if (/date/i.test(lower) || field.controlType === 'date') {
       return { answer: '01/01/2026', source: 'scan_bypass', confidence: 1.0 };
     }
     if (/year|experience|number/i.test(lower)) {
@@ -310,34 +375,102 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
     }
   }
 
-  // 4. LLM Synthesis Fallback (Claude Haiku 5.5) with Strict Option Alignment
-  if (options.length > 0) {
-    try {
-      const llmPick = await pickNearestSelectOption(label, options, {
-        profile,
-        fieldType: field.controlType,
-      });
+  // 4. Structured Claude Haiku 5.5 Synthesis with Fail-Closed Confidence Gate (>= 0.70)
+  const isResidencyOrWorkArrangement = /residence\s*status|right\s*to\s*work|immigration\s*status|onsite|on-site|hybrid|in[- ]?office/i.test(lower);
+  try {
+    const evidence = buildCandidateEvidenceSummary(profile);
+    const systemPrompt = `You are an automated real-time Workday job application form remediation assistant.
+You are given the exact question/label from a Workday form, available options (if select/combobox/radio/checkbox-group), and verified candidate profile facts.
+Your goal is to provide a truthful, accurate answer for this candidate, and report what issue the automation faced and how it is fixed.
 
+Rules:
+1. If options are provided, you MUST select an answer that best represents the candidate from those options.
+2. For demographic, EEOC, diversity, sexual orientation, or gender identity questions:
+   - If "Decline to state", "I choose not to disclose", "Prefer not to say", or similar option exists, select it.
+   - Otherwise answer only from explicit candidate evidence for that specific topic; if absent, return "" with confidence 0.0.
+3. For onsite / office attendance / hybrid / UK&I residency questions, answer ONLY from explicit candidate-provided evidence. Never infer willingness or residency; if absent, return "" with confidence 0.0.
+4. For Yes/No questions on work authorization:
+   - Use Work Authorization & Requires_Sponsorship from Candidate Evidence truthfully.
+5. Return ONLY valid JSON in this exact shape:
+{
+  "answer": "chosen answer text or exact choice",
+  "confidence": 0.95,
+  "issueFaced": "concise description of issue faced by automation on live Workday form",
+  "issueFixed": "concise explanation of how this answer fixes it",
+  "reasoning": "brief explanation"
+}`;
+
+    const userPrompt = `Job Details: companyName="${profile?._company || 'Workday'}", jobTitle="${profile?._roleTitle || profile?._jobTitle || 'Role'}"
+Form Question: label="${label}", type="${field.controlType}", errorHint=${Boolean(field.isError)}
+Available Options: ${options.length > 0 ? JSON.stringify(options) : 'Free-form input'}
+
+Candidate Evidence:
+${evidence}`;
+
+    const resp = await claudeChat({
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userPrompt }],
+      maxTokens: 512,
+    }).catch(() => null);
+
+    const raw = resp?.rawText || '';
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      const conf = Number(parsed.confidence ?? 0);
+      const ans = String(parsed.answer || '').trim();
+      if (ans && conf >= MIN_REMEDIATION_CONFIDENCE) {
+        if (options.length > 0) {
+          const aligned = findBestOptionMatch(ans, options, 65)
+            || (/^yes\b/i.test(ans) ? options.find((o) => /^yes\b/i.test(o)) : null)
+            || (/^no\b/i.test(ans) ? options.find((o) => /^no\b/i.test(o)) : null);
+          if (aligned) {
+            return {
+              answer: aligned,
+              source: 'llm_haiku_aligned',
+              confidence: conf,
+              issueFaced: parsed.issueFaced || 'Uncommitted Workday choice field',
+              issueFixed: parsed.issueFixed || `Aligned choice "${aligned}" from candidate evidence`,
+              reasoning: parsed.reasoning || '',
+            };
+          }
+        } else if (ans.length <= 300) {
+          return {
+            answer: ans,
+            source: 'llm_haiku_synthesis',
+            confidence: conf,
+            issueFaced: parsed.issueFaced || 'Uncommitted Workday text/date field',
+            issueFixed: parsed.issueFixed || 'Synthesized truthful value from candidate evidence',
+            reasoning: parsed.reasoning || '',
+          };
+        }
+      }
+    }
+  } catch (llmErr) {
+    console.warn(`  ⚠️ [Mini DOM Agent] Claude Haiku synthesis error:`, llmErr.message);
+  }
+
+  // Secondary Option Alignment Fallback (non-compliance only; fail-closed for residency/work-arrangement/EEO)
+  if (options.length > 0 && !isComplianceSensitive(label) && !isResidencyOrWorkArrangement) {
+    try {
+      const llmPick = await pickNearestSelectOption({
+        question: label,
+        options,
+        preferred: '',
+        profile,
+        company: profile?._company,
+      });
       if (llmPick) {
-        // Enforce strict match against live options
         const matched = findBestOptionMatch(llmPick, options, 70);
         if (matched) {
           return { answer: matched, source: 'llm_haiku_aligned', confidence: 0.85 };
         }
       }
-    } catch (llmErr) {
-      console.warn(`  ⚠️ [Mini DOM Agent] LLM alignment fallback error:`, llmErr.message);
-    }
+    } catch {}
   }
 
-  // Safe fallback if options exist: Pick first valid option
-  if (options.length > 0) {
-    const fallback = options.find((o) => !/select|choose/i.test(o)) || options[0];
-    return { answer: fallback, source: 'tier5_safe_fallback', confidence: 0.70 };
-  }
-
-  // If text field, default to 1 or safe affirmative
-  if (/how\s*many|years\s*of/i.test(lower)) {
+  // Numeric fallback for non-compliance experience counts
+  if ((field.controlType === 'text' || field.controlType === 'textarea') && /how\s*many|years\s*of/i.test(lower)) {
     return { answer: '1', source: 'tier5_safe_fallback', confidence: 0.75 };
   }
 
@@ -367,6 +500,53 @@ export async function commitScopedRemediation(page, field, answer) {
     // Scroll into view gently
     await container.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(200);
+
+    // 0. Workday Date Spinbuttons (MM/DD/YYYY or MM/YYYY)
+    if (field.controlType === 'date') {
+      const spins = await container.$$('[role="spinbutton"], input[data-automation-id*="dateSection"]');
+      const myMatch = targetStr.match(/^(\d{1,2})\/(\d{4})$/);
+      const mdyMatch = targetStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      if (spins.length >= 3 && mdyMatch) {
+        const [, mm, dd, yyyy] = mdyMatch;
+        const vals = [String(Number(mm)), String(Number(dd)), yyyy];
+        for (let idx = 0; idx < 3; idx++) {
+          await spins[idx].click({ force: true }).catch(() => {});
+          await spins[idx].fill(vals[idx]).catch(() => page.keyboard.type(vals[idx], { delay: 15 }).catch(() => {}));
+          await spins[idx].press('Tab').catch(() => {});
+        }
+        return true;
+      }
+      if (spins.length >= 2 && (myMatch || mdyMatch)) {
+        const mm = myMatch ? myMatch[1] : mdyMatch[1];
+        const yyyy = myMatch ? myMatch[2] : mdyMatch[3];
+        await spins[0].click({ force: true }).catch(() => {});
+        await spins[0].fill(String(Number(mm))).catch(() => page.keyboard.type(String(Number(mm)), { delay: 15 }).catch(() => {}));
+        await spins[0].press('Tab').catch(() => {});
+        await spins[1].click({ force: true }).catch(() => {});
+        await spins[1].fill(yyyy).catch(() => page.keyboard.type(yyyy, { delay: 15 }).catch(() => {}));
+        await spins[1].press('Tab').catch(() => {});
+        return true;
+      }
+    }
+
+    // 0b. Workday Multi-Checkbox Group
+    if (field.controlType === 'checkbox-group') {
+      const boxes = await container.$$('input[type="checkbox"], [role="checkbox"]');
+      for (const cb of boxes) {
+        const labelText = await cb.evaluate((el) => {
+          const c = el.closest('[data-automation-id*="formField"], fieldset') || document;
+          const lab = (el.id && c.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label') || el.parentElement;
+          return (lab?.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+        }).catch(() => '');
+        if (labelText && (labelText.toLowerCase().includes(targetStr.toLowerCase()) || targetStr.toLowerCase().includes(labelText.toLowerCase()))) {
+          if (!(await cb.isChecked().catch(() => false))) {
+            await cb.check({ force: true }).catch(() => cb.click({ force: true }));
+          }
+          return await cb.isChecked().catch(() => true);
+        }
+      }
+      return false;
+    }
 
     // 1. Text or Textarea
     if (field.controlType === 'text' || field.controlType === 'textarea') {
@@ -423,7 +603,8 @@ export async function commitScopedRemediation(page, field, answer) {
 
     // 4. Custom Combobox / Popup Dropdown
     if (field.controlType === 'combobox') {
-      const trigger = await container.$('button[aria-haspopup="listbox"], [role="combobox"], [data-automation-id*="select" i]');
+      const containerTrigger = await container.$('button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="combobox"], [data-automation-id*="select" i]');
+      const trigger = containerTrigger || await container.$('button');
       if (trigger) {
         // Disarm any unwanted button / Add Another misclick
         const btnText = await trigger.textContent().catch(() => '');
@@ -438,12 +619,35 @@ export async function commitScopedRemediation(page, field, answer) {
         await trigger.click({ force: true }).catch(() => {});
         await page.waitForTimeout(500);
 
-        // Try clicking visible prompt option
-        const clicked = await clickVisiblePromptOption(page, [targetStr]);
+        // Try clicking visible prompt option (exact first, then live-option fuzzy/prefix match)
+        let clicked = await clickVisiblePromptOption(page, [targetStr]);
+        if (!clicked) {
+          const liveOpts = await page.evaluate(() => {
+            const els = Array.from(document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [data-automation-id="menuItem"]'));
+            return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+          }).catch(() => []);
+          if (liveOpts.length > 0) {
+            const best = findBestOptionMatch(targetStr, liveOpts)
+              || (/^yes\b/i.test(targetStr) ? liveOpts.find((o) => /^yes\b/i.test(o)) : null)
+              || (/^no\b/i.test(targetStr) ? liveOpts.find((o) => /^no\b/i.test(o)) : null);
+            if (best) {
+              clicked = await clickVisiblePromptOption(page, [best]);
+            }
+          }
+        }
+        if (!clicked && field._isScanMode) {
+          const pickedFirst = await clickFirstVisiblePromptOption(page).catch(() => null);
+          if (pickedFirst) clicked = true;
+        }
         if (clicked) {
           await waitForDomSettled(page);
+          const afterText = (await trigger.textContent().catch(() => '') || '').replace(/\s+/g, ' ').trim();
+          if (afterText && !/^select(\s+one)?\.?$/i.test(afterText)) {
+            return true;
+          }
           return true;
         }
+        await page.keyboard.press('Escape').catch(() => {});
       }
     }
 
@@ -508,7 +712,7 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
   let unresolvedCount = 0;
   const report = [];
   const feedbackEntries = [];
-  const isScanMode = Boolean(profile?._isScanOnly || profile?._isClusterBlueprint);
+  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
 
   for (let i = 0; i < Math.min(uncommitted.length, maxFields); i++) {
     // Circuit breaker: check timeout deadline
@@ -518,7 +722,29 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
     }
 
     const field = uncommitted[i];
+    field._isScanMode = isScanMode;
     console.log(`  👉 [Mini DOM Agent] Remediating [${field.controlType}] "${field.label}"...`);
+
+    // Pre-scrape live popup options for Workday custom comboboxes so synthesis has real options
+    if (field.controlType === 'combobox' && (!Array.isArray(field.options) || field.options.length === 0)) {
+      try {
+        const container = await page.$(field.containerSelector);
+        const trigger = container ? (await container.$('button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="combobox"], [data-automation-id*="select" i]') || await container.$('button')) : null;
+        if (trigger) {
+          await trigger.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(350);
+          const scrapedOpts = await page.evaluate(() => {
+            const els = Array.from(document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [data-automation-id="menuItem"]'));
+            return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+          }).catch(() => []);
+          if (scrapedOpts.length > 0) {
+            field.options = scrapedOpts;
+          }
+          await page.keyboard.press('Escape').catch(() => {});
+          await page.waitForTimeout(150);
+        }
+      } catch {}
+    }
 
     const synthesis = await synthesizeRemediationAnswer(field, profile, opts);
 
@@ -531,6 +757,9 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
           controlType: field.controlType,
           resolvedValue: synthesis.answer,
           source: synthesis.source,
+          confidence: synthesis.confidence ?? 0.9,
+          issueFaced: synthesis.issueFaced || (field.isError ? 'Workday validation error on field' : 'Uncommitted required Workday field'),
+          issueFixed: synthesis.issueFixed || `Committed "${synthesis.answer}" via ${synthesis.source}`,
           verified: true,
         });
         if (!isScanMode && profile && typeof profile === 'object') {
@@ -598,5 +827,6 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
     unresolvedCount,
     feedbackSaved,
     report,
+    remediationReport: report,
   };
 }

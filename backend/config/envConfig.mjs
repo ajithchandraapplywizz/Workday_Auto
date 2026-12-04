@@ -143,7 +143,14 @@ export function canExecuteWorkers(cliArgs = []) {
   }
 
   const combinedArgs = Array.isArray(cliArgs) ? cliArgs : [];
-  if (combinedArgs.includes('--run-local-workers') || process.argv.includes('--run-local-workers')) {
+  if (
+    combinedArgs.includes('--run-local-workers') ||
+    process.argv.includes('--run-local-workers') ||
+    combinedArgs.includes('--headed') ||
+    combinedArgs.includes('--headful') ||
+    process.argv.includes('--headed') ||
+    process.argv.includes('--headful')
+  ) {
     return true;
   }
 

@@ -18,7 +18,7 @@ import { getWorkdayTenant } from './discovery.mjs';
 import { pickNearestSelectOption } from './claudeLlm.mjs';
 import { waitForDomSettled } from './workdayDom.mjs';
 import { fillEducationFieldOfStudy } from './workdayExperience.mjs';
-import { lookupSupabaseAnswerSync } from './supabaseClient.mjs';
+import { lookupSupabaseAnswerSync, recordNovelQABankAnswer } from './supabaseClient.mjs';
 import { resolvePostalForWorkday } from './clientContact.mjs';
 import { isPhoneRelatedField } from './scanFieldFilter.mjs';
 import { fillWorkdaySkillsSection } from './workdaySkills.mjs';
@@ -287,24 +287,35 @@ async function resolveErrorFieldAnswer(page, profile, tenant, descriptor, stepNa
     });
   }
 
+  const isScanBypassMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+
   if (options.length) {
     const local = pickLocalOption(options, answer || '');
     if (local) return local;
-    if (isComplianceSensitive(label)) return answer || null;
+    if (isScanBypassMode) {
+      return options.find((o) => !/select|choose/i.test(o)) || options[0];
+    }
+    if (isComplianceSensitive(label) && !answer) return null;
     const nearest = await pickNearestSelectOption({
-      question: label,
+      question: `[${fieldType}] ${label}`,
       options,
       preferred: answer || '',
       profile,
       company: profile?._company,
     }).catch(() => null);
-    if (nearest) return nearest;
+    if (nearest) {
+      const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+      if (awlId && !isComplianceSensitive(label)) {
+        await recordNovelQABankAnswer({ applywizzId: awlId, question: label, answer: nearest, fieldType, source: 'llm' }).catch(() => {});
+      }
+      return nearest;
+    }
   }
 
-  // Live Dropdown Inspection Fallback for Generic / Unanswered Dropdowns
+  // Live Dropdown Inspection + AI Resolution + QA Bank persistence for innovative/unseen dropdowns
   if (!answer && (fieldType === 'dropdown' || fieldType === 'select')) {
     const fieldLoc = page.locator(`[data-wd-error-fix="${descriptor.id}"]`).first();
-    const trigger = fieldLoc.locator('[role="combobox"], button[aria-haspopup="listbox"], [data-automation-id="selectWidget"] button, [data-automation-id="selectOne"] button').first();
+    const trigger = fieldLoc.locator('[role="combobox"], button[aria-haspopup="listbox"], button[aria-haspopup="true"], [data-automation-id="selectWidget"] button, [data-automation-id="selectOne"] button, button:has-text("Select One")').first();
     if (await trigger.isVisible({ timeout: 800 }).catch(() => false)) {
       await trigger.click({ force: true }).catch(() => {});
       await page.waitForTimeout(400);
@@ -324,14 +335,61 @@ async function resolveErrorFieldAnswer(page, profile, tenant, descriptor, stepNa
             preferredAnswer: '',
           });
         } catch (err) {
-          // Gracefully ignore dynamic option resolution error and fall back to compliance heuristics
           if (process.env.DEBUG_DROPDOWNS) console.warn('[WorkdayErrorRepair] Option match note:', err?.message);
         }
-        if (smart) answer = smart;
-        else if (isComplianceSensitive(label)) answer = liveOpts.find((o) => /asian/i.test(o)) || liveOpts[0];
-        else answer = liveOpts[0];
+        const isScanBypassMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+        if (smart) {
+          answer = smart;
+        } else if (/residence\s*status|right\s*to\s*work|immigration\s*status|work\s*permit/i.test(label) && !isScanBypassMode) {
+          console.log(`    🛑 [WorkdayErrorRepair] Missing residency/compliance answer for "${label.slice(0, 50)}" — flagging for review instead of guessing.`);
+          if (profile) profile._requiresReview = true;
+          await page.keyboard.press('Escape').catch(() => {});
+          return null;
+        } else if (isScanBypassMode) {
+          answer = liveOpts.find((o) => !/select|choose/i.test(o)) || liveOpts[0];
+        } else if (isComplianceSensitive(label)) {
+          answer = liveOpts.find((o) => /\basian\s*[-–—/,]?\s*indian\b/i.test(o)) || liveOpts.find((o) => /\basian\b/i.test(o)) || liveOpts[0];
+        } else {
+          const aiOpt = await pickNearestSelectOption({
+            question: `[${fieldType}] ${label}`,
+            options: liveOpts,
+            preferred: '',
+            profile,
+            company: profile?._company,
+          }).catch(() => null);
+          answer = aiOpt || liveOpts[0];
+          if (aiOpt) {
+            const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+            if (awlId) {
+              await recordNovelQABankAnswer({ applywizzId: awlId, question: label, answer: aiOpt, fieldType, source: 'llm' }).catch(() => {});
+            }
+          }
+        }
       }
+      await page.keyboard.press('Escape').catch(() => {});
     }
+  }
+
+  // AI fallback for innovative/unseen text/textarea fields + QA Bank persistence
+  if (!answer && (fieldType === 'text' || fieldType === 'textarea') && !isComplianceSensitive(label)) {
+    try {
+      const { askClaudeText } = await import('./claudeLlm.mjs');
+      const p = profile?.personal || {};
+      const w = profile?.work_auth || {};
+      const aiText = await askClaudeText(
+        `Answer this Workday job application [${fieldType}] field concisely with only the exact value to type.\n` +
+        `Question: "${label}"\n` +
+        `Candidate: ${p.first_name || ''} ${p.last_name || ''}, ${p.city || ''}, ${p.state || ''}, ${p.country || 'United States'}. ` +
+        `Work auth: ${w.authorized_us ? 'US Authorized' : 'Needs sponsorship'}.`
+      );
+      if (aiText && aiText.trim().length > 0 && aiText.trim().length <= 300) {
+        answer = aiText.trim();
+        const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+        if (awlId) {
+          await recordNovelQABankAnswer({ applywizzId: awlId, question: label, answer, fieldType, source: 'llm' }).catch(() => {});
+        }
+      }
+    } catch {}
   }
 
   return answer || null;
@@ -504,9 +562,16 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
 
     if (isPostalError) {
       const errState = stateMismatch?.[1]?.replace(/[.]*$/, '').trim() || profile?.personal?.state || '';
-      const invalidZip = invalidZipMatch?.[1]?.trim() || '';
+      const postalLocator = page.locator('input[data-automation-id*="postalCode"], input#address--postalCode, input[id*="postalCode"]')
+        .or(page.getByLabel('Postal Code', { exact: false }))
+        .first();
+      const domPostalVal = await postalLocator.inputValue().catch(() => '');
+      const invalidZip = invalidZipMatch?.[1]?.trim() || domPostalVal.trim() || String(profile?.personal?.postal_code || '').trim();
       const errCity = profile?.personal?.city || '';
       const errCountry = profile?.personal?.country || 'United States';
+
+      profile._failedPostalCodes = profile._failedPostalCodes instanceof Set ? profile._failedPostalCodes : new Set();
+      if (invalidZip) profile._failedPostalCodes.add(invalidZip);
 
       if (errState) {
         profile.personal = profile.personal || {};
@@ -529,7 +594,7 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
       }
 
       const { resolvePostalCodeWithContext } = await import('./clientContact.mjs');
-      const fixedPostal = await resolvePostalCodeWithContext({
+      let fixedPostal = await resolvePostalCodeWithContext({
         country: errCountry,
         state: errState,
         city: errCity,
@@ -538,7 +603,23 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
         invalidPostal: invalidZip,
       });
 
-      if (fixedPostal) {
+      // If LLM/lookup returned the same failed postal code, ask LLM explicitly for a different valid ZIP for City/State
+      if (!fixedPostal || profile._failedPostalCodes.has(fixedPostal)) {
+        try {
+          const { askClaudeText } = await import('./claudeLlm.mjs');
+          const excludeList = Array.from(profile._failedPostalCodes).join(', ');
+          const llmZipRaw = await askClaudeText(
+            `Return ONLY a single valid 5-digit US postal/ZIP code for ${errCity ? errCity + ', ' : ''}${errState}, ${errCountry}. ` +
+            `Do NOT return any of these invalid/rejected codes: ${excludeList}. Output digits only.`
+          );
+          const m = String(llmZipRaw || '').match(/\b\d{5}\b/);
+          if (m && !profile._failedPostalCodes.has(m[0])) {
+            fixedPostal = m[0];
+          }
+        } catch {}
+      }
+
+      if (fixedPostal && !profile._failedPostalCodes.has(fixedPostal)) {
         profile.personal = profile.personal || {};
         profile.personal.postal_code = fixedPostal;
         console.log(`    📍 Workday flagged postal code — resolved with LLM context (${errCity}, ${errState}, ${errCountry}) → "${fixedPostal}"`);

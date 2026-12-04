@@ -55,9 +55,14 @@ export function cleanSpinValue(raw = '') {
  * @param {{requireMonth?: boolean}} [opts]
  */
 export function strictDateMatch(actual, expected, opts = {}) {
-  const year = cleanSpinValue(actual?.year) || (String(actual?.text || '').match(/(1[89]\d{2}|20\d{2}|21\d{2})/) || [])[1] || '';
+  if (actual?.corrupted) return false;
+  const rawText = String(actual?.text || '').trim();
+  if (opts.requireMonth !== false && rawText && !/[/\-.]/.test(rawText) && /^\d{4,}$/.test(rawText)) {
+    return false;
+  }
+  const year = cleanSpinValue(actual?.year) || (rawText.match(/(1[89]\d{2}|20\d{2}|21\d{2})/) || [])[1] || '';
   const monthRaw = cleanSpinValue(actual?.month);
-  const fromText = String(actual?.text || '').match(/^(\d{1,2})\s*[/\-.]\s*(\d{4})$/);
+  const fromText = rawText.match(/^(\d{1,2})\s*[/\-.]\s*(\d{4})$/);
   const month = monthRaw || (fromText ? fromText[1] : '');
   const yearFinal = year || (fromText ? fromText[2] : '');
   if (String(yearFinal) !== String(expected.year)) return false;
@@ -642,6 +647,9 @@ export async function fillWorkdayDateField(page, opts) {
   const hasDay = (await dayLoc.count()) > 0;
 
   const before = await readMarkedDate(page);
+  if (opts?.preserveExisting && before?.year && (!(hasMonth || (hasSingle && mode === 'monthyear')) || before?.month)) {
+    return { ok: true, attempts: [`already filled (${before.text || `${before.month || ''}/${before.year}`}) — keeping existing`], after: before.text || '' };
+  }
   if (strictDateMatch(before, parsed, { requireMonth: hasMonth || (hasSingle && mode === 'monthyear') })) {
     return { ok: true, attempts: [`already ${before.text || parsed.padded}`], after: before.text || parsed.padded };
   }
@@ -669,10 +677,14 @@ export async function fillWorkdayDateField(page, opts) {
 
   if (hasMonth) {
     monthOk = await typeSegment(page, monthLoc, parsed.month);
+    await monthLoc.press('Tab').catch(() => {});
+    await page.waitForTimeout(30);
     attempts.push(`month ${parsed.month} ${monthOk ? '✓' : '✗'}`);
   }
   if (hasDay) {
     const dayOk = await typeSegment(page, dayLoc, '01');
+    await dayLoc.press('Tab').catch(() => {});
+    await page.waitForTimeout(30);
     attempts.push(`day 01 ${dayOk ? '✓' : '✗'}`);
   }
   if (hasYear) {
@@ -686,6 +698,7 @@ export async function fillWorkdayDateField(page, opts) {
   // Year edit can clear month — write month again, then year again if needed.
   if (hasMonth && !numbersEqual(await readSpinLocator(monthLoc), parsed.month)) {
     monthOk = await typeSegment(page, monthLoc, parsed.month);
+    await monthLoc.press('Tab').catch(() => {});
     attempts.push(`month rewrite ${parsed.month} ${monthOk ? '✓' : '✗'}`);
   }
   if (hasYear && !numbersEqual(await readSpinLocator(yearLoc), parsed.year)) {
@@ -701,7 +714,8 @@ export async function fillWorkdayDateField(page, opts) {
     attempts.push(`RESULT ${after.text || parsed.padded}`);
     return { ok: true, attempts, after: after.text || parsed.padded };
   }
-  if (monthOk && yearOk) {
+  const hasCorruptedSingle = Boolean(after?.text && needMonth && !/[/\-.]/.test(after.text) && /^\d{4,}$/.test(after.text.trim()));
+  if (monthOk && yearOk && !hasCorruptedSingle) {
     const text = needMonth ? parsed.padded : parsed.year;
     attempts.push(`segments verified ${text}`);
     return { ok: true, attempts, after: text };

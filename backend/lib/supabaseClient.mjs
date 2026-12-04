@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { normalizeLabel } from './qaStore.mjs';
 import { fuzzyScore, tokenSetRatio } from './fields.mjs';
 import { alignAnswerToWorkdayOptions, stripWorkdayQuestionLabel, resolveCompanyEmail } from './applyWizzClient.mjs';
+import { sanitizePersonNameText } from './personName.mjs';
 import { trace } from './trace.mjs';
 import { PIPELINE_CONFIG, WORKER_COUNT } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
@@ -196,6 +197,14 @@ export async function loadSupabaseAnswers(applywizzId) {
   return [...(clientQRes || []), ...qaBankMapped];
 }
 
+function sanitizeClientRecordNames(row) {
+  if (!row || typeof row !== 'object') return row;
+  if (row.first_name) row.first_name = sanitizePersonNameText(row.first_name);
+  if (row.last_name) row.last_name = sanitizePersonNameText(row.last_name);
+  if (row.client_name) row.client_name = sanitizePersonNameText(row.client_name);
+  return row;
+}
+
 export async function getClientRecordByAwlId(rawAwlId) {
   if (!isSupabaseConfigured() || !rawAwlId) return null;
   const cleanId = String(rawAwlId || '').replace(/["'\\[\]]/g, '').trim().toUpperCase();
@@ -203,15 +212,15 @@ export async function getClientRecordByAwlId(rawAwlId) {
 
   // 1. Exact match on clean applywizz_id
   let res = await request('clients', { query: `?applywizz_id=eq.${encode(cleanId)}&select=*&limit=1` }).catch(() => null);
-  if (res && res[0]) return res[0];
+  if (res && res[0]) return sanitizeClientRecordNames(res[0]);
 
   // 2. Exact match with quotes if stored quoted in db
   res = await request('clients', { query: `?applywizz_id=eq.${encode(`"${cleanId}"`)}&select=*&limit=1` }).catch(() => null);
-  if (res && res[0]) return res[0];
+  if (res && res[0]) return sanitizeClientRecordNames(res[0]);
 
   // 3. Fallback ILIKE match
   res = await request('clients', { query: `?applywizz_id=ilike.*${encode(cleanId)}*&select=*&limit=1` }).catch(() => null);
-  if (res && res[0]) return res[0];
+  if (res && res[0]) return sanitizeClientRecordNames(res[0]);
 
   return null;
 }
@@ -321,18 +330,21 @@ export async function upsertSupabaseClient({
   const setText = (column, value) => {
     if (value != null && String(value).trim()) body[column] = String(value).trim();
   };
-  setText('client_name', clientName);
-  setText('first_name', firstName);
-  setText('last_name', lastName);
+  const cleanClientName = sanitizePersonNameText(clientName);
+  const cleanFirstName = sanitizePersonNameText(firstName);
+  const cleanLastName = sanitizePersonNameText(lastName);
+  setText('client_name', cleanClientName);
+  setText('first_name', cleanFirstName);
+  setText('last_name', cleanLastName);
   setText('mobile_number', mobileNumber);
   // Only ever write a verified @applywizard.ai / @applywizz.ai email.
   // resolveCompanyEmail() will derive one from the client name if the API field is empty.
   // If even the derivation yields nothing, do NOT fall back to a personal email.
   const resolvedCompanyEmail = resolveCompanyEmail({
     company_email: companyEmail,
-    first_name: firstName,
-    last_name: lastName,
-  }, clientName || [firstName, lastName].filter(Boolean).join(' '));
+    first_name: cleanFirstName,
+    last_name: cleanLastName,
+  }, cleanClientName || [cleanFirstName, cleanLastName].filter(Boolean).join(' '));
   if (resolvedCompanyEmail) setText('company_email', resolvedCompanyEmail);
   setText('resume_url', resumeUrl);
   setText('education', education);
@@ -1311,21 +1323,40 @@ export async function ingestCsvToBatchQueue(items = [], { chunkSize = 250 } = {}
   if (!rows.length) return { inserted: 0 };
 
   let totalInserted = 0;
+  let totalSkippedDuplicate = 0;
   for (let i = 0; i < rows.length; i += chunkSize) {
     const chunk = rows.slice(i, i + chunkSize);
     try {
       await request('batch_job_queue', {
         method: 'POST',
-        prefer: 'return=minimal',
+        query: '?on_conflict=applywizz_id,job_url',
+        prefer: 'resolution=merge-duplicates,return=minimal',
         body: chunk,
       });
       totalInserted += chunk.length;
     } catch (err) {
-      console.log('  ⚠️  ingestCsvToBatchQueue chunk error:', err?.message?.slice(0, 100));
+      // Fallback row-by-row if batch upsert hits a constraint conflict
+      for (const row of chunk) {
+        try {
+          await request('batch_job_queue', {
+            method: 'POST',
+            query: '?on_conflict=applywizz_id,job_url',
+            prefer: 'resolution=merge-duplicates,return=minimal',
+            body: [row],
+          });
+          totalInserted += 1;
+        } catch (rowErr) {
+          if (String(rowErr?.message || '').includes('409') || String(rowErr?.message || '').includes('23505')) {
+            totalSkippedDuplicate += 1;
+          } else {
+            console.log('  ⚠️  ingestCsvToBatchQueue row error:', rowErr?.message?.slice(0, 100));
+          }
+        }
+      }
     }
   }
 
-  return { inserted: totalInserted };
+  return { inserted: totalInserted, skippedDuplicates: totalSkippedDuplicate, uniqueLinks: rows.length };
 }
 
 /**
@@ -3162,7 +3193,6 @@ export async function recordJobDistributions({
     const isUniversalLeadQuestion = (qText = '') => {
       const q = String(qText || '').trim();
       if (/(?:how|where)\s*(?:did|do)\s*you\s*hear|hear\s*about\s*(?:us|this)|^source$/i.test(q)) return true;
-      if (/(?:race|ethnic)/i.test(q) && !/gender|sex/i.test(q)) return true;
       if (/terms|condition|certif|acknowledge|agree|consent|foregoing|privacy|policy|declaration|electronic\s*signature\s*consent/i.test(q)) {
         if (/first\s*name|last\s*name|full\s*name|type\s*your\s*name|signature\s*name/i.test(q)) return false;
         return true;

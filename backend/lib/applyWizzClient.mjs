@@ -449,7 +449,7 @@ export function buildApplyWizzQaIndex(client = {}, info = {}) {
     qa[normalizeLabel(key)] = String(val);
   };
 
-  const startDate = isoToMMDDYYYY(info.desired_start_date) || getTodayMMDDYYYY('Asia/Kolkata');
+  const startDate = isoToMMDDYYYY(info.desired_start_date) || '';
   const salary = parseSalaryMid(client.salary_range);
   const sponsorship = info.require_future_sponsorship ?? client.sponsorship;
 
@@ -662,7 +662,7 @@ export function buildApplyWizzQaIndex(client = {}, info = {}) {
 export function mapApplyWizzToProfile(client = {}, info = {}) {
   const names = splitGivenFamilyName(client.full_name || '');
   const addr = parseAddress(info.full_address || '');
-  const startDate = isoToMMDDYYYY(info.desired_start_date) || getTodayMMDDYYYY('Asia/Kolkata');
+  const startDate = isoToMMDDYYYY(info.desired_start_date) || '';
   const veteranStatus = firstApiValue([
     'veteran_status', 'veteranStatus', 'protected_veteran_status', 'protectedVeteranStatus',
   ], info, client);

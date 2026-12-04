@@ -16,6 +16,7 @@ import { fileURLToPath } from 'url';
 import { existsSync } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
 import { scanForm, slugify } from './scanner.mjs';
+import { normalizeWorkdayLocaleUrl } from './applicationHistory.mjs';
 import { fillForm } from './engine.mjs';
 import { loadProfile, generatePlan, pickResume } from './planner.mjs';
 import { extractJDText, detectATS, validateWorkdayUrl, extractWorkdayCompanyName, extractJobRoleFromDom, isWorkdayWizardVisible, isWorkdayAlreadyApplied } from './discovery.mjs';
@@ -24,7 +25,7 @@ import { resolveCompanyEmail, stripWorkdayQuestionLabel, parseAddress } from './
 import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
 import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace } from './supabaseClient.mjs';
-import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 import { createClient } from '@supabase/supabase-js';
@@ -81,6 +82,9 @@ export function getWorkerPoolStop(workerId = '') {
 
 export async function isWorkerPoolStopRequested(workerId = '') {
   if (getWorkerPoolStop(workerId)) return true;
+  if (String(process.env.IGNORE_CLOUD_SIGNALS || '').trim().toLowerCase() === 'true') {
+    return false;
+  }
   try {
     const { getBotControl } = await import('./supabaseClient.mjs');
     const bc = await getBotControl().catch(() => null);
@@ -617,6 +621,7 @@ export async function executeWorkerTask({
   let context = null;
   let page = null;
   let roleTitle = profile._roleTitle || profile._jobTitle || 'Workday Application';
+  let taskStatus = null;
 
   try {
     const launchJitterMs = Math.floor(Math.random() * 50) + 10;
@@ -681,6 +686,29 @@ export async function executeWorkerTask({
     if (directSubmit) {
       appLog(5, `Stage 3 Submission: Direct execution for ${applywizzId} using pre-resolved answers. Skipping Stage 1 scan and Stage 2 plan.`);
       console.log(`   ⚡ [${workerId}] Direct Submission Mode: Skipping scanForm & generatePlan. Filling directly from pre-resolved answers.`);
+
+      const resetReqTime = task.passwordResetRequestedAt || null;
+      if (resetReqTime && (Date.now() - resetReqTime < 2 * 60 * 60 * 1000)) {
+        console.log(`   🔑 [${workerId}] Application previously requested password reset at ${new Date(resetReqTime).toLocaleTimeString()}. Checking Zoho Mail for delayed email arrival...`);
+        try {
+          const { checkAndResumeDelayedPasswordReset } = await import('./workdayVerification.mjs');
+          const resumeRes = await checkAndResumeDelayedPasswordReset(page, {
+            email: workdayEmail,
+            password: workdayPassword,
+            company,
+            jobUrl,
+            requestedAt: resetReqTime,
+            applywizzId,
+            distributionId: task.distribution_id || task.distributionId || task.id,
+            taskId: queueTaskId,
+          });
+          if (resumeRes?.success) {
+            console.log(`   🎉 [${workerId}] Successfully resumed and completed password reset via Zoho Mail! Proceeding directly to application.`);
+          }
+        } catch (resumeErr) {
+          console.warn(`   ⚠️ [${workerId}] Note on checking delayed password reset: ${resumeErr.message}`);
+        }
+      }
 
       // Pick authentic candidate resume (clients.resume_url -> cached PDF)
       console.log(`   [${workerId}] Preparing authentic candidate resume...`);
@@ -1171,8 +1199,9 @@ export async function executeWorkerTask({
         if (!wizardNow) {
           const currentUrl = page.url();
           if (!currentUrl.includes('/job/') && jobUrl.includes('/job/')) {
-            console.log(`   🔄 [${workerId}] Landed on home page (${currentUrl}) instead of job page — re-navigating to canonical job URL: ${jobUrl}...`);
-            await page.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {});
+            const navJobUrl = normalizeWorkdayLocaleUrl(jobUrl);
+            console.log(`   🔄 [${workerId}] Landed on home page (${currentUrl}) instead of job page — re-navigating to canonical job URL: ${navJobUrl}...`);
+            await page.goto(navJobUrl, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {});
             await page.waitForTimeout(3000).catch(() => {});
             const { ensureWorkdayApplicationWizard } = await import('./discovery.mjs');
             await ensureWorkdayApplicationWizard(page, { mode: 'signin', profile }).catch(() => {});
@@ -2138,6 +2167,25 @@ export async function executeWorkerTask({
         console.warn(`   ⚠️ [${workerId}] Error writing already_applied status to tables:`, err.message);
       }
       appLog(16, `Playwright: Candidate has already applied to this job on Workday. Screenshot proof saved to Supabase Storage: ${completionShotUrl || 'Supabase'}`);
+    } else if (status === 'needs_assessment') {
+      if (!completionShotUrl && page && !page.isClosed()) {
+        try {
+          const buf = await page.screenshot({ type: 'png', fullPage: true, timeout: 10000 })
+            .catch(() => page.screenshot({ type: 'jpeg', quality: 90, fullPage: true, timeout: 8000 }).catch(() => null));
+          if (buf) {
+            const cleanAwl = String(applywizzId || '').replace(/["'\\]/g, '').trim().toUpperCase();
+            const assessPath = `${cleanAwl}_${Date.now()}_needs_assessment.png`;
+            completionShotUrl = await uploadStorageScreenshot('failed-applications', assessPath, buf, 'image/png');
+          }
+        } catch {}
+      }
+      taskStatus = 'needs_assessment';
+      return {
+        status: 'needs_assessment',
+        reason: 'Take Assessment step requires candidate/operator completion',
+        screenshotUrl: completionShotUrl || null,
+        stoppedAtStep: 'Take Assessment',
+      };
     } else if (status === 'reached-review' || status === 'reached_review') {
       const isClusterBlueprint = Boolean(options.isClusterBlueprint || options.skipJobDistribution);
       if (!isClusterBlueprint) {
@@ -2238,10 +2286,22 @@ export async function executeWorkerTask({
       appLog(15, `Playwright: Reached Step 5 (Review & Submit). Form paused for CA review. High-res verification screenshot saved: ${completionShotUrl || 'Supabase'}`);
     }
 
-    if (options.isClusterBlueprint || options.isScanOnly) {
+    taskStatus = status;
+    const blueprintReachedReview = Boolean(
+      profile?._reachedReviewOrSubmit ||
+      hasBrowserReachedReview(browser) ||
+      status === 'submitted' ||
+      status === 'already_applied' ||
+      status === 'reached-review' ||
+      status === 'reached_review' ||
+      status === 'ready_for_review' ||
+      isGlobalStopRequested() ||
+      isScanStopRequested()
+    );
+    if ((options.isClusterBlueprint || options.isScanOnly) && (headless || blueprintReachedReview)) {
       console.log(`   🔒 [${workerId}] Blueprint scan completed — closing browser instance.`);
-      unregisterActiveBrowser(browser, workerId);
       await browser.close().catch(() => {});
+      unregisterActiveBrowser(browser, workerId);
     }
 
     console.log(`   ✅ [${workerId}] Finished task for ${applywizzId} with status: "${status}"`);
@@ -2400,17 +2460,52 @@ export async function executeWorkerTask({
       } catch {}
     }
 
+    taskStatus = 'error';
     return { status: 'error', error: err.message, cacheHit, screenshotUrl: errShotUrl, stoppedAtStep: errStep };
   } finally {
+    const isTerminalOutcome = Boolean(
+      profile?._reachedReviewOrSubmit ||
+      hasBrowserReachedReview(browser) ||
+      taskStatus === 'submitted' ||
+      taskStatus === 'reached-review' ||
+      taskStatus === 'reached_review' ||
+      taskStatus === 'ready_for_review' ||
+      taskStatus === 'already_applied' ||
+      taskStatus === 'job_expired' ||
+      taskStatus === 'needs_assessment' ||
+      taskStatus === 'zoho_not_connected' ||
+      taskStatus === 'password_reset_pending' ||
+      taskStatus === 'stopped' ||
+      isGlobalStopRequested() ||
+      isScanStopRequested() ||
+      isSubmitStopRequested()
+    );
+    if (!headless && browser && typeof browser.isConnected === 'function' && browser.isConnected() && !isTerminalOutcome) {
+      console.log(`\n🛡️ [BROWSER GUARD] [${workerId}] Browser has NOT reached Review & Submit yet (status="${taskStatus || 'unknown'}", step="${profile?._currentStep || 'Unknown'}"). Keeping browser open until Review & Submit is reached or window is closed.`);
+      while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
+        try {
+          if (page && !page.isClosed()) {
+            const { detectWorkdayStep, isWorkdayReviewPage, isWorkdaySubmissionSuccess } = await import('./stateDetector.mjs');
+            const curStep = await detectWorkdayStep(page).catch(() => null);
+            if (curStep === 'Review' || curStep === 'Submitted' || await isWorkdayReviewPage(page).catch(() => false) || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+              markBrowserReachedReview(browser);
+              console.log(`✅ [BROWSER GUARD] [${workerId}] Page reached "${curStep || 'Review & Submit'}" — releasing browser hold.`);
+              break;
+            }
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
     try { unregisterWorkerContext(workerId); } catch {}
     try { await updateWorkerStatus(workerId, { state: 'idle', current_application_id: null }); } catch {}
     try { if (page && !page.isClosed()) await page.close().catch(() => {}); } catch {}
     try { if (context) await context.close().catch(() => {}); } catch {}
     try {
       if (browser) {
-        unregisterActiveBrowser(browser, workerId);
         const childProc = typeof browser.process === 'function' ? browser.process() : null;
         await browser.close().catch(() => {});
+        unregisterActiveBrowser(browser, workerId);
         if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
           try { childProc.kill('SIGKILL'); } catch {}
         }

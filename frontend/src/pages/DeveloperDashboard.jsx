@@ -365,8 +365,8 @@ export default function DeveloperDashboard() {
     // Immediate initial fetch on mount and tab switch
     pollBatchLogs();
 
-    // Visibility-aware poll: 8s on Worker Logs tab, 20s when pipeline is active in background
-    const pollIntervalMs = activeTab === 'Worker Logs' ? 8000 : (isAnyPipelineActive ? 20000 : null);
+    // Visibility-aware poll: 2.5s on Worker Logs tab, 3s when any pipeline is active
+    const pollIntervalMs = activeTab === 'Worker Logs' ? 2500 : (isAnyPipelineActive ? 3000 : null);
     if (!pollIntervalMs) return;
 
     const interval = setInterval(() => {
@@ -776,6 +776,7 @@ export default function DeveloperDashboard() {
           stage: prev.isSubmitting ? 'parallel' : 'scanning',
         },
       }));
+      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'scanning'));
       const res = await triggerAutonomousBot();
       if (res.success) {
         setTriggerToast({
@@ -786,6 +787,9 @@ export default function DeveloperDashboard() {
         setTriggerToast({ type: 'error', text: 'Trigger error: ' + (res.error || 'Failed to dispatch signal') });
       }
       await syncStatusRef.current?.();
+      fetchBatchWorkerLogs({ limit: 150 }).then((logRes) => {
+        if (logRes?.success && logRes?.batches) setBatchLogs(logRes.batches);
+      }).catch(() => {});
     } catch (err) {
       setTriggerToast({ type: 'error', text: 'Trigger error: ' + err.message });
     } finally {
@@ -919,7 +923,7 @@ export default function DeveloperDashboard() {
           stage: prev.isScanning ? 'parallel' : 'submitting',
         },
       }));
-      setActiveBatchView('submitting');
+      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'submitting'));
       const res = await triggerSubmissionStage();
       if (res.success) {
         setTriggerToast({
@@ -930,6 +934,9 @@ export default function DeveloperDashboard() {
         setTriggerToast({ type: 'error', text: 'Submission trigger error: ' + (res.error || 'Failed to launch submissions') });
       }
       await syncStatusRef.current?.();
+      fetchBatchWorkerLogs({ limit: 150 }).then((logRes) => {
+        if (logRes?.success && logRes?.batches) setBatchLogs(logRes.batches);
+      }).catch(() => {});
     } catch (err) {
       setTriggerToast({ type: 'error', text: 'Submission trigger error: ' + err.message });
     } finally {
@@ -2088,16 +2095,31 @@ export default function DeveloperDashboard() {
 
                     if (logs.length === 0) {
                       const num = scanWorkerFilter.match(/\d+$/)?.[0];
+                      const activeScanWorkers = (workerPool.scanWorkers || []).filter((w) => {
+                        const st = String(w.state || '').toLowerCase();
+                        return st === 'in_flight' || st === 'running' || st === 'scanning' || st === 'busy';
+                      });
+                      const isSelectedRunning = scanWorkerFilter !== 'all'
+                        ? activeScanWorkers.some((w) => w.worker_id === scanWorkerFilter)
+                        : scanServiceFilter === 'Scanner_Resolver_1'
+                          ? activeScanWorkers.some((w) => /_1$|_2$/.test(w.worker_id || ''))
+                          : scanServiceFilter === 'Scanner_Resolver_2'
+                            ? activeScanWorkers.some((w) => /_3$|_4$/.test(w.worker_id || ''))
+                            : activeScanWorkers.length > 0;
                       return (
                         <div style={{ color: '#64748b', textAlign: 'center', padding: '3.5rem 1rem' }}>
-                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>📡</div>
-                          <div style={{ fontWeight: 600, color: '#94a3b8' }}>
-                            {scanWorkerFilter === 'all'
-                              ? 'Scanning workers currently idle (standby).'
-                              : `Scanning Worker ${num} is currently idle.`}
+                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>{isSelectedRunning ? '📡' : '⏸️'}</div>
+                          <div style={{ fontWeight: 600, color: isSelectedRunning ? '#94a3b8' : '#f59e0b' }}>
+                            {!isSelectedRunning
+                              ? (scanWorkerFilter === 'all'
+                                  ? `${scanServiceFilter === 'all' ? 'Scanning workers' : scanServiceFilter}: Worker not running`
+                                  : `Scanning Worker ${num}: Worker not running`)
+                              : (scanWorkerFilter === 'all'
+                                  ? 'Scanning workers active — waiting for next log line.'
+                                  : `Scanning Worker ${num} active — waiting for next log line.`)}
                           </div>
                           <div style={{ fontSize: '0.72rem', marginTop: '4px', color: '#64748b' }}>
-                            When CSV tasks are uploaded, live scanning logs for this worker will stream here automatically.
+                            Logs are strictly isolated per service and worker. Inactive services show "Worker not running".
                           </div>
                         </div>
                       );
@@ -2274,16 +2296,31 @@ export default function DeveloperDashboard() {
 
                     if (logs.length === 0) {
                       const num = submitWorkerFilter.match(/\d+$/)?.[0];
+                      const activeSubmitWorkers = (workerPool.submitWorkers || []).filter((w) => {
+                        const st = String(w.state || '').toLowerCase();
+                        return st === 'in_flight' || st === 'running' || st === 'applying' || st === 'busy';
+                      });
+                      const isSelectedRunning = submitWorkerFilter !== 'all'
+                        ? activeSubmitWorkers.some((w) => w.worker_id === submitWorkerFilter)
+                        : submitServiceFilter === 'Submitting_1'
+                          ? activeSubmitWorkers.some((w) => /_1$|_2$/.test(w.worker_id || ''))
+                          : submitServiceFilter === 'Submitting_2'
+                            ? activeSubmitWorkers.some((w) => /_3$|_4$/.test(w.worker_id || ''))
+                            : activeSubmitWorkers.length > 0;
                       return (
                         <div style={{ color: '#64748b', textAlign: 'center', padding: '3.5rem 1rem' }}>
-                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>🚀</div>
-                          <div style={{ fontWeight: 600, color: '#94a3b8' }}>
-                            {submitWorkerFilter === 'all'
-                              ? 'Submitting workers currently idle (standby).'
-                              : `Submitting Worker ${num} is currently idle.`}
+                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>{isSelectedRunning ? '🚀' : '⏸️'}</div>
+                          <div style={{ fontWeight: 600, color: isSelectedRunning ? '#94a3b8' : '#f59e0b' }}>
+                            {!isSelectedRunning
+                              ? (submitWorkerFilter === 'all'
+                                  ? `${submitServiceFilter === 'all' ? 'Submitting workers' : submitServiceFilter}: Worker not running`
+                                  : `Submitting Worker ${num}: Worker not running`)
+                              : (submitWorkerFilter === 'all'
+                                  ? 'Submitting workers active — waiting for next log line.'
+                                  : `Submitting Worker ${num} active — waiting for next log line.`)}
                           </div>
                           <div style={{ fontSize: '0.72rem', marginTop: '4px', color: '#64748b' }}>
-                            When applications reach review and are ready, live submission wizard logs for this worker will stream here.
+                            Logs are strictly isolated per service and worker. Inactive services show "Worker not running".
                           </div>
                         </div>
                       );

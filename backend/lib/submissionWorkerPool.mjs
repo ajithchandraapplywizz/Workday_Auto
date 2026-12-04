@@ -1626,7 +1626,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
         console.warn(`\n⚠️ [STAGE 3: SUBMITTER] [${workerId}] Host resource limitation detected (${rawErrMsg}). Preserving task #${task.distribution_id || task.id} in ready_for_review WITHOUT burning attempt count.`);
         try {
           const { cleanupOrphanChromeProcesses } = await import('./browserLifecycle.mjs');
-          cleanupOrphanChromeProcesses({ force: true, ignoreSlots: true });
+          cleanupOrphanChromeProcesses();
         } catch {}
         await updateJobDistributionWithCheck({
           distributionId: task.distribution_id || task.id,
@@ -1665,6 +1665,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
       const isFatalNonRetryable = Boolean(
         result?.status === 'job_expired' ||
+        result?.status === 'needs_assessment' ||
         result?.status === 'invalid_url' ||
         /dead\/expired|does not exist|error 404/i.test(rawErrMsg)
       );
@@ -1858,12 +1859,16 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
             jobUrl: task.job_url,
             company: task.company || 'Workday Partner',
             roleTitle: task.role_title || 'Workday Application',
-            failureReason: isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
-              ? 'expired'
-              : `${rawErrMsg} (Attempt 3/3 exhausted)`,
-            failedAtStep: isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
-              ? 'Job Discovery / Link Expired'
-              : failedStep,
+            failureReason: result?.status === 'needs_assessment'
+              ? 'needs_assessment: External Take Assessment required'
+              : (isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
+                ? 'expired'
+                : `${rawErrMsg} (Attempt 3/3 exhausted)`),
+            failedAtStep: result?.status === 'needs_assessment'
+              ? 'Take Assessment'
+              : (isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
+                ? 'Job Discovery / Link Expired'
+                : failedStep),
             screenshotPath: finalShotUrl,
           });
 

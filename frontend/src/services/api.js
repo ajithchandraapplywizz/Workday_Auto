@@ -1495,8 +1495,10 @@ export function getBackendBaseUrls() {
       add(`http://localhost:63496`);
       add(`http://${host}:3001`);
       add(`http://${host}:3002`);
+      add(`http://${host}:3003`);
       add(`http://localhost:3001`);
       add(`http://localhost:3002`);
+      add(`http://localhost:3003`);
     } else {
       // In production HTTPS, use same-origin relative API to avoid Mixed Content browser blocks
       add(window.location.origin);
@@ -1507,11 +1509,13 @@ export function getBackendBaseUrls() {
     add(import.meta.env.VITE_API_URL);
     add(import.meta.env.VITE_BACKEND_URL_2);
   }
-  // Fallback to active Railway production services (Scanner & Submitter clusters across both replicas)
-  add('https://scannerresolver-production.up.railway.app');
-  add('https://scannerresolver2-production.up.railway.app');
-  add('https://submitting-production.up.railway.app');
-  add('https://submitting2-production.up.railway.app');
+  // Fallback to active Railway production services ONLY when not running on localhost
+  if (!isLocalEnvironment()) {
+    add('https://scannerresolver-production.up.railway.app');
+    add('https://scannerresolver2-production.up.railway.app');
+    add('https://submitting-production.up.railway.app');
+    add('https://submitting2-production.up.railway.app');
+  }
   return urls;
 }
 
@@ -1643,8 +1647,10 @@ export async function fetchBatchWorkerLogs({ limit = 150 } = {}) {
 
         function tagService(l, defaultCluster = 'Scan') {
           const norm = normalizeLog(l, defaultCluster);
-          norm.service_name = serviceName;
-          byService[serviceName].push(norm);
+          const resolvedService = l.service_name || serviceName;
+          norm.service_name = resolvedService;
+          if (!byService[resolvedService]) byService[resolvedService] = [];
+          byService[resolvedService].push(norm);
           return norm;
         }
 
@@ -2977,23 +2983,24 @@ export async function triggerAutonomousBot() {
       }
     }
 
-    // 5. Webhook call to daemon (POST /api/bot/start / /api/bot/trigger)
+    // 5. Webhook call strictly to Scanner/Main services (never submitter-only URLs)
     const backendUrls = getBackendBaseUrls();
-    const endpoints = [];
-    for (const b of new Set(backendUrls)) {
-      endpoints.push(`${b}/api/bot/start`, `${b}/api/bot/trigger`, `${b}/api/bot/webhook`);
+    const scanUrls = backendUrls.filter((u) => !/submitting/i.test(u) && !u.includes(':3002'));
+    const targetScanBases = scanUrls.length > 0 ? scanUrls : backendUrls;
+    const scanEndpoints = [];
+    for (const b of new Set(targetScanBases)) {
+      scanEndpoints.push(`${b}/api/bot/start`, `${b}/api/bot/trigger`);
     }
-    for (const ep of endpoints) {
-      try {
-        const resp = await fetch(ep, {
+    await Promise.allSettled(
+      scanEndpoints.map((ep) =>
+        fetch(ep, {
           method: 'POST',
           headers: getStaffAuthHeaders(),
           body: JSON.stringify({ action: 'start', trigger: true, nonce: actionNonce, timestamp: now }),
-          signal: AbortSignal.timeout(1500),
-        });
-        if (resp && resp.ok) break;
-      } catch {}
-    }
+          signal: AbortSignal.timeout(2500),
+        }).catch(() => null)
+      )
+    );
 
     return {
       success: true,
@@ -3162,12 +3169,13 @@ export async function triggerSubmissionStage() {
   const isLocal = isLocalEnvironment();
 
   const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002', 'http://localhost:3001'] : [])];
+  const submitUrls = baseList.filter((u) => !/scannerresolver/i.test(u) && !u.includes(':3001'));
+  const targetSubmitBases = submitUrls.length > 0 ? submitUrls : baseList;
   const endpoints = [];
-  for (const b of new Set(baseList)) {
+  for (const b of new Set(targetSubmitBases)) {
     endpoints.push(
       `${b}/api/bot/submit/start`,
-      `${b}/api/bot/submit`,
-      `${b}/api/bot/webhook`
+      `${b}/api/bot/submit`
     );
   }
 

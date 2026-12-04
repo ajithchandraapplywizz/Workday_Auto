@@ -215,7 +215,10 @@ function profileFactForLabel(label, profile = {}) {
   }
   if (/available.*start|when.*start|desired.*start|willing.*join|available.*join|earliest.*start|target.*start|start.*date/i.test(n)) {
     const explicit = profile._desiredStartDate
+      || profile._supabaseQa?.['when are you available to start']
+      || profile._supabaseQa?.['what date are you available to start work']
       || profile._supabaseQa?.['available to start']
+      || profile._supabaseQa?.['desired start date']
       || profile._supabaseQa?.['when can you start']
       || profile._supabaseQa?.['start date']
       || profile._supabaseQa?.['willing to join']
@@ -224,12 +227,7 @@ function profileFactForLabel(label, profile = {}) {
       const formatted = formatToMMDDYYYY(explicit);
       if (formatted && /^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) return formatted;
     }
-    const now = new Date();
-    const target = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-    const mm = String(target.getMonth() + 1).padStart(2, '0');
-    const dd = String(target.getDate()).padStart(2, '0');
-    const yyyy = target.getFullYear();
-    return `${mm}/${dd}/${yyyy}`;
+    return null;
   }
   return null;
 }
@@ -316,6 +314,20 @@ export function lookupResolvedAnswerFromProfile(rawLabel, profile = {}, opts = {
 
   const options = opts.options || [];
   const fieldType = opts.fieldType || '';
+
+  // For availability/start-date questions in Stage 3, always prefer live hydrated CRM/DB desired_start_date over stale resolved_answers
+  if (/available.*start|when.*(are|can|could).*start|desired.*start.*date|earliest.*start|start.*work/i.test(norm) && profile?._desiredStartDate) {
+    const formatted = formatToMMDDYYYY(profile._desiredStartDate);
+    if (formatted && /^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) {
+      return {
+        answer: formatted,
+        source: 'crm_db_desired_start_date',
+        field_type: fieldType,
+        tier: 1,
+        matched_question: rawLabel,
+      };
+    }
+  }
 
   // 1. Direct Map lookup if initialized on profile
   const map = profile._resolvedAnswersMap;
@@ -461,6 +473,20 @@ export function peekClientAnswer(label, profile = {}, opts = {}) {
   if (!question || !profile) return null;
   const options = opts.options || [];
   const fieldType = opts.fieldType || '';
+
+  // For availability/start-date questions in Stage 3, always prefer live hydrated CRM/DB desired_start_date over stale resolved_answers
+  if (/available.*start|when.*(are|can|could).*start|desired.*start.*date|earliest.*start|start.*work/i.test(question) && profile?._desiredStartDate) {
+    const formatted = formatToMMDDYYYY(profile._desiredStartDate);
+    if (formatted && /^\d{2}\/\d{2}\/\d{4}$/.test(formatted)) {
+      return {
+        answer: formatted,
+        source: 'crm_db_desired_start_date',
+        field_type: fieldType,
+        tier: 1,
+        matched_question: question,
+      };
+    }
+  }
 
   // ─── TIER 0: Pre-Resolved JSON Lookup (PRIMARY for non-personal fields) ───
   const isPersonalOrExp = isPersonalIdentityQuestion(question)

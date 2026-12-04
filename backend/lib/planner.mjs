@@ -792,19 +792,23 @@ export async function resolveField(field, profile, qaStore, options = {}) {
   }
   const compliance = isComplianceSensitive(rawLabel);
 
-  // For availability/start-date fields: check the profile for a stored date FIRST.
-  // buildCurrentDateAction returns today's date, which would overwrite the stored
-  // available_to_start (e.g. 09/20/2026) — so we must gate it.
+  // For availability/start-date fields: strictly use stored DB/CRM date ONLY (never fabricate today's date).
   const { isAvailabilityStartDateLabel } = await import('./date-utils.mjs');
   if (isAvailabilityStartDateLabel(rawLabel, { label: rawLabel, question: rawLabel })) {
     const storedDate =
-      profile?.experience?.available_to_start
+      profile?._desiredStartDate
+      || profile?._supabaseQa?.['when are you available to start']
+      || profile?._supabaseQa?.['what date are you available to start work']
+      || profile?._supabaseQa?.['available to start']
+      || profile?._supabaseQa?.['desired start date']
+      || profile?._supabaseQa?.['when can you start']
+      || profile?.experience?.available_to_start
       || profile?.experience?.start_date
       || (profile?.personal && profile.personal.available_to_start);
     if (storedDate) {
       return rememberResolvedAnswer(profile, normalized, String(storedDate));
     }
-    // No profile date — fall through to the dynamic-date fallback below.
+    return null;
   }
 
   const dynamicDateAction = buildCurrentDateAction(rawLabel, {

@@ -2,8 +2,8 @@ title: Workday Auto Master Question & Answer Reference Bank
 description: Consolidated, deduplicated form questions, types, and sample
   answers captured by Blueprint Workers
 version: 1.0.0
-last_updated: 2026-11-10T20:53:35.247Z
-total_unique_questions: 160
+last_updated: 2026-12-02T10:13:38.514Z
+total_unique_questions: 358
 questions:
   are you legally authorized to work in the united states:
     question: Are you legally authorized to work in the United States?
@@ -422,7 +422,14 @@ questions:
     field_type: dropdown
     step: Review
     options:
-      - Asian (Not Hispanic or Latino) (United States of America)
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
     sample_answer: Asian (Not Hispanic or Latino) (United States of America)
     source: scan_placeholder
     tenant: global
@@ -436,7 +443,9 @@ questions:
     field_type: dropdown
     step: Review
     options:
-      - Not currently serving and not a veteran
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
     sample_answer: Not currently serving and not a veteran
     source: scan_placeholder
     tenant: global
@@ -478,7 +487,14 @@ questions:
     field_type: dropdown
     step: Review
     options:
-      - Asian (Not Hispanic or Latino) (United States of America)
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
     sample_answer: Asian (Not Hispanic or Latino) (United States of America)
     source: scan_placeholder
     tenant: global
@@ -625,7 +641,15 @@ questions:
     question: the ethnicity which most accurately describes how you identify yourself.*
     field_type: dropdown
     step: Voluntary Disclosures
-    options: []
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
     sample_answer: boca raton
     source: scan_placeholder
     tenant: global
@@ -666,6 +690,7 @@ questions:
     field_type: dropdown
     step: Review
     options:
+      - Female
       - Male
     sample_answer: Male
     source: scan_placeholder
@@ -1210,7 +1235,8 @@ questions:
     question: Language*
     field_type: dropdown
     step: Self Identify
-    options: []
+    options:
+      - "[object Object]"
     sample_answer: English
     source: scan_placeholder
     tenant: global
@@ -2107,6 +2133,8 @@ questions:
     options:
       - Female
       - Male
+      - Not declared
+      - Other
     sample_answer: Male
     source: scan_placeholder
     tenant: global
@@ -2154,9 +2182,11 @@ questions:
     field_type: dropdown
     step: Self Identify
     options:
-      - I am not a protected veteran
-      - I identify as one or more of the classifications of protected veteran
-      - I do not wish to self-identify
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
     sample_answer: I am not a veteran.
     source: scan_placeholder
     tenant: global
@@ -2331,3 +2361,2825 @@ questions:
     first_seen_role: Developer
     mock_client_id: AWL-1568
     created_at: 2026-11-10T20:53:35.247Z
+  can you provide proof of eligibility to work in the united states:
+    question: Can you provide proof of eligibility to work in the United States?*
+    field_type: dropdown
+    step: 3
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: borgwarner
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:31:12.853Z
+  were you ever employed by this or any other division or a subsidiary of borgwarner including any workforce agencies or consultation roles:
+    question: Were you ever employed by this or any other division or a subsidiary
+      of BorgWarner including any workforce agencies or consultation roles?*
+    field_type: custom-dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: borgwarner
+    first_seen_company: BorgWarner
+    first_seen_role: Senior Manufacturing Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-11-30T18:31:14.473Z
+  40fdd3d5-b7f4-4e1b-8893-626929fdfc94:
+    question: 40fdd3d5-b7f4-4e1b-8893-626929fdfc94
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  current value is mm/yyyy:
+    question: current value is MM/YYYY
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  to:
+    question: To*
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  current value is 1/2026:
+    question: current value is 1/2026
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 01/2026
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  when can you start working:
+    question: When can you start working?*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Immediately
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  what is your expected monthly gross salary expectation:
+    question: What is your expected monthly gross salary expectation?
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "115000"
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  if you are currently employed why are you looking to leave your current employer if you are currently unemployed why did you leave your most recent employer:
+    question: If you are currently employed, why are you looking to leave your
+      current employer? (If you are currently unemployed, why did you leave your
+      most recent employer?)*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Ford Motor Company
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  do you now or will you in the future require borgwarner sponsorship:
+    question: Do you now, or will you in the future, require BorgWarner sponsorship?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  what is your ethnicity:
+    question: What is your Ethnicity?
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (Not Hispanic or Latino) (United States
+        of America)
+      - Asian (Not Hispanic or Latino) (United States of America)
+      - Black or African American (Not Hispanic or Latino) (United States of
+        America)
+      - Hispanic or Latino (United States of America)
+      - Native Hawaiian or Other Pacific Islander (Not Hispanic or Latino)
+        (United States of America)
+      - Non US (United States of America)
+      - Not Specified (United States of America)
+      - Two or More Races (Not Hispanic or Latino) (United States of America)
+      - White (Not Hispanic or Latino) (United States of America)
+    sample_answer: southgate
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  current value is 11/30/2026:
+    question: current value is 11/30/2026
+    field_type: date
+    step: Self Identify
+    options: []
+    sample_answer: 11/30/2026
+    source: manual
+    tenant: global
+    first_seen_company: BorgWarner
+    first_seen_role: Manufacturing Engineer, Sr. - Machining
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T18:34:35.358Z
+  do you have an relatives currently employed by allison transmission:
+    question: Do you have an relatives currently employed by Allison Transmission?*
+    field_type: dropdown
+    step: 3
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: allisontransmission
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-46682
+    created_at: 2026-11-30T18:47:28.117Z
+  do you have experience in a similar role:
+    question: Do you have experience in a similar role?*
+    field_type: dropdown
+    step: 3
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: veoliauki
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-43535
+    created_at: 2026-11-30T19:06:14.262Z
+  if your answer to the previous questions is yes please explain what right to work you have example passport birth certificate visa:
+    question: "If your answer to the previous questions is yes, please explain what
+      Right To Work you have? (Example: Passport, Birth certificate, Visa)*"
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: veoliauki
+    first_seen_company: Veolia
+    first_seen_role: Category Specialist
+    mock_client_id: AWL-1568
+    created_at: 2026-11-30T19:06:54.859Z
+  please give more detail on the reasonable adjustments needed for coming in to interview:
+    question: Please give more detail on the reasonable adjustments needed for
+      coming in to interview?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: veoliauki
+    first_seen_company: Veolia
+    first_seen_role: Category Specialist
+    mock_client_id: AWL-1568
+    created_at: 2026-11-30T19:07:01.912Z
+  have you previously worked with mount sinai medical center if yes please answer the questions below if you are a current msmc employee please apply via your internal workday account:
+    question: Have you previously worked with Mount Sinai Medical Center? If yes,
+      please answer the questions below. If you are a current MSMC employee,
+      please apply via your internal Workday account.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  e4e4ca57-6275-40d9-8d85-5b96cd8ba676:
+    question: E4e4ca57-6275-40d9-8d85-5b96cd8ba676
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  state massachusetts:
+    question: State Massachusetts
+    field_type: dropdown
+    step: My Information
+    options: []
+    sample_answer: Massachusetts
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  desired hourly salary:
+    question: Desired Hourly Salary*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "50"
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  desired annual salary:
+    question: Desired Annual Salary*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "70000"
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  the option that applies to you:
+    question: the option that applies to you.*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: 18 or older
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  what are the last four digits of your social security number ssn:
+    question: What are the last four digits of your Social Security Number (SSN)?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "8577638261"
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  date available to start:
+    question: Date Available to start:*
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 11/30/2026
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  are you legally allowed to work in the us if hired verification will be required consistent with federal law:
+    question: Are you legally allowed to work in the U.S.? (If hired, verification
+      will be required consistent with federal law).*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  yes i understand and acknowledge the nicotine-free workplace policy:
+    question: Yes, I understand and acknowledge the nicotine-free workplace policy.
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Yes, I understand and acknowledge the nicotine-free workplace policy.
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  have you ever been convicted of any crime pleaded guilty or nolo contendere had an adjudication withheld for any crime and/or been released from confinement following a conviction for any criminal offense:
+    question: Have you ever been convicted of any crime, pleaded guilty or nolo
+      contendere, had an adjudication withheld for any crime, and/or been
+      released from confinement following a conviction for any criminal
+      offense?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  are you presently charged with any violation of the law:
+    question: Are you presently charged with any violation of the law?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  are you currently excluded from participating in any federally funded healthcare program - including medicare and medicaid - or are you aware of any potential exclusion from a federally funded health program:
+    question: Are you currently excluded from participating in any federally funded
+      healthcare program - including Medicare and Medicaid - or are you aware of
+      any potential exclusion from a federally funded health program?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  have you ever been a defendant in a civil action for an intentional tort such as harassment fraud defamation assault and battery invasion of privacy or false imprisonment:
+    question: Have you ever been a defendant in a civil action for an intentional
+      tort, such as harassment, fraud, defamation, assault and battery, invasion
+      of privacy or false imprisonment?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  have you applied for a position with mount sinai before:
+    question: Have you applied for a position with Mount Sinai before?
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  do you have any relatives currently working at mount sinai:
+    question: Do you have any relatives currently working at Mount Sinai?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  select the employment conditions you are willing to accept:
+    question: Select the employment conditions you are willing to accept:*
+    field_type: checkbox-group
+    step: Application Questions
+    options:
+      - Full Time
+      - Part Time
+      - Per Diem
+    sample_answer: Full Time
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  please list any times and days you are unable to work:
+    question: Please list any times and days you are unable to work.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Clinical Research Coordinator
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  please select the option that applies to you:
+    question: Please select the option that applies to you.*
+    field_type: select
+    step: Application Questions
+    options: []
+    sample_answer: 18 or older
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  please confirm your understanding by selecting one of the following optionsmount sinai medical center employees adhere to a nicotine-free workplace environment therefore no smoking or nicotine use is permitted in or around our facilities i understand that upon an offer of employment i will be required to test for nicotine and a positive test will prohibit me from being employed at mount sinai medical center:
+    question: Please confirm your understanding by selecting one of the following
+      options:Mount Sinai Medical Center employees adhere to a nicotine-free
+      workplace environment; therefore, no smoking or nicotine use is permitted
+      in or around our facilities.  I understand that upon an offer of
+      employment, I will be required to test for nicotine, and a positive test
+      will prohibit me from being employed at Mount Sinai Medical Center.*
+    field_type: select
+    step: Application Questions
+    options:
+      - Yes, I understand and acknowledge the nicotine-free workplace policy.
+      - I decline to acknowledge the nicotine free policy & withdraw my
+        application.
+    sample_answer: Yes, I understand and acknowledge the nicotine-free workplace policy.
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  veterans status:
+    question: Veterans Status
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
+    sample_answer: Select One
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  i certify that all of the information in this application is true and correct as of this date:
+    question: I certify that all of the information in this application is true and
+      correct as of this date.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I certify that all of the information in this application is true and
+        correct as of this date.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  race/ethnicity:
+    question: Race/Ethnicity
+    field_type: checkbox-group
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (United States of America)
+      - Asian (United States of America)
+      - Black or African American (United States of America)
+      - I do not wish to answer. (United States of America)
+      - Native Hawaiian or Other Pacific Islander (United States of America)
+      - Two or More Races (United States of America)
+      - White (United States of America)
+    sample_answer: brighton
+    source: manual
+    tenant: global
+    first_seen_company: Mount Sinai Medical Center
+    first_seen_role: Scheduling Coordinator I
+    mock_client_id: AWL-45411
+    created_at: 2026-11-30T19:21:56.886Z
+  have you previously worked at farmer focus if yes please answer the questions below by providing as much accurate information as possible current employees please start a new application by logging into your workday account and applying through the internal career site:
+    question: "Have you previously worked at Farmer Focus? If yes, please answer the
+      questions below by providing as much accurate information as possible.
+      CURRENT EMPLOYEES: Please start a new application by logging into your
+      Workday account and applying through the internal career site.*"
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  ecb287db-0200-4150-b68a-ec88d0c8e484:
+    question: Ecb287db-0200-4150-b68a-ec88d0c8e484
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indeed
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  indeed press delete to clear value:
+    question: Indeed, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indeed
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  please select your gender:
+    question: Please select your gender.*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Male
+      - Female
+      - Decline to self-identify
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  please select the veteran status which most accurately describes your status:
+    question: Please select the veteran status which most accurately describes your
+      status.*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: Asian (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  f31349c6-859c-4eb4-9e72-02a5439e337d:
+    question: F31349c6-859c-4eb4-9e72-02a5439e337d
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  are you currently authorized to work in the us:
+    question: Are you currently authorized to work in the US?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  will you now or in the future require sponsorship to work in the us:
+    question: Will you now or in the future require sponsorship to work in the US?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  what is your desired pay:
+    question: What is your desired pay?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  are you able to work in a cold and wet environment:
+    question: Are you able to work in a cold and wet environment?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  are you able to lift up to 60 pounds:
+    question: Are you able to lift up to 60 pounds?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  do you have reliable transportation:
+    question: Do you have reliable transportation?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  are you at least 18 years of age:
+    question: Are you at least 18 years of age?*
+    field_type: select
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  do you live within a two-hour drive to harrisonburg va:
+    question: Do you live within a two-hour drive to Harrisonburg, VA?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  do you have at least three years of experience in the desired position:
+    question: Do you have at least three years of experience in the desired position?*
+    field_type: select
+    step: Application Questions
+    options:
+      - "[object Object]"
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  please list any current licenses or certifications held:
+    question: Please list any current licenses or certifications held.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  current value is 11/1/2026:
+    question: current value is 11/1/2026
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Farmer Focus
+    first_seen_role: Quality Assurance Supervisor- 1st Shift Liberty
+    mock_client_id: AWL-41589
+    created_at: 2026-11-30T19:28:09.608Z
+  what approximate date do you anticipate meeting the educational requirements to apply for cpa licensure in the state in which you will be working:
+    question: What approximate date do you anticipate meeting the educational
+      requirements to apply for CPA licensure in the state in which you will be
+      working?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: Florida
+    source: manual
+    tenant: crowe
+    first_seen_company: crowe
+    first_seen_role: Crowe Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T11:58:12.604Z
+  df7aa390-4999-434c-be92-07dca4ab797c:
+    question: Df7aa390-4999-434c-be92-07dca4ab797c
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: ebi
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Make completing your job application easier by uploading your
+      resume/CV below or click the Next button if you prefer to enter your
+      information manually. ​
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T13:21:48.155Z
+  do you have a legal right to live and work in the us:
+    question: Do you have a legal right to live and work in the US?*
+    field_type: custom-dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: ebi
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Make completing your job application easier by uploading your
+      resume/CV below or click the Next button if you prefer to enter your
+      information manually. ​
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T13:22:34.160Z
+  your current status:
+    question: your current status:*
+    field_type: custom-dropdown
+    step: Application Questions
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: ebi
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Make completing your job application easier by uploading your
+      resume/CV below or click the Next button if you prefer to enter your
+      information manually. ​
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T13:22:37.577Z
+  have you previously worked for ensign-bickford aerospace and defense company or any of the ensign-bickford industries inc subsidiaries:
+    question: Have you previously worked for Ensign-Bickford Aerospace and Defense
+      Company or any of the Ensign-Bickford Industries, Inc. subsidiaries?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  current value is 9/2021:
+    question: current value is 9/2021
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 09/2021
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  current value is 12/2024:
+    question: current value is 12/2024
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 12/2024
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  degree masters:
+    question: Degree Masters
+    field_type: dropdown
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: Masters
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  degree bachelors:
+    question: Degree Bachelors
+    field_type: dropdown
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: Bachelors
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  have you ever applied to ensign-bickford industries inc or any of its subsidiaries afb international cawood scientific ensign-bickford aerospace and defense or envirologix:
+    question: Have you ever applied to Ensign-Bickford Industries, Inc. or any of
+      its subsidiaries (AFB International, Cawood Scientific, Ensign-Bickford
+      Aerospace and Defense, or EnviroLogix)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  what are your annual salary expectations:
+    question: What are your annual salary expectations?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "115000"
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  please select your current status:
+    question: Please select your current status:*
+    field_type: select
+    step: Application Questions
+    options: []
+    sample_answer: I am a non-citizen authorized to work (Permanent Resident,
+      Refugee, or Asylee).
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  do you identify as hispanic or latino:
+    question: Do you identify as Hispanic or Latino?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+      - Decline to self-identify
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  ? ensign-bickford aerospace and defense is a federal contractor subject to the vietnam era veterans’ readjustment assistance act of 1974 as amended by the jobs for veterans act of 2002 38 usc 4212 “vevraa” which requires contractors to take affirmative action to employ and advance in employment 1 disabled veterans defined as a veterans of the us military ground naval or air service who are entitled to compensation or who but for the receipt of military retired pay would be entitled to compensation under laws administered by the secretary of veterans affairs or b persons who were discharged or released from active duty because of a service-connected disability 2 recently separated veterans defined as any veterans during the three-year period beginning on the date of such veteran’s discharge or release from active duty in the us military ground naval or air service 3 active duty wartime or campaign badge veterans defined as veterans who served on active duty in the us military ground naval or air service during a war or in a campaign or expedition for which a campaign badge has been authorized under the laws administered by the department of defense and 4 armed forces service medal veterans defined as veterans who while serving on active duty in the us military ground naval or air service participated in a united states military operation for which an armed forces service medal was awarded pursuant to executive order 12985 if you believe you belong to any of the categories of protected veterans listed above please indicate by checking the appropriate box below as a government contractor subject to vevraa we request this information in order to measure the effectiveness of the outreach and positive recruitment efforts we undertake pursuant to vevraa this information is being requested on a voluntary basis and will be kept confidential consistent with applicable law refusal to provide the requested information will not subject you to any adverse treatment if provided this information will not be used in a manner inconsistent with vevraa please identify your veteran status
+  : question: "Ensign-Bickford Aerospace and Defense is a federal contractor subject
+      to the Vietnam Era Veterans’ Readjustment Assistance Act of 1974, as
+      amended by the Jobs for Veterans Act of 2002, 38 U.S.C. 4212 (“VEVRAA”),
+      which requires contractors to take affirmative action to employ and
+      advance in employment: (1) disabled veterans defined as (a) veterans of
+      the U.S. military, ground, naval or air service who are entitled to
+      compensation (or who but for the receipt of military retired pay would be
+      entitled to compensation) under laws administered by the Secretary of
+      Veterans Affairs; or (b) persons who were discharged or released from
+      active duty because of a service-connected disability; (2) recently
+      separated veterans defined as any veterans during the three-year period
+      beginning on the date of such veteran’s discharge or release from active
+      duty in the U.S. military, ground, naval, or air service; (3) active duty
+      wartime or campaign badge veterans defined as veterans who served on
+      active duty in the U.S. military, ground, naval or air service during a
+      war, or in a campaign or expedition for which a campaign badge has been
+      authorized under the laws administered by the Department of Defense; and
+      (4) Armed Forces service medal veterans defined as veterans who, while
+      serving on active duty in the U.S. military, ground, naval or air service,
+      participated in a United States military operation for which an Armed
+      Forces service medal was awarded pursuant to Executive Order 12985. If you
+      believe you belong to any of the categories of protected veterans listed
+      above, please indicate by checking the appropriate box below. As a
+      government contractor subject to VEVRAA, we request this information in
+      order to measure the effectiveness of the outreach and positive
+      recruitment efforts we undertake pursuant to VEVRAA. This information is
+      being requested on a voluntary basis and will be kept confidential,
+      consistent with applicable law. Refusal to provide the requested
+      information will not subject you to any adverse treatment. If provided,
+      this information will not be used in a manner inconsistent with VEVRAA.
+      Please identify your veteran status.*"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  the race/ethnicity which most accurately describes how you identify yourself:
+    question: the race/ethnicity which most accurately describes how you identify
+      yourself.*
+    field_type: checkbox-group
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (Not Hispanic or Latino) (United States
+        of America)
+      - Asian (Not Hispanic or Latino) (United States of America)
+      - Black or African American (Not Hispanic or Latino) (United States of
+        America)
+      - Do Not Wish to Answer (United States of America)
+      - Hispanic or Latino (United States of America)
+      - Native Hawaiian or Other Pacific Islander (Not Hispanic or Latino)
+        (United States of America)
+      - Two or More Races (Not Hispanic or Latino) (United States of America)
+      - White (Not Hispanic or Latino) (United States of America)
+    sample_answer: Southgate
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  current value is 12/1/2026:
+    question: current value is 12/1/2026
+    field_type: date
+    step: Self Identify
+    options: []
+    sample_answer: 12/01/2026
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  bf8a3437-94e0-414e-95b7-0a9ca1fdb180:
+    question: Bf8a3437-94e0-414e-95b7-0a9ca1fdb180
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  país:
+    question: País*
+    field_type: select
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  nombre:
+    question: Nombre*
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  apellido:
+    question: Apellido*
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  tipo de dispositivo telefónico:
+    question: Tipo de dispositivo telefónico*
+    field_type: select
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  número de teléfono:
+    question: Número de teléfono*
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  ¿cómo nos ha conocido:
+    question: ¿Cómo nos ha conocido?*
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  país estados unidos obligatorio:
+    question: País Estados Unidos Obligatorio
+    field_type: select
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  legalname--firstname:
+    question: legalName--firstName
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  código telefónico de país:
+    question: Código telefónico de país*
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  linkedin press delete to clear value:
+    question: LinkedIn, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: LinkedIn
+    source: manual
+    tenant: global
+    first_seen_company: Ensign-Bickford Aerospace & Defense Company
+    first_seen_role: Quality Engineer
+    mock_client_id: AWL-41589
+    created_at: 2026-12-01T13:28:41.474Z
+  037dc51d-9a44-41f7-9d8f-4be403a1b63d:
+    question: 037dc51d-9a44-41f7-9d8f-4be403a1b63d
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: symbotic
+    first_seen_company: Symbotic
+    first_seen_role: Technical Program Manager
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T13:33:33.280Z
+  if you were formerly employed at symbotic please provide the information listed so that we may match up your former worker record with your current application:
+    question: If you were formerly employed at Symbotic, please provide the
+      information listed so that we may match up your former worker record with
+      your current application.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  f2e270a2-17b9-49c5-857e-2dd3b0638477:
+    question: F2e270a2-17b9-49c5-857e-2dd3b0638477
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  are you authorized to work in the united states:
+    question: Are you authorized to work in the United States?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Kansas
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  are you currently able to work from the location listed in this job posting or are you willing to relocate to meet this requirement:
+    question: Are you currently able to work from the location listed in this job
+      posting, or are you willing to relocate to meet this requirement?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  are you willing to travel for this role if so how much is the maximum amount you are will to travel:
+    question: Are you willing to travel for this role? If so, how much is the
+      maximum amount you are will to travel?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: 10%
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  are you hispanic/latino:
+    question: Are you Hispanic/Latino?
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  your race/ethnicity:
+    question: Your Race/Ethnicity
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (United States of America)
+      - Asian (United States of America)
+      - Black or African American (United States of America)
+      - I do not wish to answer. (United States of America)
+      - Native Hawaiian or Other Pacific Islander (United States of America)
+      - Two or More Races (United States of America)
+      - White (United States of America)
+    sample_answer: overland park
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  if you believe you belong to any of the protect veteran status below please indicate by making the appropriate selection:
+    question: "If you believe you belong to any of the protect Veteran Status below,
+      please indicate by making the appropriate selection:"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
+    sample_answer: I AM NOT A VETERAN
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  i acknowledge that the information provided in this application is true and complete:
+    question: I acknowledge that the information provided in this application is
+      true and complete.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I acknowledge that the information provided in this application is true
+        and complete.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  please select your race/ethnicity:
+    question: Please Select Your Race/Ethnicity
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (United States of America)
+      - Asian (United States of America)
+      - Black or African American (United States of America)
+      - I do not wish to answer. (United States of America)
+      - Native Hawaiian or Other Pacific Islander (United States of America)
+      - Two or More Races (United States of America)
+      - White (United States of America)
+    sample_answer: overland park
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  please select your race:
+    question: Please select your race.
+    field_type: dropdown
+    step: Application
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: Asian (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  e0d2d832-63b9-49f0-a2bc-9b2102126348:
+    question: E0d2d832-63b9-49f0-a2bc-9b2102126348
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  albania +355 press delete to clear value:
+    question: Albania (+355), press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Symbotic
+    first_seen_role: Senior Technical Program Manager
+    mock_client_id: AWL-38247
+    created_at: 2026-12-01T13:45:15.087Z
+  eaa575fe-f125-423e-a270-c2b1c628f629:
+    question: Eaa575fe-f125-423e-a270-c2b1c628f629
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Glassdoor
+    source: manual
+    tenant: enbridge
+    first_seen_company: Enbridge
+    first_seen_role: Network Operations Analyst Microwave and Radio Communication
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T19:48:20.974Z
+  have you previously worked for equiti or one of its previous entities ie language access network cloudbreak health voyce global precis uphealth inc:
+    question: Have you previously worked for Equiti or one of its previous entities
+      (i.e. Language Access Network, Cloudbreak Health, Voyce Global, Precis,
+      UpHealth, Inc.)*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: English
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  d88a1fd6-aa2e-4222-9ab8-42b0035d6d7d:
+    question: D88a1fd6-aa2e-4222-9ab8-42b0035d6d7d
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  current value is 12/2025:
+    question: current value is 12/2025
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 12/2025
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  do you live in the united states or canada:
+    question: Do you live in the United States or Canada?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: California
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  will you now or in the future require sponsorship for employment in the us:
+    question: Will you, now or in the future, require sponsorship for employment in
+      the U.S.? *
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  whats your desired salary:
+    question: What's your desired salary?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "115000"
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  whats your desired start date:
+    question: What's your desired start date?
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 12/01/2026
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  current value is 9/1/2026:
+    question: current value is 9/1/2026
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 09/01/2026
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  do you have an employment agreement or any restrictions with your current or past employer such as a non-compete agreement that could restrict you from becoming employed with us:
+    question: Do you have an employment agreement or any restrictions with your
+      current or past employer, such as a non-compete agreement, that could
+      restrict you from becoming employed with us?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  do you have any relatives or close personal relationships with persons who are employed at innovations group or its subsidiariesrelatives include family members that are related to you by either current or past marriages ex ex-spouse or ex-spouses children close personal relationships include close friendships romantic relationships current and past and individuals who share a household including former roommates:
+    question: "Do you have any relatives or close personal relationships with
+      persons who are employed at Innovations Group or its
+      subsidiaries?Relatives include family members that are related to you by
+      either current or past marriages (ex: ex-spouse or ex-spouse's children).
+      Close personal relationships include close friendships, romantic
+      relationships (current and past) and individuals who share a household
+      including former roommates.*"
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  gender at birth:
+    question: gender at birth.
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Female
+      - Male
+      - Not declared
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  please indicate your veteran status:
+    question: Please indicate your veteran status.
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  please select gender at birth:
+    question: Please select gender at birth.
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Male
+      - Female
+      - Decline to self-identify
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  please select the option which most closely represents your ethinicity:
+    question: Please select the option which most closely represents your ethinicity.
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (United States of America)
+      - Asian (United States of America)
+      - Black or African American (United States of America)
+      - I do not wish to answer. (United States of America)
+      - Native Hawaiian or Other Pacific Islander (United States of America)
+      - Two or More Races (United States of America)
+      - White (United States of America)
+    sample_answer: santa clara
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  current value is mm/dd/yyyy:
+    question: current value is MM/DD/YYYY
+    field_type: date
+    step: Self Identify
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Equiti Health
+    first_seen_role: Workday Application
+    mock_client_id: AWL-4593
+    created_at: 2026-12-01T19:52:02.298Z
+  have you previously worked for trend micro if yes please answer the questions below if no please continue to the next page:
+    question: Have you previously worked for Trend Micro? If Yes, please answer the
+      questions below. If No, please continue to the next page.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  c480d21e-01e9-4c2b-9f68-0658221b6393:
+    question: C480d21e-01e9-4c2b-9f68-0658221b6393
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indeed
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  desired type of employment:
+    question: Desired Type of Employment*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Regular
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  are you 18 years or older:
+    question: Are you 18 years or older?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  are you open to relocation at your own expense:
+    question: Are you open to relocation at your own expense?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  what is your salary expectation for the position:
+    question: What is your salary expectation for the position?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  which city and state/province are you currently based in:
+    question: Which city and state/province are you currently based in?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: dallas
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  if youd like you can also share your street address:
+    question: If you'd like, you can also share your street address.
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: 5960 Stacy Road
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  are you willing to travel:
+    question: Are you willing to travel?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  will you now or in the future require sponsorship for an immigration-related employment benefit:
+    question: Will you now or in the future require sponsorship for an
+      immigration-related employment benefit?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  are you being referred from someone you know:
+    question: Are you being referred from someone you know?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  yes i have read and consent to the above notices:
+    question: Yes, I have read and consent to the above notices.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - Yes, I have read and consent to the above notices.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  race asian far east south east asia indian united states of america:
+    question: Race Asian (Far East, South East Asia, Indian) (United States of America)
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: Asian (Far East, South East Asia, Indian) (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  yes i have a disability or have had one in the past:
+    question: Yes, I have a disability, or have had one in the past
+    field_type: checkbox-group
+    step: Self Identify
+    options: []
+    sample_answer: on
+    source: manual
+    tenant: global
+    first_seen_company: Trend Micro Inc.
+    first_seen_role: Workday Application
+    mock_client_id: AWL-30979
+    created_at: 2026-12-01T19:56:59.346Z
+  current value is 3/2026:
+    question: current value is 3/2026
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 03/2026
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 5/2025:
+    question: current value is 5/2025
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 05/2025
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 7/2023:
+    question: current value is 7/2023
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 07/2023
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 4/2025:
+    question: current value is 4/2025
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 04/2025
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 8/2020:
+    question: current value is 8/2020
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 08/2020
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 1/2022:
+    question: current value is 1/2022
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 01/2022
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  degree masters degree or equivalent:
+    question: Degree Masters Degree or equivalent
+    field_type: dropdown
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: Masters Degree or equivalent
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  have you previously been employed and/or contracted by an enbridge company or affiliate:
+    question: Have you previously been employed and/or contracted by an Enbridge
+      company or affiliate?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  enbridge policies limit circumstances in which relatives may work together do you have any relatives including those by marriage employed by enbridge relatives are defined as follows spouse domestic partner children parents siblings grandparents grandchildren in-laws all of the preceding with a “step” relationship or any other individuals living in the same household:
+    question: "Enbridge policies limit circumstances in which relatives may work
+      together. Do you have any relatives, including those by marriage, employed
+      by Enbridge (relatives are defined as follows: spouse, domestic partner,
+      children, parents, siblings, grandparents, grandchildren, in-laws, all of
+      the preceding with a “step” relationship, or any other individuals living
+      in the same household)?*"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  do you have a close personal relationship with enbridges auditors pricewaterhousecoopers pwc including- a current employment relationship- a former employment relationship- or do you have a close family member who currently works at pwc including a spouse dependent or non-dependent child parent sibling:
+    question: Do you have a close personal relationship with Enbridge's Auditors
+      PricewaterhouseCoopers (PwC), including:- a current employment
+      relationship- a former employment relationship- or do you have a close
+      family member who currently works at PwC, (including a spouse, dependent
+      or non-dependent child, parent, sibling)?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  what date are you available to start work:
+    question: What date are you available to start work?*
+    field_type: date
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: 12/13/2012
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is mm/dd/2012:
+    question: current value is MM/DD/2012
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: "2012"
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  are you authorized to work lawfully in the united states for enbridge:
+    question: Are you authorized to work lawfully in the United States for Enbridge?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: Texas
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  will you now or in the future require enbridge to commence “sponsor” an immigration case in order to employ you for example h-1b or other employment-based immigration case this is sometimes called “sponsorship” for an employment-based visa status:
+    question: Will you now or in the future require Enbridge to commence (“sponsor”)
+      an immigration case in order to employ you (for example, H-1B or other
+      employment-based immigration case)? This is sometimes called “sponsorship”
+      for an employment-based visa status.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  are you available to work overtime:
+    question: Are you available to work overtime?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  list any overtime restrictions:
+    question: List any overtime restrictions:*
+    field_type: textarea
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  are you 16 years old or over:
+    question: Are you 16 years old or over?*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  do you have any commitments to another employer that might affect your employment with us please explain:
+    question: Do you have any commitments to another employer that might affect your
+      employment with us? Please explain.*
+    field_type: textarea
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: Oracle
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  what is your minimum salary requirement:
+    question: What is your minimum salary requirement?
+    field_type: textarea
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: "90000"
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  current value is 12/13/2012:
+    question: current value is 12/13/2012
+    field_type: date
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: 12/13/2012
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  ? voluntary this employer is a government contractor subject to the vietnam era veterans readjustment assistance act of 1974 as amended by the jobs for veterans act of 2002 38 usc 4212 vevraa which requires government contractors to take affirmative action to employ and advance in employment 1 disabled veterans 2 recently separated veterans 3 active duty wartime or campaign badge veterans and 4 armed forces service medal veterans these classifications are defined as follows a “disabled veteran” is one of the following a veteran of the us military ground naval or air service who is entitled to compensation or who but for the receipt of military retired pay would be entitled to compensation under laws administered by the secretary of veterans affairs or a person who was discharged or released from active duty because of a service-connected disability a “recently separated veteran” means any veteran during the three-year period beginning on the date of such veterans discharge or release from active duty in the us military ground naval or air service an “active duty wartime or campaign badge veteran” means a veteran who served on active duty in the us military ground naval or air service during a war or in a campaign or expedition for which a campaign badge has been authorized under the laws administered by the department of defense an “armed forces service medal veteran” means a veteran who while serving on active duty in the us military ground naval or air service participated in a united states military operation for which an armed forces service medal was awarded pursuant to executive order 12985 if you believe you belong to any of the protected veteran classifications listed above please select the appropriate option below
+  : question: "(VOLUNTARY) This employer is a Government contractor subject to the
+      Vietnam Era Veterans' Readjustment Assistance Act of 1974, as amended by
+      the Jobs for Veterans Act of 2002, 38 U.S.C. 4212 (VEVRAA), which requires
+      Government contractors to take affirmative action to employ and advance in
+      employment: (1) disabled veterans; (2) recently separated veterans; (3)
+      active duty wartime or campaign badge veterans; and (4) Armed Forces
+      service medal veterans. These classifications are defined as follows: A
+      “disabled veteran” is one of the following: a veteran of the U.S.
+      military, ground, naval or air service who is entitled to compensation (or
+      who but for the receipt of military retired pay would be entitled to
+      compensation) under laws administered by the Secretary of Veterans
+      Affairs; or a person who was discharged or released from active duty
+      because of a service-connected disability. A “recently separated veteran”
+      means any veteran during the three-year period beginning on the date of
+      such veteran's discharge or release from active duty in the U.S. military,
+      ground, naval, or air service. An “active duty wartime or campaign badge
+      veteran” means a veteran who served on active duty in the U.S. military,
+      ground, naval or air service during a war, or in a campaign or expedition
+      for which a campaign badge has been authorized under the laws administered
+      by the Department of Defense. An “Armed forces service medal veteran”
+      means a veteran who, while serving on active duty in the U.S. military,
+      ground, naval or air service, participated in a United States military
+      operation for which an Armed Forces service medal was awarded pursuant to
+      Executive Order 12985. If you believe you belong to any of the protected
+      veteran classifications listed above, please select the appropriate option
+      below.*"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I identify as one or more of the classifications of protected veterans
+        listed above
+      - I identify as a veteran, just not a protected veteran
+      - I am not a veteran
+      - I choose not to respond
+    sample_answer: Texas
+    source: manual
+    tenant: global
+    first_seen_company: Enbridge
+    first_seen_role: Workday Application
+    mock_client_id: AWL-31428
+    created_at: 2026-12-01T20:02:27.484Z
+  have you previously worked at equiniti:
+    question: Have you previously worked at Equiniti?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  51d09916-e654-4381-81a9-2672d22b433f:
+    question: 51d09916-e654-4381-81a9-2672d22b433f
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  are you interested in full-time employment part-time or either:
+    question: Are you interested in full-time employment, part-time or either?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Full-Time
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  what days and times are you available to work during the week:
+    question: What days and times are you available to work during the week?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Flexible
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  when’s the earliest you can start working with us:
+    question: When’s the earliest you can start working with us?*
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 12/12/2012
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  will you now or in the future require additional sponsorship to continue working in the united states:
+    question: Will you now or in the future require additional sponsorship to
+      continue working in the United States?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Texas
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  are you willing to relocate:
+    question: Are you willing to relocate?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  what % of time are you available/willing to travel:
+    question: What % of time are you available/willing to travel?*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Not available/willing
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  are you over the age of 18 years:
+    question: Are you over the age of 18 years*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  current value is 12/12/2012:
+    question: current value is 12/12/2012
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 12/12/2012
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Workday Application
+    mock_client_id: AWL-43306
+    created_at: 2026-12-01T20:16:19.803Z
+  phoneloading:
+    question: PhoneLoading
+    field_type: checkbox
+    step: My Information
+    options: []
+    sample_answer: on
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  f4e1bbca-007f-46d4-9f8e-dfa36e4d3662:
+    question: F4e1bbca-007f-46d4-9f8e-dfa36e4d3662
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  are you a previous employee of zillow group zillow trulia etc:
+    question: Are you a previous employee of Zillow Group? (Zillow, Trulia, etc.)*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  state nāgāland:
+    question: State Nāgāland
+    field_type: dropdown
+    step: My Information
+    options: []
+    sample_answer: Nāgāland
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  current value is 6/2026:
+    question: current value is 6/2026
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 06/2026
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  current value is 8/2025:
+    question: current value is 8/2025
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 08/2025
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  current value is 6/2024:
+    question: current value is 6/2024
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 06/2024
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  current value is 8/2024:
+    question: current value is 8/2024
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 08/2024
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  current value is 7/2021:
+    question: current value is 7/2021
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 07/2021
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  will you now or in the future require sponsorship for purposes of the question “sponsorship for an immigration-related employment benefit” means things such as “an h-1b visa petition tn status adjustment of status portability etc:
+    question: Will you now or in the future require sponsorship? For purposes of the
+      question, “sponsorship for an immigration-related employment benefit”
+      means things such as “an H-1B visa petition, TN status, Adjustment of
+      Status portability etc.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  self-identification of ethnicity:
+    question: "Self-Identification of Ethnicity:"
+    field_type: checkbox-group
+    step: Voluntary Disclosures
+    options:
+      - American Indian or Alaska Native (United States of America)
+      - Asian (United States of America)
+      - Black or African American (United States of America)
+      - Decline to state (United States of America)
+      - Hispanic or Latino (United States of America)
+      - Middle Eastern or North Aftrican (United States of America)
+      - Native Hawaiian or Other Pacific Islander (United States of America)
+      - White (United States of America)
+    sample_answer: Kearny
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  self-identification of gender:
+    question: "Self-Identification of Gender:"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Female
+      - Male
+      - Not declared
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  self-identification of veteran and military spouse status:
+    question: "Self-Identification of Veteran and Military Spouse Status:"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I AM AN ACTIVE MILITARY SPOUSE
+      - I AM A MILITARY SPOUSE (NON-ACTIVE)
+      - I DO NOT WISH TO SELF-IDENTIFY
+    sample_answer: Select One
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  acknowledged:
+    question: Acknowledged*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - Acknowledged*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Zillow
+    first_seen_role: Workday Application
+    mock_client_id: AWL-35252
+    created_at: 2026-12-01T20:36:58.874Z
+  energy/utility industry:
+    question: Energy/Utility Industry
+    field_type: multi-checkbox
+    step: Application Questions
+    options:
+      - Energy/Utility Industry
+      - Utility Distribution
+      - Utility Transmission
+      - Distribution Line Work
+      - Regulatory
+      - Power Plant
+      - Nuclear
+      - Energy Trading
+      - Environmental/Safety
+      - River Transportation
+      - None of the above
+    sample_answer: Regulatory
+    source: manual
+    tenant: aep
+    first_seen_company: American Electric Power
+    first_seen_role: Regulatory Reporting Analyst Senior
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T20:42:23.646Z
+  are you a former employee of aep or any of aeps subsidiary companies:
+    question: Are you a former employee of AEP or any of AEP's subsidiary companies?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  f90a6450-c290-416e-b2a0-e64ea5d27c07:
+    question: F90a6450-c290-416e-b2a0-e64ea5d27c07
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Other
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  other press delete to clear value:
+    question: Other, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Other
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  on the first day of work will you be able to demonstrate that you are authorized to work in the united states:
+    question: On the first day of work, will you be able to demonstrate that you are
+      authorized to work in the United States?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Ohio
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  will you now or in the future require sponsorship for an immigration-related employment benefit sponsorship for immigration-related employment benefits include but are not limited to h1b petition employer offer letter for tn status form i-485 supplement j for job portability i-983 training plan for stem opt or any other employer’s completion of forms or correspondence to uscis or any other us governmental agencies or designated school officials on your behalf for employment authorization or immigration processing purposes:
+    question: Will you now or in the future require sponsorship for an
+      immigration-related employment benefit? (Sponsorship for
+      immigration-related employment benefits include, but are not limited to,
+      H1B petition, employer offer letter for TN status, Form I-485 Supplement J
+      for job portability, I-983 training plan for STEM OPT, or any other
+      employer’s completion of forms or correspondence to USCIS or any other
+      U.S. governmental agencies, or Designated School Officials on your behalf
+      for employment authorization or immigration processing purposes.)*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  for which category would you require sponsorship:
+    question: For which category would you require sponsorship?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: F-1 Foreign Student with CPT
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  if yes will you be seeking sponsorship when the opt/stem opt expires:
+    question: If yes, will you be seeking sponsorship when the OPT/STEM OPT expires?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  are you now or have you ever been a contractor at aep:
+    question: Are you now or have you ever been a contractor at AEP?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  please indicate the highest level of education you possess:
+    question: Please indicate the highest level of education you possess:*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: No High School or GED
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  please indicate the number of years work experience you possess related to this position:
+    question: Please indicate the number of years work experience you possess
+      related to this position:*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: "0"
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  please state your desired compensation:
+    question: Please state your desired compensation*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: Ohio
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  do you have relatives employed by american electric power:
+    question: Do you have relatives employed by American Electric Power?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  do you have military training or a military certification related to this position:
+    question: Do you have military training or a military certification related to
+      this position?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  do you have experience with microsoft products excel word and/or powerpoint:
+    question: Do you have experience with Microsoft products (Excel, Word and/or
+      Powerpoint)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  are you willing to travel including overnight if necessary as described for this job:
+    question: Are you willing to travel, including overnight, if necessary, as
+      described for this job?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  do you have recent work-related experience in any of the following:
+    question: Do you have recent work-related experience in any of the following?*
+    field_type: checkbox-group
+    step: Application Questions
+    options:
+      - Energy/Utility Industry
+      - Utility Distribution
+      - Utility Transmission
+      - Distribution Line Work
+      - Regulatory
+      - Power Plant
+      - Nuclear
+      - Energy Trading
+      - Environmental/Safety
+      - River Transportation
+      - None of the above
+    sample_answer: Jun 2025
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  are you willing to relocate for this opportunity:
+    question: Are you willing to relocate for this opportunity?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  briefly describe your relevant experience for this position:
+    question: Briefly describe your relevant experience for this position.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Glassdoor
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  list any licenses and/or certifications you possess:
+    question: List any licenses and/or certifications you possess.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  the veteran status which most accurately describes how you identify yourself:
+    question: the veteran status which most accurately describes how you identify
+      yourself.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: I am NOT a protected veteran.
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  i acknowledge all terms & conditions:
+    question: I acknowledge all Terms & Conditions*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I acknowledge all Terms & Conditions*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: American Electric Power
+    first_seen_role: Workday Application
+    mock_client_id: AWL-32310
+    created_at: 2026-12-01T20:46:10.893Z
+  99f505d1-3c38-424f-9bf6-fd644b0aeaa4:
+    question: 99f505d1-3c38-424f-9bf6-fd644b0aeaa4
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: LinkedIn
+    source: manual
+    tenant: medtronic
+    first_seen_company: Medtronic
+    first_seen_role: Senior Reliability Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-01T21:10:14.506Z
+  e7b75076-bbf2-4e26-b3f5-742458ae2882:
+    question: E7b75076-bbf2-4e26-b3f5-742458ae2882
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: No, I do not have a disability and have not had one in the past
+    source: manual
+    tenant: unknown
+    first_seen_company: wd12
+    first_seen_role: Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-02T09:45:40.064Z
+  256dd053-b7f1-4ded-b8a6-f8e735697d76:
+    question: 256dd053-b7f1-4ded-b8a6-f8e735697d76
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: unknown
+    first_seen_company: wd12
+    first_seen_role: Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-02T10:05:49.457Z
+  9a7fcd50-0748-4f5b-92e7-dfb5f92292a3:
+    question: 9a7fcd50-0748-4f5b-92e7-dfb5f92292a3
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: May 2026
+    source: manual
+    tenant: unknown
+    first_seen_company: wd12
+    first_seen_role: Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-02T10:09:15.457Z

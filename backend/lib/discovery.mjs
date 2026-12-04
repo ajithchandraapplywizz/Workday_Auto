@@ -466,6 +466,7 @@ export async function isWorkdayWizardVisible(page) {
       'input[data-automation-id="verifyPassword"]',
       'input[type="password"]',
       'button[data-automation-id="SignInWithEmailButton"]',
+      'button[data-automation-id="SignUpWithEmailButton"]',
       'button[data-automation-id="signInSubmitButton"]',
       'button[data-automation-id="createAccountSubmitButton"]',
       'button[data-automation-id="createAccountLink"]',
@@ -488,7 +489,16 @@ export async function isWorkdayWizardVisible(page) {
       if (!isVisible(b)) continue;
       const t = (b.textContent || '').trim().toLowerCase();
       const inNav = !!b.closest('nav, header, [role="navigation"], [role="banner"]');
-      if (!inNav && (t === 'sign in with email' || t === 'continue with email' || t === 'create account' || t === 'sign in')) {
+      if (!inNav && (
+        t === 'sign in with email' ||
+        t === 'sign up with email' ||
+        t === 'sign in with mail' ||
+        t === 'sign up with mail' ||
+        t === 'continue with email' ||
+        t === 'continue with mail' ||
+        t === 'create account' ||
+        t === 'sign in'
+      )) {
         return true;
       }
     }
@@ -520,7 +530,7 @@ export async function isWorkdayWizardVisible(page) {
     );
     if (!activeStep) return false;
     const t = (activeStep.textContent || '').trim();
-    return /^(my\s*information|my\s*experience|application\s*questions|voluntary\s*disclosures|self\s*identify|review)$/i.test(t);
+    return /\b(autofill\s*with\s*resume|use\s*my\s*last\s*application|my\s*information|my\s*experience|application\s*questions|voluntary\s*disclosures|self\s*identify|review)\b/i.test(t);
   }).catch(() => false);
 
   if (Boolean(hasAuthenticatedActiveStep)) return true;
@@ -643,13 +653,33 @@ export async function ensureWorkdayApplicationWizard(page, { mode = 'signin', pr
 
   // Mandatory Refresh Fallback: If fields/wizard not displaying post-navigation/login, reload page once to trigger Workday client hydration
   if (!await isWorkdayWizardVisible(page)) {
-    const utilityBtn = await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null);
-    if (utilityBtn && await utilityBtn.isVisible().catch(() => false)) {
-      console.log('   🔓 [ensureWorkdayApplicationWizard] Header "Sign In" button present — opening authentication modal...');
-      await utilityBtn.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2000).catch(() => {});
-      if (await page.$('input[data-automation-id="password"], input[type="password"]')) {
-        return { entered: false, requiresAuth: true, method: 'utility-signin' };
+    await dismissAuthPopupIfInPageExists(page).catch(() => false);
+    const hasInPageAuth = await page.$([
+      'input[data-automation-id="email"]:visible',
+      'input[data-automation-id="password"]:visible',
+      'input[type="password"]:visible',
+      'button[data-automation-id="signInSubmitButton"]:visible',
+      'button[data-automation-id="createAccountLink"]:visible',
+      'button[data-automation-id="signInLink"]:visible',
+      'button[data-automation-id="SignInWithEmailButton"]:visible',
+      'button[data-automation-id="SignUpWithEmailButton"]:visible',
+    ].join(', ')).catch(() => null);
+
+    if (hasInPageAuth) {
+      return { entered: false, requiresAuth: true, method: 'in-page-auth' };
+    }
+
+    if (!hasInPageAuth) {
+      const utilityBtn = await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null);
+      if (utilityBtn && await utilityBtn.isVisible().catch(() => false)) {
+        const isApplyOrLoginPath = /\/apply|\/login|autofill|applyManually/i.test(page.url());
+        if (!isApplyOrLoginPath) {
+          console.log('   🔓 [ensureWorkdayApplicationWizard] Header "Sign In" button present — opening authentication modal...');
+          await humanAuthClick(page, utilityBtn, { postDelayMin: 1200, postDelayMax: 1800 });
+          if (await page.$('input[data-automation-id="password"], input[type="password"]')) {
+            return { entered: false, requiresAuth: true, method: 'utility-signin' };
+          }
+        }
       }
     }
 
@@ -701,7 +731,18 @@ export async function isInNavOrHeader(el) {
 // ─── Pre-scan page & modal elements to detect gateway state ────────────────
 export async function prescanGatewayElements(page) {
   return await page.evaluate(() => {
-    const modal = document.querySelector('[role="dialog"], .modal, [data-automation-id*="modal"], [data-automation-id*="dialog"]');
+    const isVisibleEl = (el) => {
+      if (!el) return false;
+      if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+      if (el.closest?.('[hidden], [aria-hidden="true"], [style*="display: none" i], [style*="display:none" i]')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      return el.offsetParent !== null;
+    };
+    const modalSel = '[role="dialog"], .modal, [data-automation-id*="modal" i], [data-automation-id*="dialog" i]';
+    const authControlSel = 'input[type="email"], input[type="password"], input[data-automation-id*="email" i], input[data-automation-id*="password" i], button[data-automation-id*="signIn" i], button[data-automation-id*="createAccount" i], button[data-automation-id*="SignIn" i], button[data-automation-id*="SignUp" i]';
+    const visibleModals = Array.from(document.querySelectorAll(modalSel)).filter(isVisibleEl);
+    const modal = visibleModals.find((m) => Array.from(m.querySelectorAll(authControlSel)).some(isVisibleEl)) || null;
     const root = modal || document;
 
     const inputs = Array.from(root.querySelectorAll('input:not([type="hidden"]), textarea'));
@@ -730,7 +771,24 @@ export async function prescanGatewayElements(page) {
 
     const ssoWithEmailBtn = buttons.some(b => {
       const t = (b.textContent || '').trim().toLowerCase();
-      return (t === 'sign in with email' || t === 'continue with email' || t === 'log in with email' || t.includes('sign in with email')) && b.offsetParent !== null;
+      const autoId = (b.getAttribute('data-automation-id') || '').toLowerCase();
+      const isSocialProvider = /\b(google|apple|linkedin|facebook|microsoft|github)\b/i.test(t);
+      if (isSocialProvider) return false;
+      return (
+        autoId === 'signinwithemailbutton' ||
+        autoId === 'signupwithemailbutton' ||
+        t === 'sign in with email' ||
+        t === 'sign up with email' ||
+        t === 'sign in with mail' ||
+        t === 'sign up with mail' ||
+        t === 'continue with email' ||
+        t === 'continue with mail' ||
+        t === 'log in with email' ||
+        t.includes('sign in with email') ||
+        t.includes('sign up with email') ||
+        t.includes('sign in with mail') ||
+        t.includes('sign up with mail')
+      ) && b.offsetParent !== null;
     });
 
     const hasSocialSSO = buttons.some(b => {
@@ -831,6 +889,113 @@ function gatewayLog(...args) {
   }
 }
 
+// ─── Human-like pacing, clicking & typing (strictly for login/auth stage) ───
+export async function humanAuthPause(page, minMs = 300, maxMs = 700) {
+  if (!page || typeof page.waitForTimeout !== 'function') return;
+  const delay = Math.round(minMs + Math.random() * Math.max(0, maxMs - minMs));
+  await page.waitForTimeout(delay).catch(() => {});
+}
+
+export async function humanAuthClick(page, el, { postDelayMin = 650, postDelayMax = 1150 } = {}) {
+  if (!el) return false;
+  if (typeof el.scrollIntoViewIfNeeded === 'function') {
+    await el.scrollIntoViewIfNeeded().catch(() => {});
+  }
+  await humanAuthPause(page, 250, 450);
+
+  let clicked = false;
+  if (page?.mouse && typeof el.boundingBox === 'function') {
+    try {
+      const box = await el.boundingBox();
+      if (box && box.width > 0 && box.height > 0) {
+        const x = box.x + box.width * (0.35 + Math.random() * 0.3);
+        const y = box.y + box.height * (0.35 + Math.random() * 0.3);
+        const steps = 10 + Math.floor(Math.random() * 7);
+        await page.mouse.move(x, y, { steps });
+        await humanAuthPause(page, 150, 300);
+        await page.mouse.down();
+        await humanAuthPause(page, 60, 130);
+        await page.mouse.up();
+        clicked = true;
+      }
+    } catch {}
+  }
+
+  if (!clicked) {
+    try {
+      if (typeof el.click === 'function') {
+        await el.click({ delay: 65, timeout: 3000 });
+        clicked = true;
+      }
+    } catch {
+      try {
+        await el.click({ force: true });
+        clicked = true;
+      } catch {
+        if (typeof el.evaluate === 'function') {
+          await el.evaluate((e) => e.click()).catch(() => {});
+          clicked = true;
+        }
+      }
+    }
+  }
+
+  await humanAuthPause(page, postDelayMin, postDelayMax);
+  return clicked;
+}
+
+export async function humanAuthType(page, inp, value) {
+  if (!inp) return false;
+  const str = String(value ?? '');
+  await humanAuthClick(page, inp, { postDelayMin: 150, postDelayMax: 300 });
+
+  const existing = typeof inp.inputValue === 'function'
+    ? await inp.inputValue().catch(() => '')
+    : '';
+  if (existing) {
+    if (page?.keyboard && typeof page.keyboard.press === 'function') {
+      await page.keyboard.press('Control+a').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+    } else if (typeof inp.fill === 'function') {
+      await inp.fill('').catch(() => {});
+    }
+    await humanAuthPause(page, 100, 220);
+  }
+
+  const charDelay = 70 + Math.floor(Math.random() * 60);
+  if (typeof inp.pressSequentially === 'function') {
+    await inp.pressSequentially(str, { delay: charDelay }).catch(async () => {
+      if (typeof inp.fill === 'function') await inp.fill(str).catch(() => {});
+    });
+  } else if (page?.keyboard && typeof page.keyboard.type === 'function' && typeof inp.fill !== 'function') {
+    await page.keyboard.type(str, { delay: charDelay }).catch(() => {});
+  } else if (typeof inp.fill === 'function') {
+    await inp.fill(str).catch(() => {});
+  }
+
+  const currentVal = typeof inp.inputValue === 'function'
+    ? await inp.inputValue().catch(() => str)
+    : str;
+  if (currentVal !== str) {
+    if (typeof inp.fill === 'function') await inp.fill(str).catch(() => {});
+    if (typeof inp.evaluate === 'function') {
+      await inp.evaluate((el) => {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }).catch(() => {});
+    }
+  }
+
+  if (typeof inp.evaluate === 'function') {
+    await inp.evaluate((el) => {
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+    }).catch(() => {});
+  }
+  await humanAuthPause(page, 350, 650);
+  return true;
+}
+
 export async function handleAdaptiveGateway(page, mode = 'signin') {
   gatewayLog(`   Scanning page & gateway elements post-apply (mode: "${mode}")...`);
 
@@ -841,7 +1006,7 @@ export async function handleAdaptiveGateway(page, mode = 'signin') {
   } catch {}
   await page.waitForTimeout(400).catch(() => {});
 
-  const scan = await prescanGatewayElements(page);
+  let scan = await prescanGatewayElements(page);
   gatewayLog('   Pre-scan elements:', JSON.stringify(scan));
 
   if (scan.hasActiveModal) {
@@ -849,31 +1014,69 @@ export async function handleAdaptiveGateway(page, mode = 'signin') {
   }
 
   // 0. Modern Workday Header "Sign In" Button (utilityButtonSignIn)
-  if (!scan.hasEmailInput && !scan.hasPasswordInput && !scan.hasActiveModal) {
-    const utilityBtn = await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null);
-    if (utilityBtn && await utilityBtn.isVisible().catch(() => false)) {
-      gatewayLog('   🔓 Pre-scan: Clicking Workday header "Sign In" button (utilityButtonSignIn) to open auth modal...');
-      await utilityBtn.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2000).catch(() => {});
+  // NEVER click top-bar utilityButtonSignIn when on /apply or /login or when any in-page auth gateway is present —
+  // Workday is hydrating the in-page auth form, and clicking the header button spawns a duplicate popup login modal on top of it.
+  if (!scan.hasEmailInput && !scan.hasPasswordInput && !scan.hasActiveModal && !scan.isAuthGateway && !scan.hasSignInWithEmailBtn && !scan.hasCreateAccountBtn && !scan.hasSignInUnderCreateAccount) {
+    const isApplyOrLoginPath = /\/apply|\/login|autofill|applyManually/i.test(page.url());
+    if (isApplyOrLoginPath) {
+      try {
+        await page.waitForSelector(
+          'input[data-automation-id="email"]:visible, input[type="password"]:visible, button[data-automation-id="SignInWithEmailButton"]:visible, button[data-automation-id="SignUpWithEmailButton"]:visible, button[data-automation-id="createAccountLink"]:visible',
+          { timeout: 6000 }
+        );
+      } catch {}
+      scan = await prescanGatewayElements(page);
+    }
+    if (!isApplyOrLoginPath && !scan.hasEmailInput && !scan.hasPasswordInput && !scan.hasActiveModal && !scan.isAuthGateway && !scan.hasSignInWithEmailBtn && !scan.hasCreateAccountBtn && !scan.hasSignInUnderCreateAccount) {
+      const utilityBtn = await page.$('button[data-automation-id="utilityButtonSignIn"], a[data-automation-id="utilityButtonSignIn"]').catch(() => null);
+      if (utilityBtn && await utilityBtn.isVisible().catch(() => false)) {
+        gatewayLog('   🔓 Pre-scan: Clicking Workday header "Sign In" button (utilityButtonSignIn) to open auth modal...');
+        await humanAuthPause(page, 400, 800);
+        await humanAuthClick(page, utilityBtn, { postDelayMin: 1000, postDelayMax: 1600 });
+        // Re-scan after opening auth modal so newly rendered Social SSO buttons are detected
+        scan = await prescanGatewayElements(page);
+      }
     }
   }
 
-  // 1. Social SSO Screen with "Sign in with email"
+  // 1. Social SSO Screen with "Sign in with email" / "Sign up with email" (STRICTLY NEVER click Google/Apple/LinkedIn)
   if (scan.hasSignInWithEmailBtn) {
-    gatewayLog('   🔗 Pre-scan: Detected Social SSO gateway — clicking "Sign in with email"...');
-    const ssoBtns = await page.$$([
+    gatewayLog('   🔗 Pre-scan: Detected Social SSO gateway — clicking ONLY Email/Mail option (blocking Google/Apple/LinkedIn)...');
+    const baseSsoSelectors = [
+      'button[data-automation-id="SignUpWithEmailButton"]',
       'button[data-automation-id="SignInWithEmailButton"]',
+      'button:has-text("Sign up with email")',
+      'a:has-text("Sign up with email")',
+      'button:has-text("Sign up with mail")',
+      'a:has-text("Sign up with mail")',
       'button:has-text("Sign in with email")',
       'a:has-text("Sign in with email")',
+      'button:has-text("Sign in with mail")',
+      'a:has-text("Sign in with mail")',
       'button:has-text("Continue with email")',
       'a:has-text("Continue with email")',
-      '[data-automation-id*="email" i]'
-    ].join(', '));
+      'button:has-text("Continue with mail")',
+      'a:has-text("Continue with mail")',
+    ];
+    const modalScope = '[role="dialog"], .modal, [data-automation-id*="modal" i], [data-automation-id*="dialog" i]';
+    const scopedSelectors = scan.hasActiveModal
+      ? baseSsoSelectors.map((s) => `${modalScope} ${s}`)
+      : baseSsoSelectors;
+    let ssoBtns = await page.$$(scopedSelectors.join(', '));
+    if (!ssoBtns.length && scan.hasActiveModal) {
+      ssoBtns = await page.$$(baseSsoSelectors.join(', '));
+    }
     for (const btn of ssoBtns) {
       if (await btn.isVisible().catch(() => false)) {
         if (await isInNavOrHeader(btn)) continue;
-        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
-        await page.waitForTimeout(2000).catch(() => {});
+        const btnLabel = await btn.evaluate((el) => `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-automation-id') || ''}`).catch(() => '');
+        if (/\b(google|apple|linkedin|facebook|microsoft|github)\b/i.test(btnLabel)) continue;
+        await humanAuthPause(page, 350, 700);
+        await humanAuthClick(page, btn, { postDelayMin: 800, postDelayMax: 1400 });
+        await page.waitForSelector(
+          'input[data-automation-id="email"]:visible, input[data-automation-id="emailAddress"]:visible, input[data-automation-id="password"]:visible, input[type="password"]:visible',
+          { timeout: 8000 }
+        ).catch(() => page.waitForTimeout(1500).catch(() => {}));
         break;
       }
     }
@@ -920,8 +1123,103 @@ export async function isSignInFormVisible(page) {
   return !!(pwd && !verifyPwd);
 }
 
+// ─── Guard: NEVER click LinkedIn / Google / Apple / Social SSO buttons ─────
+export async function isForbiddenSocialSsoElement(el) {
+  if (!el) return false;
+  try {
+    const meta = await el.evaluate((node) => [
+      node.textContent || '',
+      node.getAttribute('aria-label') || '',
+      node.getAttribute('data-automation-id') || '',
+      node.getAttribute('id') || '',
+      node.getAttribute('name') || '',
+    ].join(' ')).catch(() => '');
+    const lower = meta.toLowerCase();
+    if (/\bwith\s+e?mail\b/i.test(lower)) return false;
+    return /\b(google|apple|linkedin|facebook|microsoft|github|yahoo|indeed|oauth|social)\b/i.test(lower);
+  } catch {
+    return false;
+  }
+}
+
+// ─── Dismiss popup login modal when an in-page login form also exists ─────────
+export async function dismissAuthPopupIfInPageExists(page) {
+  if (!page || typeof page.evaluate !== 'function') return false;
+  const bothExist = await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+      if (el.closest?.('[hidden], [aria-hidden="true"], [style*="display: none" i], [style*="display:none" i]')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+      return el.offsetParent !== null;
+    };
+    const modalScope = '[role="dialog"], .modal, [data-automation-id*="modal" i], [data-automation-id*="dialog" i]';
+    const authSel = 'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], input[data-automation-id="email"], input[data-automation-id="emailAddress"], button[data-automation-id="signInSubmitButton"], button[data-automation-id="createAccountSubmitButton"], button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="SignUpWithEmailButton"], button[data-automation-id="createAccountLink"], button[data-automation-id="signInLink"]';
+    const modals = Array.from(document.querySelectorAll(modalScope)).filter(isVisible);
+    const hasPopupAuth = modals.some((m) => Array.from(m.querySelectorAll(authSel)).some(isVisible));
+    if (!hasPopupAuth) return false;
+    const allAuth = Array.from(document.querySelectorAll(authSel)).filter(isVisible);
+    const hasInPageAuth = allAuth.some((el) => !el.closest(modalScope));
+    return hasInPageAuth;
+  }).catch(() => false);
+
+  if (!bothExist) return false;
+
+  gatewayLog('   🚫 Two login forms detected (popup + in-page) — closing popup modal to continue with in-page flow...');
+  const closeSelectors = [
+    '[role="dialog"] button[aria-label*="close" i]',
+    '[role="dialog"] button[data-automation-id*="close" i]',
+    '[role="dialog"] [data-automation-id="closeButton"]',
+    '[role="dialog"] button:has-text("Cancel")',
+    '[role="dialog"] button:has-text("Close")',
+    '.modal button[aria-label*="close" i]',
+    '.modal button:has-text("Cancel")',
+    '[data-automation-id*="modal" i] button[aria-label*="close" i]',
+    '[data-automation-id*="modal" i] button:has-text("Cancel")',
+    '[data-automation-id*="dialog" i] button[aria-label*="close" i]',
+  ];
+
+  for (const sel of closeSelectors) {
+    const btns = await page.$$(sel).catch(() => []);
+    for (const btn of btns) {
+      if (await btn.isVisible().catch(() => false)) {
+        await btn.click({ force: true }).catch(() => btn.evaluate((e) => e.click()));
+        await page.waitForTimeout(500).catch(() => {});
+        return true;
+      }
+    }
+  }
+
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(500).catch(() => {});
+  return true;
+}
+
 // ─── Click the gateway "Sign In" link (below Create Account, not nav bar) ───
 export async function clickGatewaySignIn(page) {
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+  // If currently on Social SSO, click ONLY "Sign in with email" / "Sign up with email" first
+  const ssoEmailBtns = await page.$$([
+    'button[data-automation-id="SignInWithEmailButton"]:visible',
+    'button[data-automation-id="SignUpWithEmailButton"]:visible',
+    'button:has-text("Sign in with email"):visible',
+    'a:has-text("Sign in with email"):visible',
+    'button:has-text("Sign in with mail"):visible',
+    'a:has-text("Sign in with mail"):visible',
+    'button:has-text("Sign up with email"):visible',
+    'a:has-text("Sign up with email"):visible',
+    'button:has-text("Sign up with mail"):visible',
+    'a:has-text("Sign up with mail"):visible',
+  ].join(', ')).catch(() => []);
+  for (const ssoBtn of ssoEmailBtns) {
+    if (await isForbiddenSocialSsoElement(ssoBtn)) continue;
+    gatewayLog('   Clicking "Sign in/up with email" (blocking LinkedIn/Google)...');
+    await humanAuthPause(page, 350, 700);
+    await humanAuthClick(page, ssoBtn, { postDelayMin: 800, postDelayMax: 1400 });
+    return true;
+  }
+
   // Try candidates inside modal dialog first, then main document
   const candidates = await page.$$([
     '[role="dialog"] [data-automation-id="signInLink"]',
@@ -936,6 +1234,7 @@ export async function clickGatewaySignIn(page) {
 
   for (const el of candidates) {
     if (!await el.isVisible().catch(() => false)) continue;
+    if (await isForbiddenSocialSsoElement(el)) continue;
     const autoId = await el.getAttribute('data-automation-id').catch(() => '');
     const type = await el.getAttribute('type').catch(() => '');
 
@@ -946,8 +1245,8 @@ export async function clickGatewaySignIn(page) {
     if (await isInNavOrHeader(el)) continue;
 
     gatewayLog('   Clicking gateway "Sign In" link (below Create Account, not nav bar)...');
-    await el.click({ force: true }).catch(() => el.evaluate(e => e.click()));
-    await page.waitForTimeout(1500).catch(() => {});
+    await humanAuthPause(page, 350, 700);
+    await humanAuthClick(page, el, { postDelayMin: 800, postDelayMax: 1400 });
     return true;
   }
 
@@ -956,46 +1255,98 @@ export async function clickGatewaySignIn(page) {
 
 // ─── Click the gateway "Create Account" button/tab (not nav bar) ───────────
 export async function clickGatewayCreateAccount(page) {
-  const verifyPwd = await page.$('input[data-automation-id="verifyPassword"]:visible').catch(() => null);
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+  const verifySelector = [
+    'input[data-automation-id="verifyPassword"]:visible',
+    'input[data-automation-id="confirmPassword"]:visible',
+    'input[name="verifyPassword"]:visible',
+    'input[name="confirmPassword"]:visible',
+    'input[placeholder*="verify" i]:visible',
+  ].join(', ');
+  const verifyPwd = await page.$(verifySelector).catch(() => null);
   if (verifyPwd) {
     gatewayLog('   Create Account form is already visible.');
     return true;
   }
 
-  // If currently on Social SSO, click "Sign in with email" first
-  const ssoBtn = await page.$('button[data-automation-id="SignInWithEmailButton"]:visible, button:has-text("Sign in with email"):visible');
-  if (ssoBtn) {
-    gatewayLog('   Clicking "Sign in with email" before switching to Create Account...');
-    await ssoBtn.click({ force: true }).catch(() => ssoBtn.evaluate(e => e.click()));
-    await page.waitForTimeout(1500).catch(() => {});
+  // If currently on Social SSO, click ONLY "Sign up with email" / "Sign in with email" (never Google/Apple/LinkedIn)
+  const ssoEmailBtns = await page.$$([
+    'button[data-automation-id="SignUpWithEmailButton"]:visible',
+    'button[data-automation-id="SignInWithEmailButton"]:visible',
+    'button:has-text("Sign up with email"):visible',
+    'a:has-text("Sign up with email"):visible',
+    'button:has-text("Sign up with mail"):visible',
+    'a:has-text("Sign up with mail"):visible',
+    'button:has-text("Sign in with email"):visible',
+    'a:has-text("Sign in with email"):visible',
+    'button:has-text("Sign in with mail"):visible',
+    'a:has-text("Sign in with mail"):visible',
+  ].join(', ')).catch(() => []);
+  for (const ssoBtn of ssoEmailBtns) {
+    const lbl = await ssoBtn.evaluate((el) => `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-automation-id') || ''}`).catch(() => '');
+    if (/\b(google|apple|linkedin|facebook|microsoft|github)\b/i.test(lbl)) continue;
+    gatewayLog('   Clicking "Sign up/in with email" before switching to Create Account...');
+    await humanAuthPause(page, 350, 700);
+    await humanAuthClick(page, ssoBtn, { postDelayMin: 800, postDelayMax: 1400 });
+    break;
   }
 
-  const buttons = await page.$$([
-    '[role="dialog"] [data-automation-id="createAccountLink"]',
-    '[role="dialog"] [data-automation-id="createAccountTab"]',
-    '[role="dialog"] button:has-text("Create Account")',
-    '[role="dialog"] a:has-text("Create Account")',
-    '[data-automation-id="createAccountLink"]',
-    '[data-automation-id="createAccountTab"]',
-    'button:has-text("Create Account")',
-    'a:has-text("Create Account")',
-    'a[href*="createAccount" i]',
-    'button[aria-label*="Create Account" i]',
-  ].join(', '));
+  // Query selector groups in strict priority order (avoid DOM-order mismatch on generic text selectors)
+  const selectorGroups = [
+    [
+      '[role="dialog"] [data-automation-id="createAccountLink"]',
+      '[role="dialog"] [data-automation-id="createAccountTab"]',
+      '[role="dialog"] button:has-text("Create Account")',
+      '[role="dialog"] a:has-text("Create Account")',
+    ],
+    [
+      '[data-automation-id="createAccountLink"]',
+      '[data-automation-id="createAccountTab"]',
+    ],
+    [
+      'button:has-text("Create Account")',
+      'a:has-text("Create Account")',
+      '[role="button"]:has-text("Create Account")',
+      'a[href*="createAccount" i]',
+      'button[aria-label*="Create Account" i]',
+    ],
+  ];
 
-  for (const btn of buttons) {
-    if (!await btn.isVisible().catch(() => false)) continue;
-    const autoId = await btn.getAttribute('data-automation-id').catch(() => '');
-    const type = await btn.getAttribute('type').catch(() => '');
+  const isCreateAccountOpened = async () => {
+    try {
+      await page.waitForSelector(verifySelector, { timeout: 2500 });
+      return true;
+    } catch {
+      return Boolean(await page.$(verifySelector).catch(() => null));
+    }
+  };
 
-    if (autoId === 'createAccountSubmitButton' || type === 'submit') continue;
-    if (await isInNavOrHeader(btn)) continue;
+  for (const group of selectorGroups) {
+    const buttons = await page.$$(group.join(', ')).catch(() => []);
+    for (const btn of buttons) {
+      if (!await btn.isVisible().catch(() => false)) continue;
+      const autoId = await btn.getAttribute('data-automation-id').catch(() => '');
+      const type = await btn.getAttribute('type').catch(() => '');
 
-    gatewayLog('   Clicking gateway "Create Account" button (not nav bar)...');
-    await btn.scrollIntoViewIfNeeded().catch(() => {});
-    await btn.click({ force: true }).catch(() => btn.evaluate(e => e.click()));
-    await page.waitForTimeout(1500).catch(() => {});
-    return true;
+      if (autoId === 'createAccountSubmitButton' || type === 'submit') continue;
+      if (await isInNavOrHeader(btn)) continue;
+
+      gatewayLog('   Clicking gateway "Create Account" button (not nav bar)...');
+      await humanAuthPause(page, 400, 800);
+      await humanAuthClick(page, btn, { postDelayMin: 900, postDelayMax: 1500 });
+      if (await isCreateAccountOpened()) {
+        return true;
+      }
+
+      // Fallback: DOM click if pointer click was intercepted by Workday click_filter
+      if (typeof btn.evaluate === 'function') {
+        await btn.evaluate((e) => e.click()).catch(() => {});
+        await humanAuthPause(page, 900, 1400);
+        if (await isCreateAccountOpened()) {
+          return true;
+        }
+      }
+    }
   }
 
   return false;
@@ -1303,46 +1654,53 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         }
       }
 
-      await applyBtn.click({ force: true }).catch(() => applyBtn.evaluate(el => el.click()));
-      await page.waitForTimeout(2000).catch(() => {});
+      await humanAuthClick(page, applyBtn, { postDelayMin: 1200, postDelayMax: 1800 });
 
-      // Always choose "Apply Manually" to ensure all form fields are freshly scanned and populated
-      const manualApplySelectors = [
-        '[data-automation-id="applyManually"]',
-        'a[data-automation-id="applyManually"]',
-        'button[data-automation-id="applyManually"]',
-        'a:has-text("Apply Manually")',
-        'button:has-text("Apply Manually")',
-        'a[href*="applyManually"]',
-        'span:has-text("Apply Manually")',
-        'div:has-text("Apply Manually")',
+      // STRICT POLICY: Always select "Autofill with Resume" / "Apply with Resume" for ALL scanners and submitters.
+      // Never fall back to "Apply Manually".
+      const autofillApplySelectors = [
+        '[data-automation-id="autofillWithResume"]',
+        '[data-automation-id="applyWithResume"]',
+        'a[data-automation-id="autofillWithResume"]',
+        'button[data-automation-id="autofillWithResume"]',
+        'button[data-automation-id*="autofill" i]',
+        'a:has-text("Autofill with Resume")',
+        'button:has-text("Autofill with Resume")',
+        'a:has-text("Apply with Resume")',
+        'button:has-text("Apply with Resume")',
+        'a[href*="autofillWithResume"]',
+        'a[href*="applyWithResume"]',
+        'span:has-text("Autofill with Resume")',
+        'div:has-text("Autofill with Resume")',
+        'span:has-text("Apply with Resume")',
+        'div:has-text("Apply with Resume")',
       ];
 
       let optionClicked = false;
-      console.log(`   Selecting "Apply Manually" for client "${clientAwlId || 'candidate'}"...`);
+      console.log(`   Selecting "Autofill with Resume / Apply with Resume" (strict) for client "${clientAwlId || 'candidate'}"...`);
 
       if (!optionClicked) {
-        console.log('   Waiting for "Apply Manually" popup option...');
+        console.log('   Waiting for "Autofill with Resume" / "Apply with Resume" popup option...');
         for (let attempt = 0; attempt < 12; attempt++) {
-          // If direct transition to auth or wizard occurred without popup
-          if (page.url().includes('/login') || page.url().includes('/apply') || await isWorkdayWizardVisible(page)) {
-            optionClicked = true;
-            break;
-          }
-          for (const sel of manualApplySelectors) {
+          for (const sel of autofillApplySelectors) {
             try {
               const opt = await page.$(sel);
               if (opt && await opt.isVisible().catch(() => false)) {
                 const optText = (await opt.textContent().catch(() => '')).trim();
-                console.log(`   Selecting Workday apply option: "${optText || 'Apply Manually'}"...`);
-                await opt.click({ force: true }).catch(() => opt.evaluate(el => el.click()));
+                console.log(`   Selecting Workday apply option: "${optText || 'Autofill with Resume'}"...`);
+                await humanAuthClick(page, opt, { postDelayMin: 1000, postDelayMax: 1600 });
                 optionClicked = true;
-                await page.waitForTimeout(1500).catch(() => {});
                 break;
               }
             } catch {}
           }
           if (optionClicked) break;
+          // If direct transition to auth, resume-upload gateway, or wizard occurred without popup
+          const curUrl = page.url();
+          if (curUrl.includes('/login') || /autofillWithResume|applyWithResume/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+            optionClicked = true;
+            break;
+          }
           await page.waitForTimeout(600).catch(() => {});
         }
       }

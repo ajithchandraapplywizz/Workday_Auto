@@ -742,6 +742,7 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
     }
 
     deadJob = result?.status === 'job_expired' ||
+      result?.status === 'needs_assessment' ||
       String(result?.reason || '').includes('expired') ||
       String(result?.reason || '').includes('apply_not_found') ||
       String(result?.reason || '').includes('empty_page') ||
@@ -1764,58 +1765,12 @@ export async function runClusterBatchRunner({
         const cluster = clusters[myIndex];
         if (!cluster) break;
 
-        // Prevent duplicate scan if already completed in scanned_jobs
+        // Prevent duplicate scan & NEVER re-insert into job_distributions if already in scanned_jobs
         const checkScanned = await queueDbRequest('scanned_jobs', {
           query: `?job_url=eq.${encodeURIComponent(cluster.jobUrl)}&select=id,scan_status,screenshot_path&limit=1`,
         }).catch(() => null);
         if (checkScanned?.[0]?.scan_status === 'completed') {
-          console.log(`⚡ [${workerId}] Link "${cluster.jobUrl}" is already completed in scanned_jobs (ID: ${checkScanned[0].id}). Distributing to all cluster candidates...`);
-          try {
-            const fullScanned = await queueDbRequest('scanned_jobs', {
-              query: `?id=eq.${checkScanned[0].id}&select=id,applywizz_id,job_id,job_url,company,role_title,scraped_questions,resolved_answers,screenshot_path&limit=1`,
-            }).catch(() => null);
-            const sjRecord = fullScanned?.[0] || checkScanned[0];
-
-            const { recordJobDistributions } = await import('./supabaseClient.mjs');
-            const allCandidateAwlIds = Array.from(new Set([
-              ...(cluster.allTasks || []).flatMap((t) => parseCandidateAwlIds(t.applywizz_id || t.client_ids)),
-              ...(cluster.tasks || []).flatMap((t) => parseCandidateAwlIds(t.applywizz_id || t.client_ids)),
-            ])).filter(Boolean);
-
-            if (allCandidateAwlIds.length > 0) {
-              const clientRows = allCandidateAwlIds.map((awl) => ({
-                applywizzId: awl,
-                jobId: sjRecord.job_id || cluster.reqId || null,
-                jobUrl: cluster.jobUrl,
-                company: sjRecord.company || cluster.company,
-                roleTitle: sjRecord.role_title || cluster.role,
-                resolvedAnswers: sjRecord.resolved_answers || [],
-                unansweredQuestions: [],
-                unansweredCount: 0,
-                isFullyAnswered: true,
-                screenshotUrl: null,
-                status: 'ready_for_review',
-              }));
-
-              await recordJobDistributions({
-                scannedJobId: sjRecord.id,
-                leadApplywizzId: sjRecord.applywizz_id || allCandidateAwlIds[0],
-                jobId: sjRecord.job_id || cluster.reqId || null,
-                jobUrl: cluster.jobUrl,
-                company: sjRecord.company || cluster.company,
-                roleTitle: sjRecord.role_title || cluster.role,
-                scrapedQuestions: sjRecord.scraped_questions || [],
-                resolvedAnswers: sjRecord.resolved_answers || [],
-                screenshotUrl: null,
-                status: 'ready_for_review',
-                clients: clientRows,
-              }).catch((e) => console.warn(`⚠️ [${workerId}] recordJobDistributions error for pre-scanned link:`, e?.message));
-
-              console.log(`✅ [${workerId}] Distributed ${clientRows.length} candidate(s) directly into job_distributions (ready_for_review) for "${cluster.company}".`);
-            }
-          } catch (preDistErr) {
-            console.warn(`⚠️ [${workerId}] Non-critical: pre-scanned distribution error:`, preDistErr?.message);
-          }
+          console.log(`⏭️ [${workerId}] Link "${cluster.jobUrl}" is already in scanned_jobs (ID: ${checkScanned[0].id}) — marking batch_job_queue as "already_scanned" and NOT re-inserting into job_distributions.`);
 
           const urlsToClaim = Array.from(cluster.rawUrls?.size ? cluster.rawUrls : [cluster.jobUrl]);
           for (const u of urlsToClaim) {
@@ -1929,7 +1884,7 @@ export async function runClusterBatchRunner({
             }
             try {
               const { cleanupOrphanChromeProcesses } = await import('./browserLifecycle.mjs');
-              cleanupOrphanChromeProcesses({ ignoreSlots: true });
+              cleanupOrphanChromeProcesses();
             } catch {}
             await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 500)));
             continue;

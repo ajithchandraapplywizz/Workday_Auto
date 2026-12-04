@@ -26,6 +26,7 @@ import { pickNearestSelectOption, resolveUnknownWithLlm, isPersonalIdentityQuest
 import { pickCompensationFromOptions, compensationInputValue } from './compensationPick.mjs';
 import { getWorkdayTenant } from './discovery.mjs';
 import { peekClientAnswer, resolveClientAnswer, lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
+import { formatToMMDDYYYY } from './fillHandlers.mjs';
 import { resolveDynamicAnswer } from './questionEngine/index.mjs';
 import { isSignatureOrFullNameQuestion, isTodaysDateField, pickShiftOption } from './questionEngine/intents.mjs';
 import {
@@ -598,7 +599,7 @@ function peekEeoAnswer(norm, profile) {
   ) {
     return profile?.eeo?.race || null;
   }
-  if (/^veteran'?s?\s*status$|protected veteran categories|please select the veteran status which most accurately|^veteran$/i.test(norm)) {
+  if (/^veteran'?s?\s*status$|protected veteran categories|please select the veteran status which most accurately|veteran\s*status\s*data|i\s*am\s*not\s*a\s*(?:protected\s*)?veteran|^veteran$/i.test(norm)) {
     return profile?.eeo?.veteran_status || null;
   }
   return null;
@@ -662,10 +663,12 @@ function buildSelectOneOptionCandidates(answer, labelText = '') {
   }
   if (/race/i.test(labelText) && !/hispanic|latino/i.test(labelText)) {
     opts.push(
-      'Asian',
+      'Asian - Indian',
+      'Asian Indian',
       'Asian (United States of America)',
       'Asian, not Hispanic or Latino (United States of America)',
       'Asian (Not Hispanic or Latino)',
+      'Asian',
     );
   }
   if (/hispanic|latino/i.test(labelText)) {
@@ -934,7 +937,12 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
   const matchedRaceSignals = raceSignals.filter((sig) => lowerOpts.some((o) => o.includes(sig)));
   if (matchedRaceSignals.length >= 2) {
     const userRace = String(profile?.eeo?.race || profile?.race || profile?._race || preferredAnswer || 'Asian').trim().toLowerCase();
-    // Default strictly to Asian for all race questions as required
+    // Default strictly to Asian - Indian (or generic Asian, never another Asian sub-ethnicity like Bangladeshi)
+    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
+    const asianIndianOpt = findOpt(/\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b|\bsouth\s*asian.*indian/i);
+    if (asianIndianOpt) return asianIndianOpt;
+    const genericAsianOpt = cleanOpts.find((o) => /\basian\b/i.test(o) && !nonIndianAsianSub.test(o));
+    if (genericAsianOpt) return genericAsianOpt;
     const asianOpt = findOpt(/^asian\b|asian/i);
     if (asianOpt) return asianOpt;
     if (/white/i.test(userRace)) {
@@ -963,11 +971,11 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
   // 4. VETERAN STATUS CLASSIFICATION
   const hasVeteran = lowerOpts.some((o) => /veteran|protected veteran/i.test(o));
   if (hasVeteran) {
-    const userVet = String(profile?.eeo?.veteran || profile?.veteran_status || profile?._veteran || preferredAnswer || '').trim().toLowerCase();
-    if (/i am a (protected )?veteran|^yes\b/i.test(userVet)) {
+    const userVet = String(profile?.eeo?.veteran_status || profile?.eeo?.veteran || profile?.veteran_status || profile?._veteran || preferredAnswer || '').trim().toLowerCase();
+    if (/\bi am a (protected )?veteran\b|^yes\b/i.test(userVet) && !/\bnot\b/i.test(userVet)) {
       return findOpt(/identify as one or more|i am a protected veteran|yes/i) || 'Yes';
     }
-    return findOpt(/not a protected veteran|not a veteran|i am not/i) || findOpt(/^no\b/i) || 'I am not a veteran';
+    return findOpt(/not a protected veteran|not a veteran|i am not a veteran|i am not/i) || findOpt(/^no\b/i) || findOpt(/prefer not to/i) || 'I am not a veteran';
   }
 
   // 5. DISABILITY STATUS CLASSIFICATION
@@ -1364,9 +1372,25 @@ export async function fillWorkdaySelectOneDropdown(page, labelText, answer, { se
     }
   }
 
-  // Mandatory Dropdown Guarantee: Never leave a required dropdown as "Select One"
-  if (!picked) {
-    const isMandatory = await fieldBox.evaluate((el) => {
+  // Compliance/Residency Guard: Never guess Residence Status / Right to Work / EEO if missing from profile
+  // (Except in Stage 1 Scanning bypass mode, where we must pick any valid option to scrape all pages through Review & Submit)
+  const isScanBypassMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const isResidencyCompliance = /residence\s*status|right\s*to\s*work|immigration\s*status|work\s*permit/i.test(combinedContext || labelText);
+  if (!picked && isResidencyCompliance && !String(answer || '').trim() && !isScanBypassMode) {
+    console.log(`    🛑 [Compliance Guard] Missing residency/compliance answer for "${labelText.slice(0, 50)}" — flagging for review instead of guessing.`);
+    if (profile) {
+      profile._manualReview = profile._manualReview || [];
+      profile._manualReview.push({ label: labelText, reason: 'Missing residency/compliance answer in candidate profile' });
+      profile._requiresReview = true;
+    }
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+
+  // Mandatory Dropdown Guarantee: Never leave a required non-compliance dropdown as "Select One"
+  // (In Stage 1 Scanning bypass mode, ALWAYS pick a valid option to scrape all pages through Review & Submit)
+  if (!picked && (!isResidencyCompliance || isScanBypassMode)) {
+    const isMandatory = isScanBypassMode || await fieldBox.evaluate((el) => {
       return el.getAttribute('aria-required') === 'true'
         || Boolean(el.querySelector('[aria-required="true"], abbr[title*="required" i], [data-automation-id*="required"]'))
         || /\*/.test(el.querySelector('label, legend, [data-automation-id*="label"]')?.textContent || '');
@@ -1377,6 +1401,26 @@ export async function fillWorkdaySelectOneDropdown(page, labelText, answer, { se
       if (fallbackText) {
         console.log(`    💡 [smartDropdown] Mandatory dropdown fallback picked first option: "${labelText.slice(0, 45)}..." → "${fallbackText}"`);
         picked = true;
+      }
+    }
+  }
+
+  // Hierarchical / Cascading Submenu Drill-Down: if popup is still open after clicking a parent option, resolve child leaf
+  if (picked) {
+    await page.waitForTimeout(250).catch(() => {});
+    const subOpts = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('[data-automation-id="promptLeafNode"], [data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+      return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+    }).catch(() => []);
+    if (subOpts.length > 0) {
+      const leafCandidate = resolveAnswerFromLiveOptions({
+        liveOptions: subOpts,
+        labelText: combinedContext || labelText,
+        profile,
+        preferredAnswer: answer,
+      }) || (!isResidencyCompliance ? subOpts[0] : null);
+      if (leafCandidate) {
+        await pickWorkdayPromptOption(page, leafCandidate, combinedContext || labelText).catch(() => {});
       }
     }
   }
@@ -1530,6 +1574,11 @@ export async function fillAllWorkdaySelectOneDropdowns(page, profile, stepName =
 
     if (!stillSelectOne) break;
     console.log(`  ↻ ${stepTag}: conditional dropdown(s) appeared — one more pass`);
+  }
+
+  if (profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint) {
+    const swept = await sweepAndFillAllRemainingDropdowns(page, profile, stepName).catch(() => 0);
+    totalFilled += swept;
   }
 
   if (totalFilled > 0) {
@@ -2064,7 +2113,28 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
       }
     }
 
-    // Mandatory Checkbox Group Guarantee: If mandatory, never leave empty — select closest agreement / neutral / first option
+    // Tier 4 LLM resolution for unmatched multi-checkbox groups (non-compliance)
+    if (!desired.length && groupOptions.length > 0 && !/race|ethnicity|gender|veteran|disability|residence\s*status|visa|right\s*to\s*work/i.test(label)) {
+      const aiPick = await pickNearestSelectOption({
+        question: `[checkbox-group] ${label}`,
+        options: groupOptions,
+        preferred: answer || '',
+        profile,
+        company: profile?._company,
+      }).catch(() => null);
+      if (aiPick) {
+        console.log(`    🤖 [checkboxGroup] Tier 4 Claude resolved: "${String(label).slice(0, 45)}..." → "${aiPick}"`);
+        desired = [aiPick];
+        const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+        if (awlId) {
+          import('./supabaseClient.mjs').then(({ recordNovelQABankAnswer }) =>
+            recordNovelQABankAnswer({ applywizzId: awlId, question: label, answer: aiPick, fieldType: 'checkbox-group', source: 'llm' }).catch(() => {})
+          ).catch(() => {});
+        }
+      }
+    }
+
+    // Mandatory Checkbox Group Guarantee: Prefer "None of the above" / neutral / agreement before ever touching first option
     if (!desired.length && groupOptions.length > 0) {
       const isMandatory = await fieldBox.evaluate((el) => {
         return el.getAttribute('aria-required') === 'true'
@@ -2074,8 +2144,8 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
 
       if (isMandatory) {
         const fallbackOpt = (workTypeGroup ? groupOptions.find((o) => /full[-\s]?time/i.test(o)) : null)
+          || groupOptions.find((o) => /^(none\s+of\s+the\s+above|none|not\s+applicable|n\/?a|i\s+choose\s+not|decline|prefer\s+not\s+to\s+say|i\s+do\s+not\s+wish|not\s+declared)\b/i.test(o))
           || groupOptions.find((o) => /^(i\s+consent|consent|i\s+agree|i\s+acknowledge|i\s+accept|agree|accept|acknowledge)\b/i.test(o))
-          || groupOptions.find((o) => /^(none\s+of\s+the\s+above|not\s+applicable|n\/?a|i\s+choose\s+not|decline|prefer\s+not\s+to\s+say|i\s+do\s+not\s+wish|not\s+declared)\b/i.test(o))
           || groupOptions[0];
         if (fallbackOpt) {
           console.log(`    💡 [checkboxGroup] Mandatory group fallback: "${String(label).slice(0, 45)}..." → "${fallbackOpt}"`);
@@ -2695,7 +2765,7 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
     });
 
     if (dynamicDateAction) {
-      const spinButtons = fieldBox.locator('input[role="spinbutton"]');
+      const spinButtons = fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]');
       const spinButtonCount = await spinButtons.count();
       const dateInput = spinButtonCount >= 3
         ? spinButtons.first()
@@ -2707,20 +2777,40 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
       const nativeValue = getTodayISODate(dynamicDateAction.timeZone);
       const fillValue = await dateInput.evaluate((el) => el.type || 'text').catch(() => 'text');
       const targetValue = fillValue === 'date' ? nativeValue : valueToFill;
+      const fillSpinSegment = async (segLoc, digits) => {
+        const wanted = String(digits);
+        await segLoc.click({ force: true }).catch(() => {});
+        await segLoc.press('Control+A').catch(() => {});
+        await segLoc.press('Backspace').catch(() => {});
+        await segLoc.fill(wanted).catch(() => {});
+        let cur = await segLoc.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+        if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+        await segLoc.click({ force: true }).catch(() => {});
+        await segLoc.press('Control+A').catch(() => {});
+        await segLoc.press('Backspace').catch(() => {});
+        await segLoc.pressSequentially(wanted, { delay: 15 }).catch(() => {});
+        cur = await segLoc.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+        if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+        await segLoc.evaluate((el, v) => {
+          el.focus?.();
+          try { el.value = v; } catch {}
+          try { el.setAttribute('aria-valuenow', String(Number(v))); } catch {}
+          if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') el.textContent = v;
+          el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, wanted).catch(() => {});
+        return true;
+      };
+
       if (spinButtonCount >= 3) {
         const [, month, day, year] = valueToFill.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
-        const mm = String(Number(month));
-        const dd = String(Number(day));
+        const mm = String(month).padStart(2, '0');
+        const dd = String(day).padStart(2, '0');
         const yyyy = String(year);
-        await spinButtons.nth(0).click().catch(() => {});
-        await spinButtons.nth(0).fill(mm).catch(() => {});
-        await spinButtons.nth(0).dispatchEvent('change').catch(() => {});
-        await spinButtons.nth(1).click().catch(() => {});
-        await spinButtons.nth(1).fill(dd).catch(() => {});
-        await spinButtons.nth(1).dispatchEvent('change').catch(() => {});
-        await spinButtons.nth(2).click().catch(() => {});
-        await spinButtons.nth(2).fill(yyyy).catch(() => {});
-        await spinButtons.nth(2).dispatchEvent('change').catch(() => {});
+        await fillSpinSegment(spinButtons.nth(0), mm);
+        await fillSpinSegment(spinButtons.nth(1), dd);
+        await fillSpinSegment(spinButtons.nth(2), yyyy);
         await spinButtons.nth(2).press('Tab').catch(() => {});
         await spinButtons.nth(2).dispatchEvent('blur').catch(() => {});
       } else if (fillValue === 'date') {
@@ -2784,16 +2874,71 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
     ) {
       ok = await fillDropdownInFieldBox(page, fieldBox, label, answer, profile, fieldMetadata);
     } else if (
-      /date\s*of\s*birth|\bdob\b|birth\s*date|birthday/i.test(label)
+      /date\s*of\s*birth|\bdob\b|birth\s*date|birthday|earliest.*start|available.*start|start\s*date/i.test(label)
       || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(answer).trim())
       || /date/i.test(fieldType)
+      || (await fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]').count().catch(() => 0)) >= 2
     ) {
-      const formattedDate = formatToMMDDYYYY(answer);
-      const spinButtons = fieldBox.locator('input[role="spinbutton"], input[data-automation-id*="dateSection"]');
+      let formattedDate = formatToMMDDYYYY(answer);
+      const spinButtons = fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]');
       const spinCount = await spinButtons.count().catch(() => 0);
+
+      // In Stage 3 submission, NEVER fabricate a fake start date if DB/CRM had no real date.
+      // Only convert explicit relative phrases ("Immediately", "2 weeks") or allow scan-bypass placeholder in Stage 1.
+      if (!formattedDate && (spinCount >= 2 || /earliest.*start|available.*start|start\s*date|date/i.test(label))) {
+        const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+        const ansLow = String(answer || '').toLowerCase();
+        let offsetDays = null;
+        if (/2\s*weeks?|two\s*weeks?|14\s*days?/i.test(ansLow)) offsetDays = 14;
+        else if (/1\s*week|one\s*week|7\s*days?/i.test(ansLow)) offsetDays = 7;
+        else if (/1\s*month|one\s*month|30\s*days?/i.test(ansLow)) offsetDays = 30;
+        else if (/immediat|asap|right\s*away|now|today/i.test(ansLow)) offsetDays = 7;
+        else if (isScanBypass) offsetDays = 14;
+
+        if (offsetDays !== null) {
+          const dt = new Date(Date.now() + offsetDays * 86400000);
+          const mm = String(dt.getMonth() + 1).padStart(2, '0');
+          const dd = String(dt.getDate()).padStart(2, '0');
+          const yyyy = String(dt.getFullYear());
+          formattedDate = `${mm}/${dd}/${yyyy}`;
+        } else if (profile && typeof profile === 'object') {
+          profile._requiresReview = true;
+        }
+      }
+
       let spinsFilled = 0;
       if (spinCount >= 2 && formattedDate) {
         const [month, day, year] = formattedDate.split('/');
+        const fillSpin = async (sp, digits) => {
+          const wanted = String(digits);
+          await sp.scrollIntoViewIfNeeded().catch(() => {});
+          await sp.click({ force: true }).catch(() => {});
+          await sp.press('Control+A').catch(() => {});
+          await sp.press('Backspace').catch(() => {});
+          await sp.fill(wanted).catch(() => {});
+          let cur = await sp.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+          if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+          await sp.click({ force: true }).catch(() => {});
+          await sp.press('Control+A').catch(() => {});
+          await sp.press('Backspace').catch(() => {});
+          await sp.pressSequentially(wanted, { delay: 15 }).catch(() => {});
+          cur = await sp.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+          if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+          await sp.evaluate((el, v) => {
+            el.focus?.();
+            try { el.value = v; } catch {}
+            try { el.setAttribute('aria-valuenow', String(Number(v))); } catch {}
+            if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') el.textContent = v;
+            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, wanted).catch(() => {});
+          return true;
+        };
+
+        let monthSpin = null;
+        let daySpin = null;
+        let yearSpin = null;
         for (let i = 0; i < spinCount; i++) {
           const sp = spinButtons.nth(i);
           const hint = (
@@ -2801,22 +2946,23 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
             (await sp.getAttribute('data-automation-id') || '') + ' ' +
             (await sp.getAttribute('placeholder') || '')
           ).toLowerCase();
-          if (/month|\bmm\b|datesectionmonth/i.test(hint)) {
-            await sp.fill(String(Number(month))).catch(() => {});
-            spinsFilled++;
-          } else if (/day|\bdd\b|datesectionday/i.test(hint)) {
-            await sp.fill(String(Number(day))).catch(() => {});
-            spinsFilled++;
-          } else if (/year|yyyy|datesectionyear/i.test(hint)) {
-            await sp.fill(year).catch(() => {});
-            spinsFilled++;
-          }
+          if (/month|\bmm\b|datesectionmonth/i.test(hint)) monthSpin = sp;
+          else if (/day|\bdd\b|datesectionday/i.test(hint)) daySpin = sp;
+          else if (/year|yyyy|datesectionyear/i.test(hint)) yearSpin = sp;
         }
+        if (!monthSpin && spinCount >= 3) monthSpin = spinButtons.nth(0);
+        if (!daySpin && spinCount >= 3) daySpin = spinButtons.nth(1);
+        if (!yearSpin && spinCount >= 3) yearSpin = spinButtons.nth(2);
+
+        if (monthSpin) { await fillSpin(monthSpin, String(month).padStart(2, '0')); await monthSpin.press('Tab').catch(() => {}); spinsFilled++; }
+        if (daySpin) { await fillSpin(daySpin, String(day).padStart(2, '0')); await daySpin.press('Tab').catch(() => {}); spinsFilled++; }
+        if (yearSpin) { await fillSpin(yearSpin, year); await yearSpin.press('Tab').catch(() => {}); await yearSpin.dispatchEvent('blur').catch(() => {}); spinsFilled++; }
+
         if (spinsFilled >= 2) {
           ok = true;
         }
       }
-      if (!ok) {
+      if (!ok && spinCount < 2) {
         const input = fieldBox.locator('input[type="date"], input[type="text"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])').first();
         if (await input.isVisible({ timeout: 600 }).catch(() => false)) {
           await input.scrollIntoViewIfNeeded().catch(() => {});
@@ -2828,9 +2974,32 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
         }
       }
     } else if (/^(text|textarea|number|input|tel|email)$/i.test(fieldType) || !fieldType) {
-      const fillValue = isSalaryQuestion(questionLabel)
+      let fillValue = isSalaryQuestion(questionLabel)
         ? (compensationInputValue(profile, questionLabel) || answer)
         : answer;
+      const hasVisibleTextarea = await fieldBox.locator('textarea').first().isVisible({ timeout: 300 }).catch(() => false);
+      if ((!fillValue || !String(fillValue).trim()) && (fieldType === 'textarea' || hasVisibleTextarea) && !/race|ethnicity|gender|veteran|disability|residence\s*status|visa/i.test(questionLabel)) {
+        try {
+          const { askClaudeText } = await import('./claudeLlm.mjs');
+          const p = profile?.personal || {};
+          const exp = profile?.experience || {};
+          const aiText = await askClaudeText(
+            `Answer this Workday job application textarea concisely (1-3 sentences) using only candidate facts.\n` +
+            `Question: "${questionLabel}"\n` +
+            `Candidate: ${p.first_name || ''} ${p.last_name || ''}, ${exp.current_title || 'Engineer'} at ${exp.current_company || ''}. ` +
+            `Skills: ${(Array.isArray(profile?.skills) ? profile.skills.slice(0, 12).join(', ') : '')}.`
+          );
+          if (aiText && aiText.trim().length > 0 && aiText.trim().length <= 500) {
+            fillValue = aiText.trim();
+            const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+            if (awlId) {
+              import('./supabaseClient.mjs').then(({ recordNovelQABankAnswer }) =>
+                recordNovelQABankAnswer({ applywizzId: awlId, question: questionLabel, answer: fillValue, fieldType: 'textarea', source: 'llm' }).catch(() => {})
+              ).catch(() => {});
+            }
+          }
+        } catch {}
+      }
       const candidates = [
         fieldBox.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]'),
         fieldBox.locator('input[type="tel"]:not([id*="country" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i])'),
@@ -4350,9 +4519,14 @@ export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
     let asianSelected = false;
     let unselectedCount = 0;
 
+    const hasIndianSubOption = raceBoxes.some((cb) => /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(getLabel(cb)));
+    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
+
     for (const cb of raceBoxes) {
       const label = getLabel(cb);
-      const isAsian = /asian/i.test(label) && !/non-asian/i.test(label);
+      const isAsian = hasIndianSubOption
+        ? /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(label)
+        : (/asian/i.test(label) && !/non-asian/i.test(label) && !nonIndianAsianSub.test(label));
 
       if (isAsian) {
         if (!cb.checked) {

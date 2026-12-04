@@ -29,7 +29,7 @@ function prepareLaunchOptions(baseOptions = {}) {
     ? Boolean(baseOptions.headless)
     : (process.env.NODE_ENV === 'production' || process.env.RAILWAY_ENVIRONMENT ? true : (process.env.HEADLESS !== 'false'));
 
-  const defaultContainerArgs = [
+  const defaultContainerArgs = isHeadless ? [
     '--no-sandbox',
     '--disable-setuid-sandbox',
     '--disable-dev-shm-usage',
@@ -63,6 +63,11 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--disable-threaded-animation',             // Disable threaded animation to reduce OS thread count
     '--disable-threaded-scrolling',             // Disable threaded scrolling to reduce OS thread count
     '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,GlobalMediaControls', // Strip external service daemons
+  ] : [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-infobars',
+    '--window-size=1280,900',
   ];
 
   const incomingArgs = Array.isArray(baseOptions.args) ? baseOptions.args : [];
@@ -144,7 +149,12 @@ function createResilientLauncher(extraLauncher = null) {
     }
 
     const prepared = prepareLaunchOptions(baseOptions);
-    const preferredChannel = process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || baseOptions.channel || 'chromium';
+    if (!prepared.headless && !process.env.PLAYWRIGHT_CHROMIUM_CHANNEL && prepared.channel === 'chromium') {
+      delete prepared.channel;
+    }
+    const preferredChannel = prepared.headless
+      ? (process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || baseOptions.channel || 'chromium')
+      : (process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || (baseOptions.channel && baseOptions.channel !== 'chromium' ? baseOptions.channel : undefined));
 
     const isSpawnResourceError = (err) => /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|ENOMEM/i.test(err?.message || '');
 

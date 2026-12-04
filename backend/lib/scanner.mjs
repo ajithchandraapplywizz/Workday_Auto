@@ -20,6 +20,7 @@ import { discoverApplicationForm, detectATS, isWorkdayWizardVisible, isWorkdayJo
 import { handleWorkday } from './workday.mjs';
 import { normalizeLabel } from './qaStore.mjs';
 import { registerActiveBrowser, unregisterActiveBrowser, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { normalizeWorkdayLocaleUrl } from './applicationHistory.mjs';
 
 // ─── Submit button patterns ────────────────────────────────────────────────
 const SUBMIT_PATTERNS = [
@@ -453,9 +454,11 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
   const page = existingPage || await context.newPage();
 
   try {
+    // Sanitize foreign Workday locale prefixes (/es/, /fr/, /de/, etc.) to /en-US/ before navigation
+    const sanitizedUrl = typeof url === 'string' ? normalizeWorkdayLocaleUrl(url) : url;
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.goto(sanitizedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       // Patiently wait for loading spinner / progress bar / skeleton to detach
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
@@ -559,6 +562,12 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
       };
     }
     if (foundForm) formUrl = typeof foundForm === 'string' ? foundForm : page.url();
+
+    // If "Autofill with Resume" landed on the resume-upload gateway before Step 1, upload & continue
+    try {
+      const { handleAutofillWithResumeUpload } = await import('./engine.mjs');
+      await handleAutofillWithResumeUpload(page, profile || {});
+    } catch {}
 
     // Step 2: Authenticate if Workday
     if (ats === 'workday') {

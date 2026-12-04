@@ -168,6 +168,8 @@ if (TEST_MODE) {
 console.log(`[DAEMON] Service Instance: "${SERVICE_NAME}" | Role: "${SERVICE_ROLE.toUpperCase()}" on PORT ${PORT} (main = 0 workers, scanner = scan only, submitter = submit only, all = combined).`);
 
 let isPoolRunning = false;
+let lastDirectScanWebhookAt = 0;
+let lastDirectSubmitWebhookAt = 0;
 let isPoolPaused = false;
 let isScanLoopExecuting = false;
 let isSubmitLoopExecuting = false;
@@ -214,96 +216,42 @@ function isNoisyLog(text) {
   const trimmed = text.trim();
   if (!trimmed) return true;
 
-  // 1. Mandatory candidate step & lifecycle logs:
-  // e.g. [AWL-6307] Scanning: MY INFORMATION
-  // e.g. [AWL-6307] Submitting: MY INFORMATION
-  // e.g. [AWL-6307] scanned_completed | Status: ready_for_review
-  // e.g. [AWL-6307] submission_completed | Screenshot: ...
-  // e.g. [AWL-6307] already_applied | Screenshot: ...
-  if (/^\[AWL-[A-Za-z0-9_-]+\]/i.test(trimmed)) {
-    return false;
+  for (const pat of NOISE_PATTERNS) {
+    if (pat.test(trimmed)) return true;
   }
 
-  // 2. 10-Submission Milestone Report, Table Rows, Summaries & Batch Proof Screenshots:
-  if (
-    /MILESTONE REPORT/i.test(trimmed) ||
-    /STATS SUMMARY/i.test(trimmed) ||
-    /PROOF SCREENSHOTS/i.test(trimmed) ||
-    /Batch Items Processed/i.test(trimmed) ||
-    /Batch Success Rate/i.test(trimmed) ||
-    /^#\s*\|\s*Candidate\s*\|\s*Company/i.test(trimmed) ||
-    /^\d+\s*\|\s*AWL-[A-Za-z0-9_-]+/i.test(trimmed) ||
-    /^\[#\d+\]\s*[✅❌ℹ️]/i.test(trimmed)
-  ) {
-    return false;
+  // Suppress micro-step field noise while keeping all worker, stage, auth, and submission logs
+  if (/(Field \d|disarmed|unfilled|still empty|waiting for selector)/i.test(trimmed)) {
+    return true;
   }
 
-  // 3. Candidate submission results and dispatcher announcements:
-  // e.g. ✅ [SUBMISSION RESULT] AWL-ID: AWL-1568 | Status: SUBMITTED | ...
-  // e.g. 📋 [SUBMITTER DISPATCH] AWL-ID: AWL-1568 | Status: SUBMITTED | ...
-  // e.g. 🚀 [SUBMISSION WORKER] submitting_worker_1 atomically claimed task ...
-  // e.g. ⚡ [submitting_worker_1] Completed application & saved proof screenshot ...
-  if (/(\[SUBMISSION RESULT\]|\[SUBMITTER DISPATCH\]|\[SUBMISSION WORKER\]|\[.*-WORKER DISPATCHER\])/i.test(trimmed)) {
-    return false;
-  }
-  if (/^⚡\s*\[(submitting_worker|scanning_worker|resolving_worker)/i.test(trimmed)) {
-    return false;
-  }
-  if (/^📋\s*\[SUBMITTER/i.test(trimmed)) {
-    return false;
-  }
-
-  // 4. Essential high-level setup and phase milestones (cluster assignment, clean links, auth):
-  if (/^(\[SCANNER\]\s*\[.*\]\s*Assigned cluster|📋\s*Found\s*\d+\s*clean|🔍\s*\[PHASE|\[Zoho\]|🔒\s*\[STRICT AUTH GUARD\]|ℹ️\s*Rollover:)/i.test(trimmed)) {
-    return false;
-  }
-
-  // 5. Essential high-level daemon signals, service role startup, stop requests, & milestone status:
-  if (/^\[DAEMON\]\s*(Active Service Role|PORT|⚠️\s*TEST MODE)/i.test(trimmed)) {
-    return false;
-  }
-  if (/^[🛑✅❌⚠️ℹ️🚀⚡]\s*\[(DAEMON|SCANNER|SUBMITTER|STAGE|SUBMISSION)/i.test(trimmed)) {
-    if (/(Field \d|disarmed|unfilled|still empty|waiting for selector|Attempt \d)/i.test(trimmed)) {
-      return true;
-    }
-    return false;
-  }
-  if (/^\[DAEMON.*TRIGGER\]/i.test(trimmed)) {
-    return false;
-  }
-  if (/^\[(SCANNER|SUBMITTER|DAEMON|MAIN APP|SUBMISSION WORKER)\]/i.test(trimmed)) {
-    if (/(Field \d|disarmed|unfilled|still empty|waiting for selector|Attempt \d)/i.test(trimmed)) return true;
-    return false;
-  }
-  if (/^\[DAEMON HEARTBEAT\]/i.test(trimmed)) {
-    return false;
-  }
-  if (/^\[INCOMING HTTP\]/i.test(trimmed)) {
-    return false;
-  }
-
-  // 6. Suppress all other micro-step logs, DOM operations, ASCII banners, and dumps:
-  return true;
+  return false;
 }
 
 function routeLogEntry(level, args) {
   try {
     const text = args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ');
-    const isSubmitRelated = (
+    const isSubmitRelated = SERVICE_ROLE !== 'scanner' && (
       SERVICE_ROLE === 'submitter' ||
-      text.includes('SUBMISSION') ||
-      text.includes('SUBMIT') ||
-      text.includes('Submit') ||
-      text.includes('submitting') ||
-      text.includes('already_applied') ||
-      text.includes('MILESTONE REPORT') ||
-      text.includes('STATS SUMMARY') ||
-      text.includes('10-SUBMISSION') ||
-      text.includes('Proof Screenshot')
+      /\bsubmitting_worker_\d+|\bSTAGE 3\b|\[SUBMITTER|\[SUBMISSION|SUBMISSION RESULT|SUBMITTER DISPATCH|Submitting:|submission_completed|already_applied|10-SUBMISSION|Proof Screenshot/i.test(text)
     );
     const cluster = isSubmitRelated ? 'Submit' : (currentStage === 'resolving' ? 'Resolve' : 'Scan');
+    const workerMatch = text.match(/\b((?:scanning|submitting|resolving)_worker_(\d+))\b/i);
+    const workerId = workerMatch ? workerMatch[1].toLowerCase() : null;
+    const workerNum = workerMatch ? Number(workerMatch[2]) : null;
+    const effectiveServiceName = SERVICE_ROLE === 'all'
+      ? (isSubmitRelated ? (workerNum && workerNum >= 3 ? 'Submitting_2' : 'Submitting_1') : (workerNum && workerNum >= 3 ? 'Scanner_Resolver_2' : 'Scanner_Resolver_1'))
+      : SERVICE_NAME;
 
-    const entry = { ts: new Date().toISOString(), message: text, level, cluster, service_name: SERVICE_NAME };
+    const entry = {
+      ts: new Date().toISOString(),
+      message: text,
+      level,
+      cluster,
+      service_name: effectiveServiceName,
+      worker_id: workerId,
+      worker_num: workerNum,
+    };
 
     daemonLogs.push(entry);
     if (daemonLogs.length > 500) daemonLogs.shift();
@@ -893,7 +841,31 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
     moveReadyTasksToQueued,
     syncJobDistributionsToSubmissionTasks,
     print10SubmissionMilestoneReport,
+    getRemainingReadyForReviewCount,
   } = await import('../lib/submissionWorkerPool.mjs');
+
+  if (!isStreaming) {
+    const readyCount = await getRemainingReadyForReviewCount().catch(() => 0);
+    if (readyCount === 0) {
+      console.log('ℹ️ [DAEMON] No jobs with status="ready_for_review" in job_distributions — Stage 3 Submissions standing by idle.');
+      submitStatus = 'off';
+      isSubmitLoopExecuting = false;
+      isPoolRunning = false;
+      currentStage = scanStatus === 'running' ? 'scanning' : 'idle';
+      currentMode = scanStatus === 'running' ? 'scanning' : 'idle';
+      await updateWorkerControl('submit', { enabled: false, status: 'off', stop_requested: false }).catch(() => { });
+      await syncBotControlState({
+        submit_status: 'off',
+        submit_enabled: false,
+        submit_stop_requested: false,
+        is_running: scanStatus === 'running',
+        stage: currentStage,
+        mode: currentMode,
+        current_action: 'No jobs ready for review — idle.',
+      }).catch(() => { });
+      return { success: true, idle: true, reason: 'no_ready_for_review_jobs' };
+    }
+  }
 
   const resolvedIds = typeof resolveInstanceSubmissionWorkerIds === 'function'
     ? await resolveInstanceSubmissionWorkerIds().catch(() => SUBMISSION_WORKER_IDS)
@@ -952,12 +924,13 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
         try {
           // Verify authoritative DB bot_control state before claiming to guarantee instant stop across devices
           try {
-            const bcCheck = await getBotControl().catch(() => null);
+            const bcCheck = shouldIgnoreCloudSignals() ? null : await getBotControl().catch(() => null);
+            const inWebhookGrace = (Date.now() - lastDirectSubmitWebhookAt) < 3000;
             const isSubmitStopped = Boolean(
               submitStopRequested ||
               isSubmitStopRequested() ||
               isGlobalStopRequested() ||
-              (bcCheck && (
+              (!inWebhookGrace && bcCheck && (
                 bcCheck.stop_requested === true ||
                 bcCheck.submit_stop_requested === true ||
                 bcCheck.universal_stop_requested === true ||
@@ -971,13 +944,27 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
                   bcCheck.submit_status !== 'running')
               ))
             );
+            const isExplicitUserStop = Boolean(
+              bcCheck && (
+                bcCheck.stop_requested === true ||
+                bcCheck.submit_stop_requested === true ||
+                bcCheck.universal_stop_requested === true ||
+                ((bcCheck.last_action_requested === 'stop_submit' ||
+                  bcCheck.last_action_requested === 'stop' ||
+                  bcCheck.last_action_requested === 'stop_all' ||
+                  bcCheck.last_action_requested === 'stop_universal') &&
+                  bcCheck.submit_status !== 'running')
+              )
+            );
             if (isSubmitStopped) {
               console.log(`🛑 [SUBMISSION WORKER] ${workerId} detected stop signal in bot_control. Halting submission worker loop immediately.`);
-              setSubmitStop(true);
-              try {
-                const { abortWorkerBrowser } = await import('../lib/browserLifecycle.mjs');
-                await abortWorkerBrowser(workerId);
-              } catch {}
+              if (isExplicitUserStop) {
+                setSubmitStop(true);
+                try {
+                  const { abortWorkerBrowser } = await import('../lib/browserLifecycle.mjs');
+                  await abortWorkerBrowser(workerId);
+                } catch {}
+              }
               break;
             }
           } catch {}
@@ -1606,23 +1593,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Submitter or combined
-    submitStatus = 'running';
-    isPoolRunning = true;
-    currentStage = 'submitting';
-    currentMode = 'submitting';
-
+    lastDirectSubmitWebhookAt = Date.now();
+    await updateWorkerControl('submit', { enabled: true, status: 'running', stop_requested: false }).catch(() => {});
     await syncBotControlState({
       mode: 'submitting',
       stage: 'submitting',
       submit_enabled: true,
       submit_status: 'running',
       submit_stop_requested: false,
+      universal_stop_requested: false,
       is_running: true,
       stop_requested: false,
+      last_action_requested: 'start_submit',
       refusal_reason: null,
       current_action: `Submitting approved applications across ${PIPELINE_CONFIG.submitWorkerIds.length} parallel workers`,
       active_worker_count: PIPELINE_CONFIG.submitWorkerIds.length,
     });
+    submitStatus = 'running';
+    isPoolRunning = true;
+    currentStage = 'submitting';
+    currentMode = 'submitting';
     runStage3Submissions().catch(console.error);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, message: 'Submission pipeline started cleanly across workers.', submit_status: 'running' }));
@@ -1942,23 +1932,26 @@ const server = http.createServer(async (req, res) => {
         scanRefusalReason = null;
         submitRefusalReason = null;
         scanCompleteMessage = null;
-        currentMode = 'scanning';
-        currentStage = 'scanning';
+        const isParallelOnScan = submitStatus === 'running';
+        currentMode = isParallelOnScan ? 'parallel' : 'scanning';
+        currentStage = isParallelOnScan ? 'parallel' : 'scanning';
         scanStatus = 'running';
         scanStopRequested = false;
         isPoolRunning = true;
         setGlobalStop(false);
 
         await syncBotControlState({
-          mode: 'scanning',
-          stage: 'scanning',
+          mode: currentMode,
+          stage: currentStage,
           scan_enabled: true,
           scan_status: 'running',
           scan_stop_requested: false,
           is_running: true,
           refusal_reason: null,
           last_action_requested: null,
-          current_action: `Running Scanning and Resolving in parallel across ${WORKER_COUNT} workers`,
+          current_action: isParallelOnScan
+            ? `Parallel Pipeline: Scanning & Submitting running concurrently across workers`
+            : `Running Scanning and Resolving in parallel across ${WORKER_COUNT} workers`,
         });
 
         // Run asynchronously
@@ -2012,22 +2005,25 @@ const server = http.createServer(async (req, res) => {
 
         submitRefusalReason = null;
         scanRefusalReason = null;
-        currentMode = 'submitting';
-        currentStage = 'submitting';
+        const isParallelOnSubmit = scanStatus === 'running';
+        currentMode = isParallelOnSubmit ? 'parallel' : 'submitting';
+        currentStage = isParallelOnSubmit ? 'parallel' : 'submitting';
         submitStatus = 'running';
         submitStopRequested = false;
         isPoolRunning = true;
         setGlobalStop(false);
 
         await syncBotControlState({
-          mode: 'submitting',
-          stage: 'submitting',
+          mode: currentMode,
+          stage: currentStage,
           submit_enabled: true,
           submit_status: 'running',
           submit_stop_requested: false,
           is_running: true,
           refusal_reason: null,
-          current_action: 'Submitting approved applications across 2 workers in parallel',
+          current_action: isParallelOnSubmit
+            ? 'Parallel Pipeline: Scanning & Submitting running concurrently across workers'
+            : 'Submitting approved applications across 2 workers in parallel',
         });
 
         runStage3Submissions().catch(console.error);
@@ -2168,23 +2164,29 @@ const server = http.createServer(async (req, res) => {
     }
 
     console.log(`\n⚡ [DAEMON WEBHOOK] Start signal received! Launching parallel ${PIPELINE_CONFIG.workersCount}-worker Scan & Resolve...`);
-    currentMode = 'scanning';
-    currentStage = 'scanning';
+    lastDirectScanWebhookAt = Date.now();
+    const isParallelWebhookScan = submitStatus === 'running';
+    currentMode = isParallelWebhookScan ? 'parallel' : 'scanning';
+    currentStage = isParallelWebhookScan ? 'parallel' : 'scanning';
+    const scanRunId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const scanRunStartedAt = new Date().toISOString();
+    await updateWorkerControl('scan', { enabled: true, status: 'running', stop_requested: false }).catch(() => {});
+    await syncBotControlState({
+      scan_run_id: scanRunId,
+      scan_run_started_at: scanRunStartedAt,
+      mode: currentMode,
+      stage: currentStage,
+      scan_enabled: true,
+      scan_status: 'running',
+      scan_stop_requested: false,
+      universal_stop_requested: false,
+      is_running: true,
+      stop_requested: false,
+      last_action_requested: 'start_scan',
+    }).catch(() => { });
     scanStatus = 'running';
     scanStopRequested = false;
     isPoolRunning = true;
-    const scanRunId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const scanRunStartedAt = new Date().toISOString();
-    syncBotControlState({
-      scan_run_id: scanRunId,
-      scan_run_started_at: scanRunStartedAt,
-      mode: 'scanning',
-      stage: 'scanning',
-      scan_enabled: true,
-      scan_status: 'running',
-      is_running: true,
-      stop_requested: false
-    }).catch(() => { });
     runScanAndResolveParallel({ force: true }).catch(console.error);
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2389,16 +2391,17 @@ const server = http.createServer(async (req, res) => {
 
     const submitWorkerCount = PIPELINE_CONFIG.submitWorkerIds?.length || PIPELINE_CONFIG.submitWorkersCount || WORKER_COUNT || 2;
     console.log(`\n⚡ [DAEMON WEBHOOK] Submit signal received! Launching Stage 3 Submissions with ${submitWorkerCount} submitting workers...`);
-    currentMode = 'submitting';
-    currentStage = 'submitting';
+    const isParallelWebhookSubmit = scanStatus === 'running';
+    currentMode = isParallelWebhookSubmit ? 'parallel' : 'submitting';
+    currentStage = isParallelWebhookSubmit ? 'parallel' : 'submitting';
     submitStatus = 'running';
     submitStopRequested = false;
     isPoolRunning = true;
     setGlobalStop(false);
 
     await syncBotControlState({
-      mode: 'submitting',
-      stage: 'submitting',
+      mode: currentMode,
+      stage: currentStage,
       submit_enabled: true,
       submit_status: 'running',
       submit_stop_requested: false,
@@ -2406,7 +2409,9 @@ const server = http.createServer(async (req, res) => {
       last_action_requested: 'start_submit',
       is_running: true,
       refusal_reason: null,
-      current_action: `Submitting approved applications across ${submitWorkerCount} workers in parallel`,
+      current_action: isParallelWebhookSubmit
+        ? 'Parallel Pipeline: Scanning & Submitting running concurrently across workers'
+        : `Submitting approved applications across ${submitWorkerCount} workers in parallel`,
     });
 
     runStage3Submissions().catch(console.error);
@@ -2862,7 +2867,7 @@ export async function initOnStartup() {
           (scanCtrl && (scanCtrl.enabled === true || scanCtrl.status === 'running') && !scanCtrl.stop_requested)
         );
 
-        if (isScanTurnOff) {
+        if (isScanTurnOff && (Date.now() - lastDirectScanWebhookAt > 3000)) {
           if (scanStatus === 'running' || isScanLoopExecuting) {
             console.log(`\n🛑 [SWITCH (SCANNER)] Turn OFF detected in bot_control! Halting scanner workers & closing browsers instantly...`);
             await stopScanPool();
@@ -2907,7 +2912,7 @@ export async function initOnStartup() {
           (submitCtrl && (submitCtrl.enabled === true || submitCtrl.status === 'running') && !submitCtrl.stop_requested)
         );
 
-        if (isSubmitTurnOff) {
+        if (isSubmitTurnOff && (Date.now() - lastDirectSubmitWebhookAt > 3000)) {
           if (submitStatus === 'running' || isSubmitLoopExecuting || activeSubmittingWorkers.size > 0) {
             console.log(`\n🛑 [SWITCH (SUBMITTER)] Turn OFF detected in bot_control! Halting submitter workers & closing browsers instantly...`);
             await stopSubmitPool();

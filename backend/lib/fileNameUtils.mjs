@@ -207,12 +207,86 @@ export function getExactResumeFileName(profile = {}, absPath = '') {
  * @param {string} [pageTitle=''] - Optional explicit page title override
  * @returns {string}
  */
+/**
+ * Extract canonical `resume_<clientname>_<targetrole>.<ext>` from an ApplyWizz CRM / S3 resume URL or filename.
+ * Example:
+ *   "https://applywizz-prod.s3.us-east-2.amazonaws.com/CRM/AWL-34133-08102026-0625-resume_naga-dheeraj-sudanagunta_aiml-1.pdf"
+ *   -> "resume_naga-dheeraj-sudanagunta_aiml.pdf"
+ *
+ * @param {string} rawUrlOrName
+ * @returns {string|null}
+ */
+export function extractCanonicalResumeNameFromUrl(rawUrlOrName = '') {
+  if (!rawUrlOrName || typeof rawUrlOrName !== 'string') return null;
+  const clean = rawUrlOrName.split('?')[0].split('#')[0].trim();
+  if (!clean) return null;
+  let filePart = clean.split('/').pop() || clean;
+  try {
+    filePart = decodeURIComponent(filePart);
+  } catch {}
+  const match = filePart.match(/(resume_[^/\\]+?)(\.(?:pdf|docx?|txt))$/i);
+  if (!match) return null;
+  let stem = match[1];
+  const ext = match[2].toLowerCase();
+  // Strip trailing copy/version suffix such as "-1", "-2", "_1"
+  stem = stem.replace(/[-_]\d+$/, '');
+  // Ensure we still have at least resume_<client>_<role> or resume_<client>
+  if (!/^resume_[^_]+/i.test(stem)) return null;
+  return `${stem.toLowerCase()}${ext}`;
+}
+
 export function buildDocumentFileName(
   profile,
   storedFileName = '',
   isResume = true,
   pageTitle = ''
 ) {
+  if (isResume) {
+    const remoteSources = [
+      profile?._applyWizzClientContext?.additional_information?.resume_path,
+      profile?._applyWizzClientContext?.additional_information?.resume_url,
+      profile?._applyWizzClientContext?.client?.resume_path,
+      profile?._applyWizzClientContext?.client?.resume_url,
+      profile?._dbClient?.raw_profile_json?.additional_information?.resume_path,
+      profile?._dbClient?.raw_profile_json?.additional_information?.resume_url,
+      profile?._dbClient?.raw_profile_json?.client?.resume_path,
+      profile?._dbClient?.raw_profile_json?.client?.resume_url,
+      profile?._dbClient?.resume_path,
+      profile?._dbClient?.resume_url,
+      profile?._resumeUrl,
+      profile?.resume_url,
+    ].filter(Boolean);
+
+    const candidateSources = [
+      ...remoteSources,
+      profile?._resumePath,
+      storedFileName,
+    ].filter(Boolean);
+
+    for (const src of candidateSources) {
+      const canonical = extractCanonicalResumeNameFromUrl(String(src));
+      if (canonical) return canonical;
+    }
+
+    // Strictly copy the authentic filename from resume_path / resume_url if present
+    for (const src of remoteSources) {
+      let clean = String(src).split('?')[0].split('#')[0].trim();
+      try { clean = decodeURIComponent(clean); } catch {}
+      let filePart = clean.split(/[\/\\]/).pop() || '';
+      if (!filePart || !/\.(pdf|docx?|txt)$/i.test(filePart)) continue;
+      // Strip ApplyWizz S3 prefix like "AWL-12345-17112026-1514-" if present
+      filePart = filePart.replace(/^AWL-\d+(?:-\d+){1,3}-/i, '');
+      if (
+        filePart &&
+        !/^[a-f0-9-]{36}\.(pdf|docx?|txt)$/i.test(filePart) &&
+        !/^AWL-\d+\.(pdf|docx?|txt)$/i.test(filePart) &&
+        !/^resume\.(pdf|docx?|txt)$/i.test(filePart)
+      ) {
+        return filePart;
+      }
+    }
+  }
+
   const prefix = isResume ? 'Resume' : 'CoverLetter';
 
   // Determine file extension from stored filename

@@ -32,11 +32,21 @@ function clientKey(profile = {}, tenant = '') {
 }
 
 /**
- * Clean up Workday URLs: strip sub-paths like /apply/applyManually, /applicationSubmitted, and normalize comma encodings.
+ * Normalize foreign Workday locale prefixes (/es/, /fr/, /de/, etc.) to /en-US/.
+ */
+export function normalizeWorkdayLocaleUrl(rawUrl = '') {
+  if (!rawUrl) return '';
+  return String(rawUrl)
+    .trim()
+    .replace(/(\.myworkdayjobs\.com)\/(?!en-US\/|en\/)([a-z]{2}(?:-[a-z]{2})?)\//i, '$1/en-US/');
+}
+
+/**
+ * Clean up Workday URLs: strip sub-paths like /apply/applyManually, /applicationSubmitted, normalize locale, and normalize comma encodings.
  */
 export function normalizeJobUrl(rawUrl = '') {
   if (!rawUrl) return '';
-  let url = String(rawUrl).trim();
+  let url = normalizeWorkdayLocaleUrl(rawUrl);
   url = url.replace(/\/(apply(\/.*)?|applicationSubmitted(\/.*)?|jobTasks(\/.*)?)$/i, '');
   url = url.replace(/%2C/gi, ',');
   return url;

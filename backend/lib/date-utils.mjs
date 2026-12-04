@@ -68,6 +68,7 @@ const DISALLOWED_DATE_PATTERNS = [
   /birthday/i,
   /please\s+sign|electronic\s+signature|typed\s+name|sign\s*\(\s*type\s*name\s*\)|type\s+(?:your\s+)?(?:full\s+)?name/i,
   /sign\s+to\s+acknowledge/i,
+  /current\s+value\s+is\s+mm\/dd\/yyyy/i,
 ];
 
 const CURRENT_DATE_PATTERNS = [

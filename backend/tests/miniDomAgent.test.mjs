@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import {
   synthesizeRemediationAnswer,
   runMiniDomRemediation,
+  buildCandidateEvidenceSummary,
 } from '../lib/miniDomAgent.mjs';
 
 test('Stage 1 Scan Mode: synthesizeRemediationAnswer applies scan bypass policy', async () => {
@@ -154,4 +155,33 @@ test('runMiniDomRemediation: records feedback on profile when remediating a fiel
   assert.equal(profile._domAgentFeedback.length, 1);
   assert.equal(profile._domAgentFeedback[0].step, 'Application Questions');
   assert.equal(profile._domAgentFeedback[0].answer, 'John Doe');
+  assert.ok(Array.isArray(result.remediationReport));
+  assert.ok(result.remediationReport[0].issueFaced);
+  assert.ok(result.remediationReport[0].issueFixed);
+});
+
+test('buildCandidateEvidenceSummary assembles identity, work auth, skills, and committed answers', () => {
+  const summary = buildCandidateEvidenceSummary({
+    personal: { first_name: 'Jane', last_name: 'Doe', city: 'Austin', state: 'TX', email: 'jane@example.com' },
+    work_auth: { authorized_us: true, requires_sponsorship: false },
+    skills: ['Python', 'Playwright', 'TypeScript'],
+    _filledValues: { 'Are you legally authorized?': 'Yes' },
+  });
+  assert.match(summary, /Jane Doe/);
+  assert.match(summary, /Authorized_US=true/);
+  assert.match(summary, /Python, Playwright, TypeScript/);
+  assert.match(summary, /Already-Committed Answers/);
+});
+
+test('Fail-closed: Residence Status (UK&I) missing from profile does not guess first option', async () => {
+  const res = await synthesizeRemediationAnswer(
+    {
+      label: 'Residence Status (UK&I)',
+      controlType: 'combobox',
+      options: ['United Kingdom', 'Ireland'],
+    },
+    { _isScanOnly: false, personal: { first_name: 'Jane', last_name: 'Doe' } }
+  );
+  assert.equal(res.answer, null);
+  assert.equal(res.source, 'unresolved');
 });

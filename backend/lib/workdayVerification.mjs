@@ -819,9 +819,13 @@ export async function executeWorkdayForgotPassword(page, {
   taskId = '',
 } = {}) {
   botLog(`   🔄 [WorkdayBot] Initiating automated Forgot Password recovery for ${email}...`);
+  try {
+    const { dismissAuthPopupIfInPageExists } = await import('./discovery.mjs');
+    await dismissAuthPopupIfInPageExists(page).catch(() => false);
+  } catch {}
 
-  // 1. Locate and click "Forgot your password?" link/button
-  const forgotBtn = await page.$([
+  // 1. Locate and click "Forgot your password?" link/button (switching to Sign In tab if currently on Create Account)
+  const forgotSelectors = [
     'button[data-automation-id="forgotPasswordLink"]',
     'a[data-automation-id="forgotPasswordLink"]',
     'button:has-text("Forgot your password?")',
@@ -831,7 +835,26 @@ export async function executeWorkdayForgotPassword(page, {
     '[data-automation-id*="forgot" i]',
     'a[href*="forgotPassword" i]',
     'button[aria-label*="forgot" i]',
-  ].join(', ')).catch(() => null);
+  ].join(', ');
+
+  const findVisibleForgotBtn = async () => {
+    const candidates = await page.$$(forgotSelectors).catch(() => []);
+    for (const el of candidates) {
+      if (await el.isVisible().catch(() => false)) return el;
+    }
+    return null;
+  };
+
+  let forgotBtn = await findVisibleForgotBtn();
+  if (!forgotBtn) {
+    // If Create Account tab is active, switch to Sign In so "Forgot your password?" becomes visible
+    try {
+      const { clickGatewaySignIn } = await import('./discovery.mjs');
+      await clickGatewaySignIn(page);
+    } catch {}
+    await page.waitForTimeout(800).catch(() => {});
+    forgotBtn = await findVisibleForgotBtn();
+  }
 
   if (forgotBtn && (await forgotBtn.isVisible().catch(() => false))) {
     botLog('   🔗 [WorkdayBot] Clicking "Forgot your password?"...');
@@ -880,14 +903,18 @@ export async function executeWorkdayForgotPassword(page, {
   };
 
   const getResetSubmitButton = async () => {
-    return await page.$([
+    const btns = await page.$$([
       'button[data-automation-id="resetPasswordButton"]',
       'button:has-text("Reset Password")',
       'button:has-text("Send verification link")',
       'button:has-text("Send")',
       'button:has-text("Resend")',
       'button[type="submit"]:visible',
-    ].join(', ')).catch(() => null);
+    ].join(', ')).catch(() => []);
+    for (const b of btns) {
+      if (await b.isVisible().catch(() => false)) return b;
+    }
+    return null;
   };
 
   const cleanAwlId = String(applywizzId || '').replace(/[^a-zA-Z0-9_-]/g, '').trim().toUpperCase();

@@ -482,6 +482,79 @@ export async function answerInputFieldWithLlm(field = {}, profile = {}, opts = {
 }
 
 export async function hydrateExperienceFromLlm(profile = {}) {
+  if (!profile || profile._experienceHydratedFromResume) return profile;
+
+  const exp = profile.experience = profile.experience || {};
+  const edu = profile.education = profile.education || {};
+  const needsExp = !exp.current_company || !exp.current_title || !exp.from_date || (!exp.to_date && exp.currently_working !== true);
+  const needsEdu = !edu.university || !edu.degree || !edu.major || !edu.to_year;
+
+  if (!needsExp && !needsEdu) {
+    profile._experienceHydratedFromResume = true;
+    return profile;
+  }
+
+  let resumeText = String(profile._resumeText || '').trim();
+  if (!resumeText && profile._resumePath) {
+    try {
+      const { loadResumeText } = await import('./resumeParser.mjs');
+      resumeText = String(await loadResumeText(profile._resumePath) || '').trim();
+      if (resumeText) profile._resumeText = resumeText;
+    } catch {}
+  }
+
+  if (!resumeText || !isClaudeEnabled()) {
+    return profile;
+  }
+
+  try {
+    const prompt = [
+      'Extract the candidate\'s MOST RECENT Work Experience and HIGHEST/MOST RECENT Education strictly from this resume text.',
+      'Return ONLY valid JSON with no markdown or extra text:',
+      '{"experience":{"current_title":"","current_company":"","location":"","from_date":"MM/YYYY","to_date":"MM/YYYY or Present","currently_working":false,"description":""},"education":{"university":"","degree":"","major":"","from_year":"YYYY","to_year":"YYYY","gpa":""}}',
+      'Use empty string "" for any field not explicitly stated in the resume. Never invent facts.',
+      '',
+      'RESUME TEXT:',
+      resumeText.slice(0, 5000),
+    ].join('\n');
+
+    const res = await claudeChat({
+      system: 'You extract structured resume facts as strict JSON only.',
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: 450,
+    });
+    const raw = String(res?.rawText || '').trim();
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      const pExp = parsed?.experience || {};
+      const pEdu = parsed?.education || {};
+
+      if (!exp.current_title && pExp.current_title) exp.current_title = String(pExp.current_title).trim();
+      if (!exp.current_company && pExp.current_company) exp.current_company = String(pExp.current_company).trim();
+      if (!exp.location && pExp.location) exp.location = String(pExp.location).trim();
+      if (!exp.from_date && pExp.from_date) exp.from_date = String(pExp.from_date).trim();
+      if (exp.currently_working == null && typeof pExp.currently_working === 'boolean') {
+        exp.currently_working = pExp.currently_working;
+      }
+      if (!exp.to_date && pExp.to_date && !/^present|current/i.test(String(pExp.to_date))) {
+        exp.to_date = String(pExp.to_date).trim();
+      }
+      if (!exp.description && pExp.description) exp.description = String(pExp.description).trim();
+
+      if (!edu.university && pEdu.university) edu.university = String(pEdu.university).trim();
+      if (!edu.degree && pEdu.degree) edu.degree = String(pEdu.degree).trim();
+      if (!edu.major && pEdu.major) edu.major = String(pEdu.major).trim();
+      if (!edu.from_year && pEdu.from_year) edu.from_year = String(pEdu.from_year).trim();
+      if (!edu.to_year && pEdu.to_year) edu.to_year = String(pEdu.to_year).trim();
+      if (!edu.gpa && pEdu.gpa) edu.gpa = String(pEdu.gpa).trim();
+
+      console.log(`  📄 [Resume Experience Hydration] Extracted for ${profile._applyWizzId || 'candidate'}: ${exp.current_title || '?'} @ ${exp.current_company || '?'} (${exp.from_date || '?'}–${exp.currently_working ? 'Present' : (exp.to_date || '?')}) | ${edu.degree || '?'} in ${edu.major || '?'} @ ${edu.university || '?'}`);
+    }
+    profile._experienceHydratedFromResume = true;
+  } catch (err) {
+    console.warn(`  ⚠️ [Resume Experience Hydration] Skipped: ${err.message}`);
+  }
   return profile;
 }
 

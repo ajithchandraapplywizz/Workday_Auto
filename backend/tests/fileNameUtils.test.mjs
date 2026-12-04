@@ -193,3 +193,17 @@ test('cachePathForClient saves resumes strictly in Resume_<Name_of_Client>_<Shor
   assert.equal(path.basename(p2), 'Resume_John_Smith_SE.pdf');
   assert.ok(p2.toUpperCase().includes('AWL-46680'));
 });
+
+test('buildDocumentFileName strictly copies authentic filename from resume_path without appending pageTitle/Careers', () => {
+  const profile = {
+    _applyWizzId: 'AWL-99999',
+    personal: { firstName: 'Chinna', lastName: 'Bharath Kumar Reddy' },
+    _dbClient: {
+      resume_path: 'https://applywizz-prod-v2.s3.us-east-2.amazonaws.com/CRM/AWL-99999-01122026-1000-Chinna_Bharath_Kumar_Reddy_SWE.pdf',
+    },
+  };
+  assert.equal(
+    buildDocumentFileName(profile, 'AWL-99999.pdf', true, 'Job Application | Careers | Workday'),
+    'Chinna_Bharath_Kumar_Reddy_SWE.pdf'
+  );
+});

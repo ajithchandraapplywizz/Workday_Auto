@@ -259,8 +259,13 @@ export function isCandidatePersonalFact(label = '') {
     /phone|mobile|cell/i.test(t) ||
     /email/i.test(t) ||
     /company|employer|job\s*title|role\s*title|position/i.test(t) ||
-    /school|university|college|degree|major|field\s*of\s*study|gpa|graduation/i.test(t) ||
-    /gender|sex|veteran|disability|date\s*of\s*birth|\bdob\b/i.test(t)
+    /school|university|college|degree|major|field\s*of\s*study|gpa|graduation|diploma|ged|bachelor|master|phd/i.test(t) ||
+    /gender|sex|veteran|disability|race|ethnic|hispanic|latino|date\s*of\s*birth|\bdob\b/i.test(t) ||
+    /authorized\s*to\s*work|authori[sz]ed|work\s*auth|sponsor|visa|citizen|permanent\s*resident|green\s*card/i.test(t) ||
+    /salary|compensation|desired\s*pay|expected\s*pay|hourly\s*rate/i.test(t) ||
+    /years?\s+of\s+experience|how\s+many\s+years/i.test(t) ||
+    /earliest.*start|when\s+can\s+you\s+start|available\s+to\s+start|start\s+date|notice\s+period/i.test(t) ||
+    /linkedin|github|portfolio|website/i.test(t)
   );
 }
 

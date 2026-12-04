@@ -77,6 +77,21 @@ export async function runResolvingWorkerPool(options = {}) {
     return { success: false, aborted: true };
   }
 
+  // Respect manual deletion of job_distributions (ready_for_review):
+  // Unless recoverScanned === true is explicitly requested, do NOT resurrect rows from scanned_jobs
+  // when job_distributions has 0 ready_for_review rows and no brand-new links were just scanned.
+  if (!options.recoverScanned && (!Array.isArray(options.newlyScannedUrls) || options.newlyScannedUrls.length === 0)) {
+    const checkReadyCountFn = options.checkReadyCountFn || (async () => {
+      const { getRemainingReadyForReviewCount } = await import('./submissionWorkerPool.mjs');
+      return getRemainingReadyForReviewCount();
+    });
+    const readyCount = await checkReadyCountFn().catch(() => 0);
+    if (readyCount === 0) {
+      console.log('ℹ️ [STAGE 2] No jobs ready_for_review in job_distributions — standing by idle (never auto-recovering deleted scanned jobs).');
+      return { success: true, processedCount: 0, idle: true };
+    }
+  }
+
   // 1. Fetch scanned jobs with question schemas
   const { url, key, configured } = getCleanSupabaseEnv();
   if (!configured) {

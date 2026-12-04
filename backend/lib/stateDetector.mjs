@@ -57,7 +57,7 @@ export async function waitForWorkdayFormRender(page, { timeoutMs = 35000, trigge
       const formControls = document.querySelectorAll(
         'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
         'input[data-automation-id="emailAddress"], input[data-automation-id="email"], input[type="email"], ' +
-        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="SignUpWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
         'button[data-automation-id="createAccountSubmitButton"], button[data-automation-id="createAccountTab"], ' +
         'button[data-automation-id="signInTab"], button[data-automation-id="signInLink"], button[data-automation-id="createAccountLink"], ' +
         'button[data-automation-id="bottom-navigation-next-button"], ' +
@@ -211,7 +211,7 @@ export async function detectWorkdayStep(page, { waitForRender = true, timeoutMs 
       'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
       'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
       'input[data-automation-id*="passcode" i], input[data-automation-id*="code" i], input[data-automation-id*="verification" i], ' +
-      'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+      'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="SignUpWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
       'button[data-automation-id="createAccountSubmitButton"], button[data-automation-id="createAccountLink"], ' +
       'button[data-automation-id="signInLink"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"], ' +
       'button[data-automation-id="createAccountButton"], button[data-automation-id="signInButton"]'
@@ -252,7 +252,10 @@ export async function detectWorkdayStep(page, { waitForRender = true, timeoutMs 
         ht === 'check your email' ||
         ht === 'enter code' ||
         ht.includes('email verification') ||
-        ht.includes('sign in with email')
+        ht.includes('sign in with email') ||
+        ht.includes('sign up with email') ||
+        ht.includes('sign in with mail') ||
+        ht.includes('sign up with mail')
       );
     });
     if (authHeaders) return 'Authentication';
@@ -270,6 +273,7 @@ export async function detectWorkdayStep(page, { waitForRender = true, timeoutMs 
       if (/application\s*questions/i.test(text)) return 'Application Questions';
       if (/voluntary\s*disclosures?|equal\s*employment|eeo|diversity/i.test(text)) return 'Voluntary Disclosures';
       if (/self[- ]?identif|disability|cc-?305/i.test(text)) return 'Self Identify';
+      if (/take\s*assessment|assessment/i.test(text)) return 'Take Assessment';
       if (/review/i.test(text)) return 'Review';
     }
 
@@ -286,6 +290,7 @@ export async function detectWorkdayStep(page, { waitForRender = true, timeoutMs 
         if (/application\s*questions/i.test(text)) return 'Application Questions';
         if (/voluntary\s*disclosures?|equal\s*employment|eeo|diversity/i.test(text)) return 'Voluntary Disclosures';
         if (/self[- ]?identif|disability|cc-?305/i.test(text)) return 'Self Identify';
+        if (/take\s*assessment|assessment/i.test(text)) return 'Take Assessment';
         if (/review/i.test(text)) return 'Review';
       }
     }
@@ -701,7 +706,7 @@ export async function isWorkdaySubmissionSuccess(page) {
         'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
         'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
         'input[data-automation-id*="passcode" i], input[data-automation-id*="code" i], input[data-automation-id*="verification" i], ' +
-        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="SignUpWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
         'button[data-automation-id="createAccountSubmitButton"], button[data-automation-id="createAccountLink"], ' +
         'button[data-automation-id="signInLink"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"], ' +
         'button[data-automation-id="createAccountButton"], button[data-automation-id="signInButton"]'
