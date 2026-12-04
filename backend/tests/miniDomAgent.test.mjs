@@ -92,14 +92,14 @@ test('Stage 3 Submission Mode: deterministic policies for agreements, compliance
   assert.equal(authRes.answer, 'Yes');
   assert.equal(authRes.source, 'safe_compliance_policy');
 
-  // EEO / Disability -> Decline to answer (no hallucination)
+  // EEO / Disability -> Fallback to "No, I do not have a disability" when missing from profile
   const eeoRes = await synthesizeRemediationAnswer({
     controlType: 'combobox',
     label: 'Voluntary Self-Identification of Disability',
     options: ['Yes, I have a disability', 'No, I do not have a disability', 'I do not wish to answer'],
   }, profile);
-  assert.equal(eeoRes.answer, 'I do not wish to answer');
-  assert.equal(eeoRes.source, 'safe_eeo_compliance');
+  assert.equal(eeoRes.answer, 'No, I do not have a disability');
+  assert.equal(eeoRes.source, 'profile_eeo');
 });
 
 test('runMiniDomRemediation: clean exit when DOM has 0 uncommitted fields', async () => {

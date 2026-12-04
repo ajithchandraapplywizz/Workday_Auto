@@ -179,17 +179,42 @@ function profileFactForLabel(label, profile = {}) {
   }
 
   if (/please select your gender|^gender$|^sex$/.test(n) || (/\bgender\b/.test(n) && /identify|select|please/.test(n))) {
-    return eeo.gender || null;
+    return eeo.gender
+      || profile._applyWizzClientContext?.additional_information?.gender
+      || profile._dbClient?.gender
+      || profile._dbClient?.raw_profile_json?.additional_information?.gender
+      || null;
   }
-  if (/hispanic|latino/.test(n)) return eeo.hispanic_latino || null;
-  if (/\b(race|ethnicity)\b/.test(n) && !/hispanic|latino/.test(n)) return eeo.race || 'Asian';
+  if (/hispanic|latino/.test(n)) {
+    return eeo.hispanic_latino
+      || profile._applyWizzClientContext?.additional_information?.is_hispanic_latino
+      || profile._dbClient?.hispanic_latino
+      || profile._dbClient?.raw_profile_json?.additional_information?.is_hispanic_latino
+      || null;
+  }
+  if (/\b(race|ethnicity)\b/.test(n) && !/hispanic|latino/.test(n)) {
+    return eeo.race
+      || profile._applyWizzClientContext?.additional_information?.race_ethnicity
+      || profile._dbClient?.race
+      || profile._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+      || 'Asian';
+  }
   if (/veteran/.test(n)) {
     return eeo.veteran_status
+      || profile._applyWizzClientContext?.additional_information?.veteran_status
+      || profile._dbClient?.veteran_status
+      || profile._dbClient?.raw_profile_json?.additional_information?.veteran_status
       || profile._applyWizzQa?.['veteran status']
       || lookupSensitiveSafeAnswer(label)
       || 'I am not a veteran';
   }
-  if (/disability/.test(n)) return eeo.disability_status || null;
+  if (/disability/.test(n)) {
+    return eeo.disability_status
+      || profile._applyWizzClientContext?.additional_information?.disability_status
+      || profile._dbClient?.disability_status
+      || profile._dbClient?.raw_profile_json?.additional_information?.disability_status
+      || 'No, I do not have a disability';
+  }
 
   if (/^job\s*title$|^title$|current title/.test(n)) return x.current_title || null;
   if (/^company$/.test(n)) return x.current_company || null;

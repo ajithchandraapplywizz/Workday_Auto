@@ -633,24 +633,8 @@ export async function claimNextTask(workerId) {
 
 
 
-  // 1. Direct atomic CAS on job_distributions (Candidate picking strictly from job_distributions without pre-sync)
+  // 1. Direct atomic CAS on job_distributions (Candidate picking strictly from job_distributions without time-window filter)
   try {
-    // Fetch active batch URLs from batch_job_queue to strictly guarantee submitter ONLY picks recently uploaded links
-    let activeBatchUrls = null;
-    try {
-      const { getRecentBatchJobUrls } = await import('./supabaseClient.mjs');
-      const { urls } = await getRecentBatchJobUrls({ windowMinutes: 720 });
-      if (urls && urls.length > 0) {
-        activeBatchUrls = urls;
-      }
-    } catch (batchErr) {
-      console.warn(`[${workerId}] Note on recent batch query: ${batchErr.message}`);
-    }
-
-    if (!activeBatchUrls || activeBatchUrls.length === 0) {
-      console.log(`[${workerId}] ℹ️ No recent batch filter active. Proceeding with all ready_for_review tasks in job_distributions.`);
-    }
-
     // Stage 3 Progressive Priority Policy (Max 3 Attempts):
     // 1. First claim unattempted 0th attempt applications (error_message is null or has not failed any attempt, OR was stopped by user)
     // Strictly pick ONLY ready_for_review rows!
@@ -664,10 +648,6 @@ export async function claimNextTask(workerId) {
       .neq('status', 'submitted')
       .neq('status', 'completed')
       .neq('status', 'archived');
-
-    if (activeBatchUrls && activeBatchUrls.length > 0 && activeBatchUrls.length <= 30) {
-      candQuery = candQuery.in('job_url', activeBatchUrls);
-    }
 
     let { data: allRawCandidates, error: candErr } = await candQuery
       .order('created_at', { ascending: true })

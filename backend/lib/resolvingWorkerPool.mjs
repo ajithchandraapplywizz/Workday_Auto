@@ -170,14 +170,11 @@ export async function runResolvingWorkerPool(options = {}) {
     } catch {}
   }
 
-  // Fallback: check batch_job_queue unique applywizz_ids from recent batch if still under 20
+  // Fallback: check batch_job_queue unique applywizz_ids regardless of created_at if still under 20
   if (activeCandidateIds.length < 20) {
     try {
-      const { getRecentBatchJobUrls } = await import('./supabaseClient.mjs');
-      const { batchStart } = await getRecentBatchJobUrls().catch(() => ({ batchStart: null }));
-      const bqFilter = batchStart ? `?created_at=gte.${encodeURIComponent(batchStart)}&select=applywizz_id&limit=2000` : `?select=applywizz_id&limit=2000`;
       const bqRes = await httpsJsonWithRetry({
-        url: `${url}/rest/v1/batch_job_queue${bqFilter}`,
+        url: `${url}/rest/v1/batch_job_queue?select=applywizz_id&limit=2000`,
         headers: { apikey: key, Authorization: `Bearer ${key}` },
       });
       if (bqRes.ok) {

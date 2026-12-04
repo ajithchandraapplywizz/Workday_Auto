@@ -478,13 +478,13 @@ export function buildApplyWizzQaIndex(client = {}, info = {}) {
     put('are you hispanic latino', hispanic);
     put('are you hispanic/latino', hispanic);
   }
-  if (info.race_ethnicity) {
-    put('race ethnicity', info.race_ethnicity);
-    put('race', info.race_ethnicity);
-    put('ethnicity', info.race_ethnicity);
-    put('please select the ethnicity which most accurately describes how you identify yourself', info.race_ethnicity);
-    put('please select the race which most accurately describes how you identify yourself', info.race_ethnicity);
-  }
+  const raceValue = info.race_ethnicity || 'Asian';
+  put('race ethnicity', raceValue);
+  put('race', raceValue);
+  put('ethnicity', raceValue);
+  put('please select the ethnicity which most accurately describes how you identify yourself', raceValue);
+  put('please select the race which most accurately describes how you identify yourself', raceValue);
+
   const veteranStatus = firstApiValue([
     'veteran_status', 'veteranStatus', 'protected_veteran_status', 'protectedVeteranStatus',
   ], info, client);
@@ -492,7 +492,10 @@ export function buildApplyWizzQaIndex(client = {}, info = {}) {
     put('veteran status', veteranStatus);
     put('please select the veteran status which most accurately describes how you identify yourself', veteranStatus);
   }
-  if (info.disability_status) put('disability', info.disability_status);
+  const disabilityValue = info.disability_status || 'No, I do not have a disability';
+  put('disability', disabilityValue);
+  put('disability status', disabilityValue);
+  put('do you have a disability', disabilityValue);
 
   if (info.eligible_to_work_in_us != null) {
     put('authorized to work', info.eligible_to_work_in_us ? 'Yes' : 'No');
@@ -850,47 +853,66 @@ export async function hydrateProfileFromApplyWizz(profile = {}, opts = {}) {
               const snapshot = await loadSupabaseClientSnapshot(id);
               if (snapshot) {
                 const stored = snapshot.client;
+                const storedRaw = typeof stored.raw_profile_json === 'string'
+                  ? (() => { try { return JSON.parse(stored.raw_profile_json); } catch { return {}; } })()
+                  : (stored.raw_profile_json || {});
+                const storedRawClient = storedRaw.client || {};
+                const storedRawInfo = storedRaw.additional_information || {};
                 degreeClassification = stored.degree_classification || null;
                 data = {
                   client: {
-                    full_name: stored.client_name || [stored.first_name, stored.last_name].filter(Boolean).join(' '),
-                    company_email: stored.company_email || '',
-                    resume_url: stored.resume_url || '',
+                    ...storedRawClient,
+                    full_name: stored.client_name || storedRawClient.full_name || [stored.first_name, stored.last_name].filter(Boolean).join(' '),
+                    company_email: stored.company_email || storedRawClient.company_email || '',
+                    resume_url: stored.resume_url || storedRawClient.resume_url || '',
                   },
                   additional_information: {
-                    primary_phone: stored.mobile_number || '',
-                    university_name: stored.university_or_school || '',
-                    highest_education: stored.degree || stored.education || '',
-                    main_subject: stored.field_of_study || '',
-                    graduation_year: stored.graduation_year || '',
-                    cumulative_gpa: stored.gpa || '',
-                    experience: '',
-                    role: stored.latest_job_title || '',
-                    resume_url: stored.resume_url || '',
-                    latest_company: stored.latest_company || '',
-                    location: stored.latest_job_location || '',
-                    from_date: stored.work_from || '',
-                    to_date: stored.work_to || '',
-                    currently_working: stored.currently_working,
+                    ...storedRawInfo,
+                    primary_phone: stored.mobile_number || storedRawInfo.primary_phone || '',
+                    university_name: stored.university_or_school || storedRawInfo.university_name || '',
+                    highest_education: stored.degree || stored.education || storedRawInfo.highest_education || '',
+                    main_subject: stored.field_of_study || storedRawInfo.main_subject || '',
+                    graduation_year: stored.graduation_year || storedRawInfo.graduation_year || '',
+                    cumulative_gpa: stored.gpa || storedRawInfo.cumulative_gpa || '',
+                    experience: storedRawInfo.experience != null ? String(storedRawInfo.experience) : '',
+                    role: stored.latest_job_title || storedRawInfo.role || '',
+                    resume_url: stored.resume_url || storedRawInfo.resume_url || '',
+                    latest_company: stored.latest_company || storedRawInfo.latest_company || '',
+                    location: stored.latest_job_location || storedRawInfo.location || '',
+                    from_date: stored.work_from || storedRawInfo.from_date || '',
+                    to_date: stored.work_to || storedRawInfo.to_date || '',
+                    currently_working: stored.currently_working ?? storedRawInfo.currently_working,
+                    gender: stored.gender || storedRawInfo.gender || storedRawClient.gender || '',
+                    is_hispanic_latino: stored.hispanic_latino ?? storedRawInfo.is_hispanic_latino ?? '',
+                    race_ethnicity: stored.race || storedRawInfo.race_ethnicity || '',
+                    veteran_status: stored.veteran_status || storedRawInfo.veteran_status || '',
+                    disability_status: stored.disability_status || storedRawInfo.disability_status || '',
+                    date_of_birth: stored.date_of_birth || stored.dob || storedRawInfo.date_of_birth || '',
                   },
                 };
                 cachedAnswers = snapshot.answers || [];
                 loadedFromSupabase = true;
                 console.log(`  ✓ Supabase client cache loaded for ${id} (${snapshot.answers.length} answers)`);
 
-                // Also fetch Apply Wizz API in parallel — Supabase clients table does NOT store address/state/zip.
-                // Merge API address/contact fields as base; non-empty Supabase values always win.
+                // Also fetch Apply Wizz API in parallel — Supabase clients table may lack address/EEO/boolean fields.
+                // Merge API fields as base; non-empty Supabase values win, while preserving boolean false values.
                 try {
                   const apiData = await fetchApplyWizzClient(id);
                   const ai = apiData.additional_information || {};
                   const ac = apiData.client || {};
                   const mergeApiField = (field, apiValue) => {
-                    if (!data.additional_information[field] && apiValue && apiValue !== '+') {
+                    const cur = data.additional_information[field];
+                    const curEmpty = cur === undefined || cur === null || cur === '';
+                    const apiPresent = apiValue !== undefined && apiValue !== null && apiValue !== '' && apiValue !== '+';
+                    if (curEmpty && apiPresent) {
                       data.additional_information[field] = apiValue;
                     }
                   };
                   const mergeClientField = (field, apiValue) => {
-                    if (!data.client[field] && apiValue) data.client[field] = apiValue;
+                    const cur = data.client[field];
+                    const curEmpty = cur === undefined || cur === null || cur === '';
+                    const apiPresent = apiValue !== undefined && apiValue !== null && apiValue !== '';
+                    if (curEmpty && apiPresent) data.client[field] = apiValue;
                   };
                   mergeApiField('full_address', ai.full_address);
                   mergeApiField('state_of_residence', ai.state_of_residence);
@@ -901,6 +923,32 @@ export async function hydrateProfileFromApplyWizz(profile = {}, opts = {}) {
                   mergeApiField('eligible_to_work_in_us', ai.eligible_to_work_in_us);
                   mergeApiField('authorized_without_visa', ai.authorized_without_visa);
                   mergeApiField('require_future_sponsorship', ai.require_future_sponsorship);
+                  mergeApiField('is_over_18', ai.is_over_18);
+                  mergeApiField('can_perform_essential_functions', ai.can_perform_essential_functions);
+                  mergeApiField('worked_for_company_before', ai.worked_for_company_before);
+                  mergeApiField('discharged_for_policy_violation', ai.discharged_for_policy_violation);
+                  mergeApiField('referred_by_agency', ai.referred_by_agency);
+                  mergeApiField('can_work_3_days_in_office', ai.can_work_3_days_in_office);
+                  mergeApiField('convicted_of_felony', ai.convicted_of_felony);
+                  mergeApiField('pending_investigation', ai.pending_investigation);
+                  mergeApiField('willing_background_check', ai.willing_background_check);
+                  mergeApiField('willing_drug_screen', ai.willing_drug_screen);
+                  mergeApiField('failed_or_refused_drug_test', ai.failed_or_refused_drug_test);
+                  mergeApiField('uses_substances_affecting_duties', ai.uses_substances_affecting_duties);
+                  mergeApiField('can_provide_legal_docs', ai.can_provide_legal_docs);
+                  mergeApiField('has_relatives_in_company', ai.has_relatives_in_company);
+                  mergeApiField('relatives_details', ai.relatives_details);
+                  mergeApiField('highest_education', ai.highest_education);
+                  mergeApiField('university_name', ai.university_name);
+                  mergeApiField('cumulative_gpa', ai.cumulative_gpa);
+                  mergeApiField('main_subject', ai.main_subject);
+                  mergeApiField('graduation_year', ai.graduation_year);
+                  mergeApiField('role', ai.role);
+                  mergeApiField('resume_url', ai.resume_url || ai.resume_path);
+                  mergeApiField('resume_path', ai.resume_path || ai.resume_url);
+                  mergeApiField('alternate_job_roles', ai.alternate_job_roles);
+                  mergeApiField('work_preferences', ai.work_preferences);
+                  mergeApiField('exclude_companies', ai.exclude_companies);
                   mergeApiField('gender', ai.gender);
                   mergeApiField('is_hispanic_latino', ai.is_hispanic_latino);
                   mergeApiField('race_ethnicity', ai.race_ethnicity);

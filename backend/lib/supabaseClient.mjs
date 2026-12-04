@@ -250,7 +250,7 @@ export async function resolveCandidateCompanyEmail(rawAwlId, existingClient = nu
       const res = await fetch(apiUrl, { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(10000) });
       if (res.ok) {
         const data = await res.json().catch(() => null);
-        const apiEmail = String(data?.company_email || data?.companyEmail || data?.data?.company_email || data?.email || '').trim().toLowerCase();
+        const apiEmail = String(data?.client?.company_email || data?.company_email || data?.companyEmail || data?.data?.company_email || data?.email || '').trim().toLowerCase();
         if (apiEmail) {
           email = apiEmail;
           // Asynchronously update clients table with resolved company_email

@@ -250,28 +250,7 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
 
   if (!Array.isArray(rows)) return [];
 
-  // ── STRICT POLICY: ONLY PROCESS RECENTLY UPLOADED LINKS (AVOID OLDER LINKS) ──
-  // Do not touch older links from previous batches in batch_job_queue.
-  // If the user deleted ready_for_review of older tasks, respect that decision
-  // and do NOT re-scan, re-distribute, or re-resolve them.
-  let recentUrls = null;
-  let recentUrlSet = null;
-  let recentCanonicalKeys = new Set();
-  try {
-    const { getRecentBatchJobUrls } = await import('./supabaseClient.mjs');
-    const recentRes = await getRecentBatchJobUrls();
-    if (recentRes?.urls && recentRes.urls.length > 0) {
-      recentUrls = recentRes.urls;
-      recentUrlSet = recentRes.urlSet;
-      for (const u of recentUrls) {
-        const { canonicalKey, cleanUrl } = canonicalizeWorkdayUrl(u);
-        if (canonicalKey) recentCanonicalKeys.add(canonicalKey);
-        if (cleanUrl) recentUrlSet.add(cleanUrl);
-      }
-    }
-  } catch (batchErr) {
-    console.warn(`[fetchQueueClusters] Note on recent batch check: ${batchErr.message}`);
-  }
+  // Process ALL pending unique jobs in batch_job_queue regardless of created_at timestamp.
 
   // Fetch completed scanned_jobs to strictly prevent re-scanning already completed links in the current run (R10)
   const completedScannedUrls = new Set();
@@ -318,14 +297,6 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     }
 
     const { canonicalKey, cleanUrl, tenant, reqId } = canonicalizeWorkdayUrl(rawUrl);
-
-    // Strictly skip older links: Only process links that belong to the most recently uploaded batch!
-    if (recentUrlSet && recentUrlSet.size > 0) {
-      const isRecent = recentUrlSet.has(rawUrl) || (cleanUrl && recentUrlSet.has(cleanUrl)) || (canonicalKey && recentCanonicalKeys.has(canonicalKey));
-      if (!isRecent) {
-        continue;
-      }
-    }
 
     // Skip links that are already scanned and completed in scanned_jobs!
     if (completedScannedUrls.has(canonicalKey)) continue;
@@ -397,8 +368,8 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     // Phase 1: Only 0th-attempt links (never failed)
     filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) === 0);
   } else if (attemptPhase === 'retry') {
-    // Phase 2: Only retry links (failed >= 1 time, but under max attempts 3)
-    filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) > 0 && (c.attemptCount || 0) < 3);
+    // Phase 2: Only retry links (failed >= 1 time, but under max attempts 5)
+    filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) > 0 && (c.attemptCount || 0) < 5);
   }
 
   // Strict sorting:
@@ -884,9 +855,9 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
         expired: true,
       };
     } else {
-      // Non-expired failure: Check retry policy (MAX_ATTEMPTS = 3)
-      const MAX_ATTEMPTS = 3;
-      if (currentAttempts < 2) {
+      // Non-expired failure: Check retry policy (MAX_ATTEMPTS = 5)
+      const MAX_ATTEMPTS = 5;
+      if (currentAttempts < MAX_ATTEMPTS - 1) {
         const nextAttempt = currentAttempts + 1;
         // Attempt 1 or 2 failed -> Re-queue without writing to failed_jobs
         console.log(`🔁 [scan] ${company} | ${jobUrl} — attempt ${nextAttempt}/${MAX_ATTEMPTS} failed at "${leadFailStep}": ${leadFailReason}. Screenshot: ${leadProofShot || 'None'}. This link will get retry attempt ${nextAttempt + 1}/${MAX_ATTEMPTS}.`);

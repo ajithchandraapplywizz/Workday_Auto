@@ -936,15 +936,16 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
   const raceSignals = ['white', 'black', 'african american', 'asian', 'american indian', 'alaska native', 'native hawaiian', 'pacific islander', 'two or more'];
   const matchedRaceSignals = raceSignals.filter((sig) => lowerOpts.some((o) => o.includes(sig)));
   if (matchedRaceSignals.length >= 2) {
-    const userRace = String(profile?.eeo?.race || profile?.race || profile?._race || preferredAnswer || 'Asian').trim().toLowerCase();
-    // Default strictly to Asian - Indian (or generic Asian, never another Asian sub-ethnicity like Bangladeshi)
-    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
-    const asianIndianOpt = findOpt(/\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b|\bsouth\s*asian.*indian/i);
-    if (asianIndianOpt) return asianIndianOpt;
-    const genericAsianOpt = cleanOpts.find((o) => /\basian\b/i.test(o) && !nonIndianAsianSub.test(o));
-    if (genericAsianOpt) return genericAsianOpt;
-    const asianOpt = findOpt(/^asian\b|asian/i);
-    if (asianOpt) return asianOpt;
+    const userRace = String(
+      profile?.eeo?.race
+      || profile?.race
+      || profile?._race
+      || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+      || profile?._dbClient?.race
+      || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+      || preferredAnswer
+      || 'Asian'
+    ).trim().toLowerCase();
     if (/white/i.test(userRace)) {
       return findOpt(/white/i) || 'White';
     }
@@ -954,13 +955,40 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
     if (/two or more/i.test(userRace)) {
       return findOpt(/two or more/i) || 'Two or More Races';
     }
+    if (/native hawaiian|pacific islander/i.test(userRace)) {
+      return findOpt(/native hawaiian|pacific islander/i) || 'Native Hawaiian or Other Pacific Islander';
+    }
+    if (/american indian|alaska native/i.test(userRace)) {
+      return findOpt(/american indian|alaska native/i) || 'American Indian or Alaska Native';
+    }
+    if (/decline|prefer not|do not wish/i.test(userRace)) {
+      return findOpt(/decline|prefer not|do not wish/i) || cleanOpts[0];
+    }
+    // Default strictly to Asian - Indian (or generic Asian, never another Asian sub-ethnicity like Bangladeshi)
+    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
+    const asianIndianOpt = findOpt(/\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b|\bsouth\s*asian.*indian/i);
+    if (asianIndianOpt) return asianIndianOpt;
+    const genericAsianOpt = cleanOpts.find((o) => /\basian\b/i.test(o) && !nonIndianAsianSub.test(o));
+    if (genericAsianOpt) return genericAsianOpt;
+    const asianOpt = findOpt(/^asian\b|asian/i);
+    if (asianOpt) return asianOpt;
     return cleanOpts[0] || 'Asian (United States of America)';
   }
 
   // 3. HISPANIC / LATINO CLASSIFICATION (isolated question with Yes/No or Hispanic/Not Hispanic)
   const hasHisp = lowerOpts.some((o) => /hispanic|latino/i.test(o));
   if (hasHisp) {
-    const userHisp = String(profile?.eeo?.hispanic || profile?.hispanic_latino || profile?._hispanic || preferredAnswer || '').trim().toLowerCase();
+    const userHisp = String(
+      profile?.eeo?.hispanic_latino
+      || profile?.eeo?.hispanic
+      || profile?.hispanic_latino
+      || profile?._hispanic
+      || profile?._applyWizzClientContext?.additional_information?.is_hispanic_latino
+      || profile?._dbClient?.hispanic_latino
+      || profile?._dbClient?.raw_profile_json?.additional_information?.is_hispanic_latino
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
     const isYes = (/^yes\b|^hispanic\b|^latino\b|^true\b/i.test(userHisp) && !/not\s*hispanic|non-hispanic|\bno\b/i.test(userHisp));
     if (isYes) {
       return cleanOpts.find((o) => /hispanic|latino/i.test(o) && !/not\s*hispanic|non-hispanic|\bno\b/i.test(o)) || 'Yes';
@@ -971,7 +999,17 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
   // 4. VETERAN STATUS CLASSIFICATION
   const hasVeteran = lowerOpts.some((o) => /veteran|protected veteran/i.test(o));
   if (hasVeteran) {
-    const userVet = String(profile?.eeo?.veteran_status || profile?.eeo?.veteran || profile?.veteran_status || profile?._veteran || preferredAnswer || '').trim().toLowerCase();
+    const userVet = String(
+      profile?.eeo?.veteran_status
+      || profile?.eeo?.veteran
+      || profile?.veteran_status
+      || profile?._veteran
+      || profile?._applyWizzClientContext?.additional_information?.veteran_status
+      || profile?._dbClient?.veteran_status
+      || profile?._dbClient?.raw_profile_json?.additional_information?.veteran_status
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
     if (/\bi am a (protected )?veteran\b|^yes\b/i.test(userVet) && !/\bnot\b/i.test(userVet)) {
       return findOpt(/identify as one or more|i am a protected veteran|yes/i) || 'Yes';
     }
@@ -981,7 +1019,16 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
   // 5. DISABILITY STATUS CLASSIFICATION
   const hasDisability = lowerOpts.some((o) => /disability|impairment/i.test(o));
   if (hasDisability) {
-    const userDis = String(profile?.eeo?.disability || profile?.disability_status || preferredAnswer || '').trim().toLowerCase();
+    const userDis = String(
+      profile?.eeo?.disability_status
+      || profile?.eeo?.disability
+      || profile?.disability_status
+      || profile?._applyWizzClientContext?.additional_information?.disability_status
+      || profile?._dbClient?.disability_status
+      || profile?._dbClient?.raw_profile_json?.additional_information?.disability_status
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
     const isDisabilityYes = (/^yes\b|identify as having a disability/i.test(userDis) && !/do not have a disability|\bno\b/i.test(userDis));
     if (isDisabilityYes) {
       return findOpt(/yes.*have a disability|^yes\b/i) || cleanOpts.find((o) => /have a disability/i.test(o) && !/do not have/i.test(o)) || 'Yes';
@@ -1003,6 +1050,10 @@ export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '',
       return /^yes/i.test(preferredAnswer) ? (findOpt(/^yes/i) || 'Yes') : (findOpt(/^no/i) || 'No');
     }
     if (/sponsor|require.*visa|need.*h-?1b/i.test(labelNorm)) {
+      const sponRaw = profile?.work_auth?.sponsorship_needed ?? profile?.work_auth?.require_sponsorship ?? profile?._applyWizzClientContext?.additional_information?.require_future_sponsorship ?? profile?._applyWizzClientContext?.client?.sponsorship;
+      if (sponRaw === true || /^yes$/i.test(String(sponRaw || '').trim())) {
+        return findOpt(/^yes/i) || 'Yes';
+      }
       return findOpt(/^no/i) || 'No';
     }
     if (/authorized|eligible to work|18 years|over the age|agree|consent/i.test(labelNorm)) {
@@ -4027,8 +4078,10 @@ export async function fillGenderDropdown(page, gender = '', profile = null) {
   gender = wanted;
 
   const genderAlts = /female/i.test(gender)
-    ? [gender, 'Female', 'Decline to self-identify', 'I prefer not to say']
-    : [gender, 'Male', 'Decline to self-identify', 'I prefer not to say'];
+    ? [gender, 'Female', 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer']
+    : /^male\b/i.test(gender)
+      ? [gender, 'Male', 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer']
+      : [gender, 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer', 'Prefer not to say'];
 
   for (const label of ['Please select your gender.', 'Gender', 'Sex']) {
     const custom = await fillWorkdayCustomDropdown(page, { label, fieldType: 'dropdown' }, wanted);
@@ -4496,7 +4549,15 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
  * and unselects/clears all other race options.
  */
 export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
-  const result = await page.evaluate(() => {
+  const wantedRace = String(
+    profile?.eeo?.race
+    || profile?.race
+    || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+    || profile?._dbClient?.race
+    || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+    || 'Asian'
+  ).trim();
+  const result = await page.evaluate((targetRace) => {
     const allCbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
     const getLabel = (cb) => {
       const id = cb.id;
@@ -4516,19 +4577,31 @@ export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
     const raceBoxes = allCbs.filter((cb) => isRaceOption(getLabel(cb)));
     if (!raceBoxes.length) return { found: false };
 
-    let asianSelected = false;
+    let targetSelected = false;
     let unselectedCount = 0;
 
+    const tr = String(targetRace || 'Asian').toLowerCase();
+    const isNonAsianTarget = /white|black|african|native\s*hawaiian|pacific\s*islander|american\s*indian|alaska\s*native|two\s*or\s*more|decline|prefer\s*not|do\s*not\s*wish/i.test(tr) && !/asian/i.test(tr);
     const hasIndianSubOption = raceBoxes.some((cb) => /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(getLabel(cb)));
     const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
 
     for (const cb of raceBoxes) {
       const label = getLabel(cb);
-      const isAsian = hasIndianSubOption
-        ? /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(label)
-        : (/asian/i.test(label) && !/non-asian/i.test(label) && !nonIndianAsianSub.test(label));
+      let isTarget = false;
+      if (isNonAsianTarget) {
+        if (/white/i.test(tr)) isTarget = /white/i.test(label);
+        else if (/black|african/i.test(tr)) isTarget = /black|african/i.test(label);
+        else if (/native\s*hawaiian|pacific/i.test(tr)) isTarget = /native\s*hawaiian|pacific/i.test(label);
+        else if (/american\s*indian|alaska/i.test(tr)) isTarget = /american\s*indian|alaska/i.test(label);
+        else if (/two\s*or\s*more/i.test(tr)) isTarget = /two\s*or\s*more/i.test(label);
+        else if (/decline|prefer\s*not|do\s*not\s*wish/i.test(tr)) isTarget = /decline|prefer\s*not|do\s*not\s*wish/i.test(label);
+      } else {
+        isTarget = hasIndianSubOption
+          ? /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(label)
+          : (/asian/i.test(label) && !/non-asian/i.test(label) && !nonIndianAsianSub.test(label));
+      }
 
-      if (isAsian) {
+      if (isTarget) {
         if (!cb.checked) {
           cb.scrollIntoView({ block: 'center', behavior: 'instant' });
           cb.click();
@@ -4542,7 +4615,7 @@ export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
           cb.dispatchEvent(new Event('input', { bubbles: true }));
           cb.dispatchEvent(new Event('change', { bubbles: true }));
         }
-        asianSelected = cb.checked;
+        targetSelected = cb.checked;
       } else {
         // STRICTLY uncheck any other race checkbox
         if (cb.checked) {
@@ -4562,12 +4635,12 @@ export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
       }
     }
 
-    return { found: true, asianSelected, unselectedCount };
-  }).catch(() => ({ found: false }));
+    return { found: true, asianSelected: targetSelected, unselectedCount, targetRace };
+  }, wantedRace).catch(() => ({ found: false }));
 
   if (result.found) {
-    console.log(`    ✅ Race multi-checkbox: strictly selected Asian (asianSelected: ${result.asianSelected}, unselected others: ${result.unselectedCount})`);
-    recordField(profile, 'Race', 'Asian (United States of America)');
+    console.log(`    ✅ Race multi-checkbox: strictly selected ${result.targetRace} (selected: ${result.asianSelected}, unselected others: ${result.unselectedCount})`);
+    recordField(profile, 'Race', wantedRace);
     return true;
   }
   return false;
@@ -4593,23 +4666,33 @@ export async function handleVoluntaryDisclosuresStep(page, profile) {
   console.log(`    DOM record: gender="${before.gender.currentValue || '(empty)'}" vibeChecked=${before.vibeAck.checked}`);
 
   const resRace = profile?.eeo?.race
+    || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+    || profile?._dbClient?.race
+    || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
     || lookupResolvedAnswerFromProfile('Race / Ethnicity', profile)?.answer
     || lookupResolvedAnswerFromProfile('Race', profile)?.answer
     || 'Asian';
   const resGender = profile?.eeo?.gender
+    || profile?.gender
+    || profile?._applyWizzClientContext?.additional_information?.gender
+    || profile?._applyWizzClientContext?.client?.gender
+    || profile?._dbClient?.gender
+    || profile?._dbClient?.raw_profile_json?.additional_information?.gender
     || lookupResolvedAnswerFromProfile('Gender', profile)?.answer
-    || '';
-  const resVeteran = profile?.eeo?.veteran_status
-    || lookupResolvedAnswerFromProfile('Veteran Status', profile)?.answer
-    || lookupResolvedAnswerFromProfile('Are you a protected veteran?', profile)?.answer
-    || '';
+    || lookupResolvedAnswerFromProfile('Sex', profile)?.answer
+    || peekExpectedAnswer('Please select your gender.', profile)
+    || 'Decline to self-identify';
+  const resVeteran = resolveVeteranVoluntaryAnswer(profile);
   const resHispanic = profile?.eeo?.hispanic_latino
+    || profile?._applyWizzClientContext?.additional_information?.is_hispanic_latino
+    || profile?._dbClient?.hispanic_latino
+    || profile?._dbClient?.raw_profile_json?.additional_information?.is_hispanic_latino
     || lookupResolvedAnswerFromProfile('Are you Hispanic/Latino?', profile)?.answer
     || lookupResolvedAnswerFromProfile('Hispanic or Latino', profile)?.answer
     || peekExpectedAnswer('Are you Hispanic/Latino?', profile)
     || 'No';
 
-  // One efficient direct top-to-bottom pass: Race checkboxes (strictly Asian) → Race dropdown → Hispanic → Veteran → Gender
+  // One efficient direct top-to-bottom pass: Race checkboxes → Race dropdown → Hispanic → Veteran → Gender
   await fillRaceEthnicityCheckboxGroup(page, profile);
   await fillRaceEthnicityDropdown(page, resRace, profile);
   if (resHispanic) {
@@ -4618,12 +4701,8 @@ export async function handleVoluntaryDisclosuresStep(page, profile) {
       fieldType: 'dropdown',
     }, resHispanic);
   }
-  if (resVeteran) {
-    await fillVeteranStatusDropdown(page, resVeteran, profile);
-  }
-  if (resGender) {
-    await fillGenderDropdown(page, resGender, profile);
-  }
+  await fillVeteranStatusDropdown(page, resVeteran, profile);
+  await fillGenderDropdown(page, resGender, profile);
 
   // Consolidate all page agreements (Terms, VIBE, foregoing, consents) in one single bottom pass
   const agreements = await acknowledgeAllPageAgreements(page, profile, 'Voluntary Disclosures');
@@ -4635,22 +4714,26 @@ export async function handleVoluntaryDisclosuresStep(page, profile) {
     await ensureSelfIdentifyComplete(page, profile);
   }
 
+  // Sweep any remaining unfilled "Select One" dropdowns on Voluntary Disclosures so nothing stalls
+  await sweepAndFillAllRemainingDropdowns(page, profile, 'Voluntary Disclosures').catch(() => 0);
+
   // Strict required fields check: ONLY if genuinely mandatory EEO fields are missing do we fill them
   const discCheck = await checkVoluntaryDisclosuresRequiredFields(page, profile);
   if (discCheck.unfilledCount > 0) {
     console.log(`    ↻ Voluntary Disclosures missing ${discCheck.unfilledCount} required field(s): ${discCheck.missing.join(', ')} — filling missing`);
-    if (discCheck.missing.some((m) => /gender/i.test(m)) && resGender) {
+    if (discCheck.missing.some((m) => /gender/i.test(m))) {
       await fillGenderDropdown(page, resGender, profile);
     }
-    if (discCheck.missing.some((m) => /veteran/i.test(m)) && resVeteran) {
+    if (discCheck.missing.some((m) => /veteran/i.test(m))) {
       await fillVeteranStatusDropdown(page, resVeteran, profile);
     }
-    if (discCheck.missing.some((m) => /hispanic/i.test(m)) && resHispanic) {
+    if (discCheck.missing.some((m) => /hispanic/i.test(m))) {
       await fillWorkdayCustomDropdown(page, { label: 'Are you Hispanic/Latino?', fieldType: 'dropdown' }, resHispanic);
     }
     if (discCheck.missing.some((m) => /disability|self-identification/i.test(m))) {
       await ensureSelfIdentifyComplete(page, profile);
     }
+    await sweepAndFillAllRemainingDropdowns(page, profile, 'Voluntary Disclosures').catch(() => 0);
   }
 
   const after = await discoverVoluntaryDisclosureDom(page);
@@ -4681,11 +4764,27 @@ export async function sweepAndFillAllRemainingDropdowns(page, profile = null, st
 
     const dropdownButtons = await page.locator(DROPDOWN_TRIGGER_IN_FIELD).all();
     let handledInThisPass = 0;
+    const seenContainers = new Set();
 
     for (const btn of dropdownButtons) {
       if (!(await btn.isVisible().catch(() => false))) continue;
+      // Deduplicate by container and prefer the actual interactive button/combobox over wrapper divs
+      const containerKey = await btn.evaluate((el) => {
+        const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
+        if (!container) return '';
+        if (!container.dataset.autoSweepKey) {
+          container.dataset.autoSweepKey = `sw_${Math.random().toString(36).slice(2, 9)}`;
+        }
+        return container.dataset.autoSweepKey;
+      }).catch(() => '');
+      if (containerKey && seenContainers.has(containerKey)) continue;
+
       const text = (await btn.textContent().catch(() => '') || '').replace(/\s+/g, ' ').trim();
-      if (!text || /^select(\s+one)?\.?$/i.test(text)) {
+      const isUnselectedText = !text
+        || /^select(\s+one)?(\s+required)?\.?$/i.test(text)
+        || /\bselect\s+one\b/i.test(text);
+      if (isUnselectedText) {
+        if (containerKey) seenContainers.add(containerKey);
         const contextText = await btn.evaluate((el) => {
           const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
           return (container?.textContent || '').replace(/\s+/g, ' ').trim();
@@ -4703,11 +4802,17 @@ export async function sweepAndFillAllRemainingDropdowns(page, profile = null, st
           continue;
         }
 
+        // Resolve inner button/combobox if DROPDOWN_TRIGGER_IN_FIELD matched an outer selectWidget div
+        const clickTarget = await btn.evaluateHandle((el) => {
+          if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'combobox') return el;
+          return el.querySelector('button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="combobox"], button') || el;
+        }).then((h) => h.asElement()).catch(() => btn) || btn;
+
         console.log(`    🔍 [sweepDropdown] Opening unfilled dropdown (step: "${stepName}", context: "${contextText.slice(0, 60)}...")`);
         await page.keyboard.press('Escape').catch(() => {});
         await page.waitForTimeout(200);
-        await btn.scrollIntoViewIfNeeded().catch(() => {});
-        await btn.click({ force: true }).catch(() => btn.evaluate((el) => el.click()));
+        await clickTarget.scrollIntoViewIfNeeded().catch(() => {});
+        await clickTarget.click({ force: true }).catch(() => clickTarget.evaluate((el) => el.click()));
         await page.waitForTimeout(500);
 
         const livePromptOptions = await page.evaluate(() => {
