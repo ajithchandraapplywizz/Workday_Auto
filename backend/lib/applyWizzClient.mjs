@@ -820,6 +820,10 @@ export function buildResumeAnswerEntries(parsed = {}) {
   if (Array.isArray(parsed.skills) && parsed.skills.length) {
     add('resume skills', [...new Set(parsed.skills.map((skill) => String(skill).trim()).filter(Boolean))].slice(0, 2).join(', '), 'multi-select');
   }
+  if (parsed.certifications) {
+    add('resume certifications', parsed.certifications);
+    add('certifications', parsed.certifications);
+  }
   return entries;
 }
 

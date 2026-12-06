@@ -185,3 +185,68 @@ test('Fail-closed: Residence Status (UK&I) missing from profile does not guess f
   assert.equal(res.answer, null);
   assert.equal(res.source, 'unresolved');
 });
+
+test('Postal Code Error Recovery: evicts failed code, queries state-based N-digit code, and never repeats rejected code', async () => {
+  const profile = {
+    _isScanOnly: false,
+    personal: { postal_code: '12345', state: 'Telangana', country: 'India' },
+    _supabaseQa: { 'Postal Code*': '12345' },
+  };
+  const res = await synthesizeRemediationAnswer(
+    {
+      label: 'Postal Code*',
+      controlType: 'text',
+      currentValue: '12345',
+      isError: true,
+      errorText: 'Enter a postal code in the valid format: Postal code must be 6 digits',
+      domState: 'Telangana',
+      domCountry: 'India',
+    },
+    profile,
+    {
+      postalResolver: async ({ state, requiredDigits, exclude }) => {
+        assert.equal(state, 'Telangana');
+        assert.equal(requiredDigits, 6);
+        assert.ok(exclude.includes('12345'));
+        return '500001';
+      },
+    }
+  );
+  assert.equal(res.answer, '500001');
+  assert.equal(res.source, 'mini_dom_postal_state_lookup');
+  assert.ok(profile._failedPostalCodes.has('12345'));
+  assert.equal(profile._supabaseQa['Postal Code*'], undefined);
+  assert.equal(profile.personal.postal_code, '500001');
+});
+
+test('Skills Isolation: never enters Degree/Education into Type to Add Skills', async () => {
+  const res = await synthesizeRemediationAnswer(
+    {
+      label: 'Type to Add Skills*',
+      controlType: 'combobox',
+      automationId: 'formField-skills',
+    },
+    {
+      _isScanOnly: false,
+      skills: ["Master's Degree", 'Bachelor of Science', 'SQL', 'Python'],
+    }
+  );
+  assert.equal(res.answer, 'SQL');
+  assert.equal(res.source, 'mini_dom_skills_isolated');
+});
+
+test('Work Experience Instant Lookup: resolves Company and Location directly from candidate QA cache without LLM delay', async () => {
+  const profile = {
+    _isScanOnly: false,
+    _supabaseQa: {
+      work_experience_company: 'Acme Analytics Corp',
+      work_experience_location: 'Austin, TX',
+    },
+  };
+  const compRes = await synthesizeRemediationAnswer({ label: 'Company*', controlType: 'text' }, profile);
+  const locRes = await synthesizeRemediationAnswer({ label: 'Location*', controlType: 'text' }, profile);
+  assert.equal(compRes.answer, 'Acme Analytics Corp');
+  assert.equal(compRes.source, 'qa_bank_or_profile_experience');
+  assert.equal(locRes.answer, 'Austin, TX');
+  assert.equal(locRes.source, 'qa_bank_or_profile_experience');
+});

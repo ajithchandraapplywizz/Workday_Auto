@@ -386,8 +386,20 @@ export function parseResumeProfile(text = '') {
     .filter((l) => l.length >= 30 && !anyDatePattern.test(l) && !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{4})/i.test(l));
   const extractedDescription = bulletLines.slice(0, 2).join(' ');
 
+  const certIndex = lines.findIndex((line) => /^(?:licenses?\s*(?:&|and)\s*)?certifications?$/i.test(line));
+  const certEnd = certIndex >= 0
+    ? lines.findIndex((line, index) => index > certIndex && /^(education|projects|skills|achievements|publications|(?:professional\s+|work\s+)?experience|work\s+history)$/i.test(line))
+    : -1;
+  const certLines = certIndex >= 0
+    ? lines.slice(certIndex + 1, certEnd > certIndex ? certEnd : lines.length)
+      .map(cleanResumeLine)
+      .filter((l) => l.length >= 3 && l.length <= 160)
+    : [];
+  const certifications = [...new Set(certLines)].slice(0, 6).join(', ');
+
   return {
     skills: extractResumeSkillNames(raw),
+    certifications,
     education: {
       degree: credential.degree,
       major: credential.major,
@@ -600,6 +612,10 @@ export function inferAnswerFromResume(label, resumeText, field = {}) {
     const roles = experience.split('\n').filter(l => /intern|developer|engineer/i.test(l));
     if (roles.length >= 2) return String(Math.min(roles.length, 3));
     if (roles.length === 1) return '1';
+  }
+  if (/certificat|license/i.test(lower)) {
+    const parsedProf = parseResumeProfile(resumeText);
+    if (parsedProf?.certifications) return parsedProf.certifications;
   }
   if (/skill/i.test(lower) && skills) {
     const line = skills.split('\n').find(l => /languages?:/i.test(l));

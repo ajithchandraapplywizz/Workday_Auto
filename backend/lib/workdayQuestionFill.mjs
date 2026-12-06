@@ -465,7 +465,7 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
   await waitForDomSettled(page);
   await page.waitForTimeout(350);
 
-  const checked = await page.evaluate(({ agreementRes, skipRes, requiredOnly }) => {
+  const targets = await page.evaluate(({ agreementRes, skipRes }) => {
     const agreementPatterns = agreementRes.map((s) => new RegExp(s, 'i'));
     const skipPatterns = skipRes.map((s) => new RegExp(s, 'i'));
 
@@ -484,10 +484,13 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
       let label = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
       if (!label) label = cb.closest('label');
       if (!label) {
-        const field = cb.closest('[data-automation-id*="formField"]');
-        label = field?.querySelector('label, legend');
+        const field = cb.closest('[data-automation-id*="formField"], [role="group"]');
+        label = field?.querySelector('label, legend, [data-automation-id="fieldLabel"]');
       }
-      return (label?.textContent || cb.getAttribute('aria-label') || cb.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+      const ariaLbl = cb.getAttribute('aria-labelledby')
+        ? document.getElementById(cb.getAttribute('aria-labelledby'))?.textContent
+        : '';
+      return (label?.textContent || ariaLbl || cb.getAttribute('aria-label') || cb.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
     };
 
     const docHeight = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
@@ -495,55 +498,95 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
 
     const candidates = [];
     const seen = new Set();
+    const els = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
 
-    for (const cb of document.querySelectorAll('input[type="checkbox"]')) {
-      if (cb.checked || cb.disabled) continue;
+    for (let idx = 0; idx < els.length; idx++) {
+      const cb = els[idx];
+      const isRoleCb = cb.getAttribute('role') === 'checkbox';
+      const isChecked = isRoleCb ? cb.getAttribute('aria-checked') === 'true' : cb.checked;
+      const isDisabled = cb.disabled || cb.getAttribute('aria-disabled') === 'true';
+      if (isChecked || isDisabled) continue;
+
       const label = getLabel(cb);
       if (!label || seen.has(label)) continue;
-
-      // Never treat demographic, race, ethnicity, or question options as agreement checkboxes
       if (skipPatterns.some((re) => re.test(label))) continue;
 
       const rect = cb.getBoundingClientRect();
       const absTop = rect.top + window.scrollY;
       const inBottomHalf = absTop >= bottomCutoff;
-
-      // A checkbox MUST be an authentic agreement/consent/terms/privacy box to be checked here
       const agreement = isAgreement(label);
       if (!agreement && !(inBottomHalf && /confirm|certify|acknowledge|consent|agree|privacy|terms|statement|accurate|understand/i.test(label))) {
         continue;
       }
 
       seen.add(label);
-      candidates.push({ cb, label, absTop });
+      const marker = `wd-agree-${idx}`;
+      cb.setAttribute('data-wd-agree-target', marker);
+      candidates.push({ marker, label: label.slice(0, 120), absTop, isRoleCb, id: cb.id || '' });
     }
 
     candidates.sort((a, b) => b.absTop - a.absTop);
-
-    const checkedLabels = [];
-    for (const { cb, label } of candidates) {
-      if (cb.checked) continue;
-      cb.scrollIntoView({ block: 'center', behavior: 'instant' });
-      cb.click();
-      cb.dispatchEvent(new Event('input', { bubbles: true }));
-      cb.dispatchEvent(new Event('change', { bubbles: true }));
-      if (!cb.checked) {
-        const wrap = cb.closest('label') || cb.parentElement;
-        wrap?.click();
-      }
-      if (!cb.checked) {
-        cb.checked = true;
-        cb.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      if (cb.checked) checkedLabels.push(label.slice(0, 120));
-    }
-
-    return checkedLabels;
+    return candidates;
   }, {
     agreementRes: AGREEMENT_LABEL_RES.map((re) => re.source),
     skipRes: NON_AGREEMENT_CHECKBOX_RES.map((re) => re.source),
-    requiredOnly,
   }).catch(() => []);
+
+  const checked = [];
+  for (const target of targets) {
+    try {
+      const loc = page.locator(`[data-wd-agree-target="${target.marker}"]`).first();
+      await loc.scrollIntoViewIfNeeded().catch(() => {});
+
+      const isNowChecked = async () => loc.evaluate((el) => (
+        el.getAttribute('role') === 'checkbox' ? el.getAttribute('aria-checked') === 'true' : Boolean(el.checked)
+      )).catch(() => false);
+
+      // 1. Real Playwright click/check on the checkbox input or role="checkbox"
+      if (!target.isRoleCb) {
+        await loc.check({ force: true, timeout: 2500 }).catch(async () => {
+          await loc.click({ force: true, timeout: 2500 }).catch(() => {});
+        });
+      } else {
+        await loc.click({ force: true, timeout: 2500 }).catch(() => {});
+      }
+
+      // 2. If Workday renders an overlay/panel/label that intercepts clicks, click label[for] or checkboxPanel/parent
+      if (!(await isNowChecked()) && target.id) {
+        const lblLoc = page.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first();
+        if (await lblLoc.count().catch(() => 0)) {
+          await lblLoc.click({ force: true, timeout: 2000 }).catch(() => {});
+        }
+      }
+      if (!(await isNowChecked())) {
+        const panelLoc = loc.locator('xpath=ancestor::*[self::label or contains(@data-automation-id,"checkbox")][1]').first();
+        if (await panelLoc.count().catch(() => 0)) {
+          await panelLoc.click({ force: true, timeout: 2000 }).catch(() => {});
+        }
+      }
+      if (!(await isNowChecked())) {
+        await loc.evaluate((el) => {
+          el.focus();
+          el.click();
+          if (el.tagName === 'INPUT' && !el.checked) {
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked')?.set;
+            if (nativeSetter) nativeSetter.call(el, true);
+            else el.checked = true;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }).catch(() => {});
+      }
+
+      if (await isNowChecked()) {
+        checked.push(target.label);
+      }
+    } catch {}
+  }
+
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-wd-agree-target]').forEach((el) => el.removeAttribute('data-wd-agree-target'));
+  }).catch(() => {});
 
   if (checked.length === 0) {
     return 0;
@@ -1542,6 +1585,12 @@ async function resolveDropdownAnswer(page, profile, questionLabel, q, stepName) 
   }
   if (!answer) {
     answer = await matchQuestionToAnswer(questionLabel, profile);
+  }
+  if (!answer && !/(?:gender|sex\b|race|ethnicity|veteran|disability|hispanic|latino|residen|visa|citizen|license|bar\s*admission)/i.test(questionLabel)) {
+    const opts = Array.isArray(q?.options) ? q.options : [];
+    const fallbackOpt = opts.find((o) => /\bnot\s*applicable\b|^n\/?a$|\bnot\s*there\b|\bnone\b/i.test(String(o).trim()))
+      || opts.find((o) => /^other\b/i.test(String(o).trim()));
+    answer = fallbackOpt ? String(fallbackOpt).trim() : 'Not Applicable';
   }
   return answer;
 }

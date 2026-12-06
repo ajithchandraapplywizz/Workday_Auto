@@ -533,8 +533,8 @@ export async function runResolvingWorkerPool(options = {}) {
             }
 // [SILENCED]             console.log(`${'─'.repeat(64)}`);
 
-            // Recalculate unanswered questions strictly after 5-tier resolution
-            const unanswered = structuredAnswers
+            // Recalculate unanswered questions strictly after 5-tier resolution + Mini DOM Agent Safe Answer Policy
+            const rawUnanswered = structuredAnswers
               .filter(q => (!q.answer || !q.is_answered) && q.is_required)
               .map(q => ({
                 question: q.question,
@@ -545,10 +545,31 @@ export async function runResolvingWorkerPool(options = {}) {
                 reason: 'missing_required_answer',
               }));
 
-            const unansweredCount = unanswered.length;
-            // STRICT INSTRUCTION: Every application is resolved across 5 tiers with client details and mandatorily marked as ready_for_review
-            const isFully = true;
-            const clientStatus = 'ready_for_review';
+            const { synthesizeRemediationAnswer } = await import('./miniDomAgent.mjs');
+            const finalUnanswered = [];
+            for (const uq of rawUnanswered) {
+              const rem = await synthesizeRemediationAnswer({
+                label: uq.question,
+                controlType: uq.field_type || 'text',
+                options: uq.options || [],
+              }, profile).catch(() => null);
+              if (rem?.answer) {
+                const matchRow = structuredAnswers.find(s => s.question === uq.question);
+                if (matchRow) {
+                  matchRow.answer = String(rem.answer);
+                  matchRow.is_answered = true;
+                  matchRow.tier = 5;
+                  matchRow.source = rem.source || 'safe_answer_policy';
+                  matchRow.raw_source = rem.source || 'safe_answer_policy';
+                }
+              } else {
+                finalUnanswered.push(uq);
+              }
+            }
+
+            const unansweredCount = finalUnanswered.length;
+            const isFully = unansweredCount === 0 && (structuredAnswers.length > 0 || totalQCount === 0);
+            const clientStatus = isFully ? 'ready_for_review' : 'needs_answers';
             const answeredTotal = structuredAnswers.filter(q => q.is_answered).length;
 
             // Silent resolution in background without logging to stdout to save CPU/memory and log storage
@@ -562,8 +583,8 @@ export async function runResolvingWorkerPool(options = {}) {
               roleTitle,
               scrapedQuestions: questions,
               resolvedAnswers: structuredAnswers,
-              unansweredQuestions: [],
-              unansweredCount: 0,
+              unansweredQuestions: finalUnanswered,
+              unansweredCount,
               screenshotUrl: null, // STRICT POLICY: Scanned review screenshot belongs in scanned_jobs only; job_distributions screenshot is authentic post-submission proof only
               status: clientStatus,
               clients: [{
@@ -571,8 +592,8 @@ export async function runResolvingWorkerPool(options = {}) {
                 jobId: job.id,
                 jobUrl: job.job_url,
                 resolvedAnswers: structuredAnswers,
-                unansweredQuestions: [],
-                unansweredCount: 0,
+                unansweredQuestions: finalUnanswered,
+                unansweredCount,
                 isFullyAnswered: isFully,
                 screenshotUrl: null,
                 status: clientStatus,

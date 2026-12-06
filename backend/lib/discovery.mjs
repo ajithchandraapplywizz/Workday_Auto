@@ -1409,7 +1409,7 @@ export async function extractJobRoleFromDom(page, fallbackUrl = '') {
 }
 
 // ─── Workday form discovery (JD → Apply → auth gateway) ─────────────────────
-export async function discoverApplicationForm(page, originalUrl, { mode = 'signin', profile = null, applywizzId = null } = {}) {
+export async function discoverApplicationForm(page, originalUrl, { mode = 'signin', profile = null, applywizzId = null, isScan = false } = {}) {
   const currentUrl = page.url();
 
   if (!isWorkdayUrl(currentUrl) && !isWorkdayUrl(originalUrl)) {
@@ -1656,8 +1656,40 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
 
       await humanAuthClick(page, applyBtn, { postDelayMin: 1200, postDelayMax: 1800 });
 
-      // STRICT POLICY: Always select "Autofill with Resume" / "Apply with Resume" for ALL scanners and submitters.
-      // Never fall back to "Apply Manually".
+      const isScanMode = Boolean(
+        isScan === true
+        || mode === 'scan'
+        || mode === 'scanner'
+        || mode === 'interactive'
+        || profile?._isScanOnly
+        || profile?._isScanning
+        || profile?._isClusterBlueprint
+        || profile?._scanMode
+      );
+
+      const useLastApplicationSelectors = [
+        '[data-automation-id="useMyLastApplication"]',
+        'a[data-automation-id="useMyLastApplication"]',
+        'button[data-automation-id="useMyLastApplication"]',
+        'button[data-automation-id*="lastApplication" i]',
+        'a[href*="useMyLastApplication"]',
+        'a:has-text("Use My Last Application")',
+        'button:has-text("Use My Last Application")',
+        'span:has-text("Use My Last Application")',
+        'div:has-text("Use My Last Application")',
+      ];
+
+      const applyManuallySelectors = [
+        '[data-automation-id="applyManually"]',
+        'a[data-automation-id="applyManually"]',
+        'button[data-automation-id="applyManually"]',
+        'a[href*="applyManually"]',
+        'a:has-text("Apply Manually")',
+        'button:has-text("Apply Manually")',
+        'span:has-text("Apply Manually")',
+        'div:has-text("Apply Manually")',
+      ];
+
       const autofillApplySelectors = [
         '[data-automation-id="autofillWithResume"]',
         '[data-automation-id="applyWithResume"]',
@@ -1677,31 +1709,103 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
       ];
 
       let optionClicked = false;
-      console.log(`   Selecting "Autofill with Resume / Apply with Resume" (strict) for client "${clientAwlId || 'candidate'}"...`);
 
-      if (!optionClicked) {
-        console.log('   Waiting for "Autofill with Resume" / "Apply with Resume" popup option...');
-        for (let attempt = 0; attempt < 12; attempt++) {
-          for (const sel of autofillApplySelectors) {
-            try {
-              const opt = await page.$(sel);
-              if (opt && await opt.isVisible().catch(() => false)) {
-                const optText = (await opt.textContent().catch(() => '')).trim();
-                console.log(`   Selecting Workday apply option: "${optText || 'Autofill with Resume'}"...`);
-                await humanAuthClick(page, opt, { postDelayMin: 1000, postDelayMax: 1600 });
-                optionClicked = true;
-                break;
+      const clickVisibleApplyOption = async (selectors, labelFallback) => {
+        for (const sel of selectors) {
+          try {
+            const opt = await page.$(sel);
+            if (opt && await opt.isVisible().catch(() => false)) {
+              const optText = (await opt.textContent().catch(() => '')).trim();
+              console.log(`   Selecting Workday apply option: "${optText || labelFallback}"...`);
+              await opt.scrollIntoViewIfNeeded().catch(() => {});
+              await humanAuthClick(page, opt, { postDelayMin: 600, postDelayMax: 1000 });
+              // Effortless confirmation: if popup option stayed visible, force-click its interactive anchor/button
+              await page.waitForTimeout(350).catch(() => {});
+              if (await opt.isVisible().catch(() => false)) {
+                await opt.click({ force: true, timeout: 3000 }).catch(async () => {
+                  await opt.evaluate((el) => (el.closest('a, button, [role="button"]') || el).click()).catch(() => {});
+                });
               }
-            } catch {}
-          }
-          if (optionClicked) break;
-          // If direct transition to auth, resume-upload gateway, or wizard occurred without popup
-          const curUrl = page.url();
-          if (curUrl.includes('/login') || /autofillWithResume|applyWithResume/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+              return true;
+            }
+          } catch {}
+        }
+        return false;
+      };
+
+      const hasVisibleApplyOption = async (selectors) => {
+        for (const sel of selectors) {
+          try {
+            const opt = await page.$(sel);
+            if (opt && await opt.isVisible().catch(() => false)) return true;
+          } catch {}
+        }
+        return false;
+      };
+
+      // 2a. If candidate (AWL-ID + email) has already applied to this company, try "Use My Last Application" first
+      if (hasPriorApp) {
+        console.log(`   Prior application detected for "${clientAwlId || 'candidate'}" at "${company}" — checking for "Use My Last Application"...`);
+        for (let attempt = 0; attempt < 5; attempt++) {
+          if (await clickVisibleApplyOption(useLastApplicationSelectors, 'Use My Last Application')) {
             optionClicked = true;
             break;
           }
-          await page.waitForTimeout(600).catch(() => {});
+          const curUrl = page.url();
+          if (curUrl.includes('/login') || /useMyLastApplication|applyManually|autofillWithResume|applyWithResume/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+            optionClicked = true;
+            break;
+          }
+          await page.waitForTimeout(400).catch(() => {});
+        }
+      }
+
+      // 2b. Stage 1 (Scanner): strictly "Apply Manually".
+      //     Stage 3 (Submitter): prefer "Autofill with Resume", else fall back cleanly to "Apply Manually".
+      if (!optionClicked) {
+        if (isScanMode) {
+          console.log(`   Selecting "Apply Manually (Stage 1 Scanner strict)" for client "${clientAwlId || 'candidate'}"...`);
+          for (let attempt = 0; attempt < 12; attempt++) {
+            if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
+              optionClicked = true;
+              break;
+            }
+            const curUrl = page.url();
+            if (curUrl.includes('/login') || /applyManually|autofillWithResume|applyWithResume|useMyLastApplication/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+              optionClicked = true;
+              break;
+            }
+            await page.waitForTimeout(500).catch(() => {});
+          }
+        } else {
+          console.log(`   Selecting "Autofill with Resume" (with fallback to "Apply Manually") for client "${clientAwlId || 'candidate'}"...`);
+          for (let attempt = 0; attempt < 10; attempt++) {
+            if (await clickVisibleApplyOption(autofillApplySelectors, 'Autofill with Resume')) {
+              optionClicked = true;
+              break;
+            }
+            // If the popup is already rendered with "Apply Manually" but no "Autofill with Resume" after a brief hydration check, fall back immediately
+            if (attempt >= 1 && await hasVisibleApplyOption(applyManuallySelectors)) {
+              console.log('   ℹ️ "Autofill with Resume" not offered on this Workday popup — falling back to "Apply Manually"...');
+              if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
+                optionClicked = true;
+                break;
+              }
+            }
+            const curUrl = page.url();
+            if (curUrl.includes('/login') || /applyManually|autofillWithResume|applyWithResume|useMyLastApplication/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+              optionClicked = true;
+              break;
+            }
+            await page.waitForTimeout(500).catch(() => {});
+          }
+          // Final else fallback if neither clicked yet
+          if (!optionClicked) {
+            if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
+              console.log('   ✅ Fallback clicked "Apply Manually" cleanly.');
+              optionClicked = true;
+            }
+          }
         }
       }
 

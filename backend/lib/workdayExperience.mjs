@@ -9,6 +9,7 @@ import { fillApplicationQuestionField } from './workdayQuestionFill.mjs';
 import { handleDropdown, handleHierarchicalDropdown, handleSearchableDropdown, clickVisiblePromptOption, clickFirstVisiblePromptOption, typeAndClickOption, safeTypeSearchBox } from './fields.mjs';
 import { resolveField, mapLabelToProfileValue, getNestedValue } from './planner.mjs';
 import { lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
+import { lookupSupabaseAnswerSync, upsertSupabaseAnswers } from './supabaseClient.mjs';
 import { createQAStore, saveAnswerToYaml } from './qaStore.mjs';
 import { lookupDefaultAnswer, leadingYesNo, selectionMatchesAnswer } from './workdayDefaults.mjs';
 import { getWorkdayTenant } from './discovery.mjs';
@@ -1626,18 +1627,84 @@ export async function resolveAnswer(label, profileKey, labelText, profile, qaSto
     return resolveDateFieldAnswer(profileKey, profile);
   }
 
-  // Work Experience fields must STRICTLY resolve from candidate's genuine profile first!
+  // Check Stage 2 pre-resolved JSON answers first for fast Stage 3 fill (for non-experience-text/non-date fields)
+  if (!['experience.current_company', 'experience.current_title', 'experience.location'].includes(profileKey) && profile?._resolvedAnswersMap instanceof Map) {
+    const normLbl = String(labelText || '').toLowerCase().replace(/[\s*:]+$/, '').trim();
+    const hit = profile._resolvedAnswersMap.get(labelText)
+      || profile._resolvedAnswersMap.get(normLbl)
+      || profile._resolvedAnswersMap.get(String(labelText || '').trim());
+    const hitVal = hit && typeof hit === 'object' ? (hit.answer ?? hit.value) : hit;
+    if (hitVal !== undefined && hitVal !== null && String(hitVal).trim() !== '') {
+      return String(hitVal).trim();
+    }
+  }
+
+  // Work Experience fields must STRICTLY resolve from candidate's QA bank / genuine profile first!
+  const awlIdForCache = String(profile?._applyWizzId || profile?.applywizz_id || profile?._dbClient?.applywizz_id || '').trim();
+  const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const cacheExpAnswer = (normKey, val) => {
+    if (!awlIdForCache || !val || isScanBypass) return;
+    upsertSupabaseAnswers(awlIdForCache, [{
+      question: normKey,
+      questionNormalized: normKey,
+      answer: String(val),
+      source: 'profile_experience',
+      fieldType: 'text',
+    }]).catch(() => {});
+  };
+
+  const unwrapQaVal = (v) => (v && typeof v === 'object' ? String(v.answer ?? v.value ?? '').trim() : String(v || '').trim());
+
+  const isValidExpText = (v) => {
+    const s = String(v ?? '').trim();
+    if (!s || /^(?:n\/?a|none|null|undefined|present|current)$/i.test(s)) return false;
+    if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,/-]+\d{2,4}$/i.test(s)) return false;
+    if (/^\d{1,2}[\/-]\d{2,4}$/.test(s) || /^\d{4}[\/-]\d{1,2}(?:[\/-]\d{1,2})?$/.test(s) || /^\d{4}$/.test(s)) return false;
+    return true;
+  };
+  const pickExp = (...vals) => vals.find(isValidExpText) || null;
+
   if (profileKey === 'experience.current_company') {
-    const comp = profile?.experience?.current_company || profile?.experience?.company;
-    if (comp) return String(comp);
+    const comp = pickExp(
+      profile?.experience?.current_company,
+      profile?.experience?.company,
+      profile?.work_experience?.[0]?.company,
+      profile?._dbClient?.latest_company,
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_company', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('company', profile)),
+    );
+    if (comp) {
+      cacheExpAnswer('work_experience_company', comp);
+      return String(comp).trim();
+    }
   }
   if (profileKey === 'experience.current_title') {
-    const title = profile?.experience?.current_title || profile?.experience?.role || profile?.experience?.title;
-    if (title) return String(title);
+    const title = pickExp(
+      profile?.experience?.current_title,
+      profile?.experience?.role,
+      profile?.experience?.title,
+      profile?.work_experience?.[0]?.job_title,
+      profile?._dbClient?.latest_job_title,
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_title', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('job title', profile)),
+    );
+    if (title) {
+      cacheExpAnswer('work_experience_title', title);
+      return String(title).trim();
+    }
   }
   if (profileKey === 'experience.location') {
-    const loc = profile?.experience?.location;
-    if (loc) return String(loc);
+    const loc = pickExp(
+      profile?.experience?.location,
+      profile?.work_experience?.[0]?.location,
+      [profile?.personal?.city, profile?.personal?.state].filter(Boolean).join(', '),
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_location', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('location', profile)),
+    );
+    if (loc) {
+      cacheExpAnswer('work_experience_location', loc);
+      return String(loc).trim();
+    }
   }
   if (profileKey === 'experience.description' || /role\s*description|job\s*description/i.test(labelText || '')) {
     const desc = await resolveCandidateRoleDescription(profile, { page, qaStore });
@@ -1771,7 +1838,7 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
 
   // Required-only mode — except Job Title / Company that must always be set when
   // the work row is open. Dates use their own * / spin-map filler below.
-  if (!isDateField && profile?._fillOptionalFields !== true && !alwaysFill) {
+  if (!isDateField && profile?._fillOptionalFields !== true) {
     // Secret Feature: If a field is "Category", check if there is a delete button on the right and delete the row!
     if (/category/i.test(label)) {
       console.log(`    🔍 [Step 2 Secret Feature] "Category" field detected ("${label}") — attempting right-side delete button skip...`);
@@ -1830,7 +1897,7 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
         value: answer,
         mode: type,
         preserveExisting: true,
-        requiredOnly: Boolean(answer) ? false : (profile?._fillOptionalFields !== true && !alwaysFill),
+        requiredOnly: profile?._fillOptionalFields !== true,
       });
       if (result.skippedOptional) {
         logBlock(sectionName, label, result.attempts);
@@ -2038,20 +2105,20 @@ async function ensureCurrentlyWorkHere(page, currentlyWorking = false) {
 }
 
 const WORK_FIELDS = [
-  { label: 'Job Title', labelPattern: '^Job\\s*Title', automationId: 'jobTitle', key: 'experience.current_title', type: 'text', alwaysFill: true },
-  { label: 'Company', labelPattern: '^Company', automationId: 'company', key: 'experience.current_company', type: 'text', alwaysFill: true },
+  { label: 'Job Title', labelPattern: '^Job\\s*Title', automationId: 'jobTitle', key: 'experience.current_title', type: 'text' },
+  { label: 'Company', labelPattern: '^Company', automationId: 'company', key: 'experience.current_company', type: 'text' },
   { label: 'Location', labelPattern: '^Location', automationId: 'location', key: 'experience.location', type: 'text' },
-  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'experience.from_date', type: 'monthyear', alwaysFill: true },
-  { label: 'To', labelPattern: '^To\\b(?!\\s*year)|^End\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'experience.to_date', type: 'monthyear', alwaysFill: true },
+  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'experience.from_date', type: 'monthyear' },
+  { label: 'To', labelPattern: '^To\\b(?!\\s*year)|^End\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'experience.to_date', type: 'monthyear' },
   { label: 'Role Description', labelPattern: 'Role\\s*Description', automationId: 'description', key: 'experience.description', type: 'textarea' },
 ];
 
 const EDUCATION_CORE_FIELDS = [
-  { label: 'School or University', labelPattern: 'School\\s*or\\s*University|^School$', automationId: 'school', key: 'education.university', type: 'typeahead', alwaysFill: true },
-  { label: 'Degree', labelPattern: '^\\*?\\s*Degree', automationId: 'degree', key: 'education.degree', type: 'searchable', alwaysFill: true },
-  { label: 'Field of Study', labelPattern: 'Field\\s*of\\s*Study|^Major$', automationId: 'fieldOfStudy', key: 'education.major', type: 'fieldofstudy', alwaysFill: true },
-  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^First\\s*Year|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'education.from_year', type: 'year', alwaysFill: true },
-  { label: 'To', labelPattern: '^To\\b|^End\\s*(Date|Month|Year)?|^Last\\s*Year|^Expected\\s*Graduation|^Graduation\\s*(Date|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'education.to_year', type: 'year', alwaysFill: true },
+  { label: 'School or University', labelPattern: 'School\\s*or\\s*University|^School$', automationId: 'school', key: 'education.university', type: 'typeahead' },
+  { label: 'Degree', labelPattern: '^\\*?\\s*Degree', automationId: 'degree', key: 'education.degree', type: 'searchable' },
+  { label: 'Field of Study', labelPattern: 'Field\\s*of\\s*Study|^Major$', automationId: 'fieldOfStudy', key: 'education.major', type: 'fieldofstudy' },
+  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^First\\s*Year|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'education.from_year', type: 'year' },
+  { label: 'To', labelPattern: '^To\\b|^End\\s*(Date|Month|Year)?|^Last\\s*Year|^Expected\\s*Graduation|^Graduation\\s*(Date|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'education.to_year', type: 'year' },
 ];
 
 /**
@@ -2271,31 +2338,57 @@ export async function pruneExtraExperienceAndEducationEntries(page) {
     {
       name: 'Work Experience',
       scopeSel: '[data-automation-id="workExperienceSection"], [data-automation-id*="workExperience" i]',
+      headingRe: '^work\\s+experience$',
     },
     {
       name: 'Education',
       scopeSel: '[data-automation-id="educationSection"], [data-automation-id*="education" i]',
+      headingRe: '^education$',
     },
   ];
 
   for (const sec of sections) {
     for (let pass = 0; pass < 15; pass++) {
-      const removedOne = await page.evaluate((sel) => {
+      const removedOne = await page.evaluate(({ sel, headingRe }) => {
         const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
         const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
-        const scopes = Array.from(document.querySelectorAll(sel));
+        let scopes = Array.from(document.querySelectorAll(sel));
+
+        // Fallback: locate section container by heading text if automation-id differs
+        if (!scopes.length && headingRe) {
+          const re = new RegExp(headingRe, 'i');
+          const headings = Array.from(document.querySelectorAll('h2, h3, h4, legend, [role="heading"]'));
+          for (const h of headings) {
+            if (!isVisible(h)) continue;
+            if (re.test(norm(h.textContent))) {
+              const container = h.closest('section, [data-automation-id*="Section" i], [role="region"], div') || h.parentElement;
+              if (container) scopes.push(container);
+            }
+          }
+        }
         if (!scopes.length) return false;
 
         const btnSet = new Set();
+        const deleteBtnSelector = [
+          'button[data-automation-id="panel-set-delete-button"]',
+          'button[data-automation-id*="delete" i]',
+          'button[data-automation-id*="remove" i]',
+          'button[aria-label*="delete" i]',
+          'button[aria-label*="remove" i]',
+          'button[title*="delete" i]',
+          'button[title*="remove" i]',
+          '[role="button"][aria-label*="delete" i]',
+          '[role="button"][aria-label*="remove" i]',
+        ].join(', ');
+
         for (const scope of scopes) {
-          const btns = scope.querySelectorAll(
-            'button[data-automation-id="panel-set-delete-button"], button[data-automation-id*="delete" i], button[aria-label*="delete" i], button[aria-label*="remove" i]'
-          );
+          const btns = scope.querySelectorAll(deleteBtnSelector);
           for (const btn of btns) {
             if (!isVisible(btn)) continue;
             const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
             const aria = norm(btn.getAttribute('aria-label') || '').toLowerCase();
-            if (auto.includes('file') || aria.includes('file') || aria.includes('resume')) continue;
+            const title = norm(btn.getAttribute('title') || '').toLowerCase();
+            if (auto.includes('file') || aria.includes('file') || aria.includes('resume') || title.includes('file')) continue;
             btnSet.add(btn);
           }
         }
@@ -2308,7 +2401,7 @@ export async function pruneExtraExperienceAndEducationEntries(page) {
         target.scrollIntoView?.({ block: 'center' });
         target.click();
         return true;
-      }, sec.scopeSel).catch(() => false);
+      }, { sel: sec.scopeSel, headingRe: sec.headingRe }).catch(() => false);
 
       if (!removedOne) break;
       totalRemoved++;
@@ -2438,13 +2531,13 @@ export async function handleStep2MyExperience(page, profile = {}) {
 
   const workOnPage = await sectionPresentOnPage(page, 'work');
   const workExpanded = workOnPage && await sectionHasVisibleFields(page, 'work');
-  let workRequired = workOnPage && !workExpanded && (forceWork || fillOptional || hasCandidateWorkData || await isSectionRequiredInDom(page, 'work'));
+  let workRequired = workOnPage && !workExpanded && (forceWork || fillOptional || await isSectionRequiredInDom(page, 'work'));
   const hasWorkSection = workExpanded || workRequired;
 
   const educationOnPage = await sectionPresentOnPage(page, 'education');
   const educationExpanded = educationOnPage && await sectionHasVisibleFields(page, 'education');
   let educationRequired = educationOnPage && !educationExpanded
-    && (forceEdu || fillOptional || hasCandidateEduData || await isSectionRequiredInDom(page, 'education'));
+    && (forceEdu || fillOptional || await isSectionRequiredInDom(page, 'education'));
   const hasEducationSection = educationExpanded || educationRequired;
 
   if (forceWork || forceEdu) {
@@ -2596,6 +2689,9 @@ export async function handleStep2MyExperience(page, profile = {}) {
       }
     }
   }
+
+  // Final safety pass: ensure Stage 3 Autofill with Resume never leaves >1 Work Experience or Education card
+  await pruneExtraExperienceAndEducationEntries(page);
 
   const skipNote = skipped > 0 ? `, ${skipped} skipped (section not on page)` : '';
   console.log(`  ✓ My Experience done: ${filled} filled, ${failed} failed${skipNote}`);

@@ -550,7 +550,7 @@ export async function executeWorkerTask({
   // Immediately notify Supabase & Frontend dashboard of Active / In-Progress status
   await updateWorkerStatus(workerId, { state: 'in_flight' }).catch(() => {});
   if (queueTaskId) {
-    await updateQueueTaskStatus(queueTaskId, { status: 'processing', workerId }).catch(() => {});
+    await updateQueueTaskStatus(queueTaskId, { status: 'scanning', workerId }).catch(() => {});
   }
   await upsertSupabaseApplication({
     applywizzId,
@@ -929,7 +929,7 @@ export async function executeWorkerTask({
           } catch {}
 
           unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+          await browser.close().catch(() => {});
           if (queueTaskId) {
             await updateQueueTaskStatus(queueTaskId, { status: 'already_applied', errorMessage: null, screenshotPath: alreadyShotUrl });
           }
@@ -1327,8 +1327,12 @@ export async function executeWorkerTask({
             }
           } catch {}
 
-          unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+          if (headless || isLinkExpired) {
+            unregisterActiveBrowser(browser, workerId);
+            await browser.close().catch(() => {});
+          } else {
+            console.log(`🛡️ [BROWSER GUARD] [${workerId}] Auth not completed yet — keeping headed browser open instead of closing.`);
+          }
           if (queueTaskId) await updateQueueTaskStatus(queueTaskId, { status: 'failed', errorMessage: failReasonText, screenshotPath: authShotUrl });
 
           const distId = task.distribution_id || task.distributionId || task.id;
@@ -1483,54 +1487,15 @@ export async function executeWorkerTask({
         ? reviewRecoveryPayload.forcedSections
         : ['work'];
       console.log(`   🔄 [${workerId}] [REVIEW RECOVERY] Closing application & remembering error field(s): [${forcedList.join(', ')}] (errors: ${JSON.stringify(reviewErrors)}). Re-opening fresh form...`);
-      appLog(10, `Review Submit raised error (${reviewErrors.join('; ') || forcedList.join(', ')}). Closing & re-opening application to fill required recovery field(s)...`);
+      appLog(10, `Review Submit raised error (${reviewErrors.join('; ') || forcedList.join(', ')}). Keeping browser open and recovering required field(s) in-place...`);
 
       profile._forcedRequiredSections = new Set(forcedList);
       profile._reviewValidationErrors = reviewErrors;
       task._forcedRequiredSections = [...forcedList];
       task._reviewValidationErrors = [...reviewErrors];
 
-      // 1. Immediately close current application browser/context
-      try { unregisterWorkerContext(workerId); } catch {}
-      try { if (page && !page.isClosed()) await page.close().catch(() => {}); } catch {}
-      try { if (context) await context.close().catch(() => {}); } catch {}
-      try { if (browser) await browser.close().catch(() => {}); } catch {}
-      try { unregisterActiveBrowser(browser, workerId); } catch {}
-      page = null;
-      context = null;
-      browser = null;
-
-      await new Promise((r) => setTimeout(r, 1500));
-
-      // 2. Re-open same application form in a fresh browser/context with DOM recovery active
-      await acquireBrowserSlot(workerId);
-      const releaseRecoveryLock = await acquireBrowserLaunchLock(workerId);
-      try {
-        browser = await chromium.launch({
-          headless: Boolean(headless),
-          channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
-          args: LEAN_CHROMIUM_ARGS,
-        });
-      } finally {
-        try { releaseRecoveryLock(); } catch {}
-      }
-      registerActiveBrowser(browser, {
-        role: (options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? 'submit' : 'scan',
-        workerId,
-      });
-      context = await browser.newContext({
-        viewport: { width: 1280, height: 900 },
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        locale: 'en-US',
-        timezoneId: 'America/New_York',
-      });
-      await context.clearCookies().catch(() => {});
-      await context.clearPermissions().catch(() => {});
-      await context.addInitScript(() => {
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-      }).catch(() => {});
-      page = await context.newPage();
-      registerWorkerContext(workerId, { browser, context, page, taskId, applywizzId });
+      // Keep the existing browser/context/page open (never close mid-submission) and re-run form recovery in-place
+      await page.waitForTimeout(800).catch(() => {});
 
       const recoveryPlan = {
         company: company || profile._company || 'Workday',
@@ -2276,6 +2241,7 @@ export async function executeWorkerTask({
             company,
             roleTitle: roleTitle || profile._roleTitle || 'Workday Application',
             resolvedAnswersJson: profile._scrapedReviewFields || [],
+            unansweredQuestions,
             isFullyAnswered: unansweredCount === 0,
             unansweredCount,
             status: unansweredCount === 0 ? 'ready_for_review' : 'needs_answers',
@@ -2463,40 +2429,6 @@ export async function executeWorkerTask({
     taskStatus = 'error';
     return { status: 'error', error: err.message, cacheHit, screenshotUrl: errShotUrl, stoppedAtStep: errStep };
   } finally {
-    const isTerminalOutcome = Boolean(
-      profile?._reachedReviewOrSubmit ||
-      hasBrowserReachedReview(browser) ||
-      taskStatus === 'submitted' ||
-      taskStatus === 'reached-review' ||
-      taskStatus === 'reached_review' ||
-      taskStatus === 'ready_for_review' ||
-      taskStatus === 'already_applied' ||
-      taskStatus === 'job_expired' ||
-      taskStatus === 'needs_assessment' ||
-      taskStatus === 'zoho_not_connected' ||
-      taskStatus === 'password_reset_pending' ||
-      taskStatus === 'stopped' ||
-      isGlobalStopRequested() ||
-      isScanStopRequested() ||
-      isSubmitStopRequested()
-    );
-    if (!headless && browser && typeof browser.isConnected === 'function' && browser.isConnected() && !isTerminalOutcome) {
-      console.log(`\n🛡️ [BROWSER GUARD] [${workerId}] Browser has NOT reached Review & Submit yet (status="${taskStatus || 'unknown'}", step="${profile?._currentStep || 'Unknown'}"). Keeping browser open until Review & Submit is reached or window is closed.`);
-      while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
-        try {
-          if (page && !page.isClosed()) {
-            const { detectWorkdayStep, isWorkdayReviewPage, isWorkdaySubmissionSuccess } = await import('./stateDetector.mjs');
-            const curStep = await detectWorkdayStep(page).catch(() => null);
-            if (curStep === 'Review' || curStep === 'Submitted' || await isWorkdayReviewPage(page).catch(() => false) || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
-              markBrowserReachedReview(browser);
-              console.log(`✅ [BROWSER GUARD] [${workerId}] Page reached "${curStep || 'Review & Submit'}" — releasing browser hold.`);
-              break;
-            }
-          }
-        } catch {}
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-    }
     try { unregisterWorkerContext(workerId); } catch {}
     try { await updateWorkerStatus(workerId, { state: 'idle', current_application_id: null }); } catch {}
     try { if (page && !page.isClosed()) await page.close().catch(() => {}); } catch {}

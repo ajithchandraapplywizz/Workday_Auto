@@ -9,6 +9,51 @@ import { normalizeLabel } from './qaStore.mjs';
 import { fuzzyScore, tokenSetRatio } from './fields.mjs';
 import { alignAnswerToWorkdayOptions, stripWorkdayQuestionLabel, resolveCompanyEmail } from './applyWizzClient.mjs';
 import { sanitizePersonNameText } from './personName.mjs';
+import { isSkippableUnimportantLabel } from './scanFieldFilter.mjs';
+
+function isNoiseQuestionLabel(rawLabel = '') {
+  const s = String(rawLabel || '').trim();
+  if (!s) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+  if (/^current value is\b/i.test(s)) return true;
+  if (/press delete to clear value/i.test(s)) return true;
+  if (/^(multiselect input container|prompt selection label|items selected|settings selector button|language selector button)$/i.test(s)) return true;
+  if (/^(indicates a required field|application questions\s*\d+\s*of\s*\d*)$/i.test(s)) return true;
+  if (/dateSection(Month|Year|Day)/i.test(s)) return true;
+  return false;
+}
+
+function normQuestionKey(q = '') {
+  return String(q || '').toLowerCase().replace(/[\s*:]+$/, '').trim();
+}
+
+/**
+ * Pure helper computing dynamic job_distributions status, is_fully_answered,
+ * unanswered_count, and filtered unanswered_questions from resolved & unresolved inputs.
+ */
+export function computeDynamicDistributionState({
+  resolvedAnswers = [],
+  unansweredQuestions = [],
+  questionCount = 0,
+  callerStatus = 'distributed',
+} = {}) {
+  const isTerminal = callerStatus === 'submitted' || callerStatus === 'completed' || callerStatus === 'already_applied';
+  const filteredUnanswered = (Array.isArray(unansweredQuestions) ? unansweredQuestions : [])
+    .filter((item) => {
+      const qText = typeof item === 'string' ? item : String(item?.question || item?.label || '').trim();
+      return qText && !isNoiseQuestionLabel(qText);
+    });
+  const unansweredCount = isTerminal ? 0 : filteredUnanswered.length;
+  const resolvedCount = (Array.isArray(resolvedAnswers) ? resolvedAnswers : []).filter((a) => a?.answer_is_question_true !== false && String(a?.answer || '').trim() !== '').length;
+  const isFullyAnswered = isTerminal ? true : (unansweredCount === 0 && (resolvedCount > 0 || questionCount === 0));
+  const status = isTerminal ? callerStatus : (isFullyAnswered ? 'ready_for_review' : 'needs_answers');
+  return {
+    status,
+    is_fully_answered: isFullyAnswered,
+    unanswered_count: isFullyAnswered ? 0 : unansweredCount,
+    unanswered_questions: isFullyAnswered ? [] : filteredUnanswered,
+  };
+}
 import { trace } from './trace.mjs';
 import { PIPELINE_CONFIG, WORKER_COUNT } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
@@ -765,25 +810,100 @@ export async function getApplicationForTask(applywizzId, jobUrl = '') {
 }
 
 /**
- * Check if the candidate has an existing application recorded for this company in Supabase.
+ * Check if the candidate (AWL-ID + email) has an existing submitted application
+ * recorded for this company in Supabase (`clients.applied_companies` JSONB or `job_distributions`).
  * @param {string} applywizzId
  * @param {string} companyName
+ * @param {string} [candidateEmail]
  * @returns {Promise<boolean>}
  */
-export async function hasClientAppliedToCompany(applywizzId, companyName) {
+export async function hasClientAppliedToCompany(applywizzId, companyName, candidateEmail = '') {
   if (!isSupabaseConfigured() || !applywizzId || !companyName) return false;
+  const cleanId = String(applywizzId).replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  const cleanCompany = String(companyName).trim().toLowerCase();
+  const cleanEmail = String(candidateEmail || '').trim().toLowerCase();
+  if (!cleanId || !cleanCompany) return false;
+
   try {
-    const cleanCompany = String(companyName).trim();
-    const res = await request('job_distributions', {
-      query: `?applywizz_id=eq.${encode(applywizzId)}&company=ilike.${encode(cleanCompany)}&select=id,status&limit=10`,
-    });
-    if (Array.isArray(res) && res.length > 0) {
-      const valid = res.some((r) => r.status === 'submitted' || r.status === 'in_progress');
-      return valid || res.length > 0;
+    // 1. Primary check: clients.applied_companies JSONB (keyed by applywizz_id + email + company)
+    const clientRows = await request('clients', {
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=applywizz_id,company_email,applied_companies&limit=1`,
+    }).catch(() => null);
+
+    if (Array.isArray(clientRows) && clientRows[0]) {
+      const list = Array.isArray(clientRows[0].applied_companies) ? clientRows[0].applied_companies : [];
+      const matched = list.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const entryComp = String(entry.company || '').trim().toLowerCase();
+        if (!entryComp || (entryComp !== cleanCompany && !entryComp.includes(cleanCompany) && !cleanCompany.includes(entryComp))) {
+          return false;
+        }
+        if (cleanEmail) {
+          const entryEmail = String(entry.email || '').trim().toLowerCase();
+          return !entryEmail || entryEmail === cleanEmail;
+        }
+        return true;
+      });
+      if (matched) return true;
     }
-    return false;
+
+    // 2. Fallback check: job_distributions strictly for submitted/completed applications
+    const res = await request('job_distributions', {
+      query: `?applywizz_id=eq.${encode(cleanId)}&company=ilike.${encode(cleanCompany)}&status=in.(submitted,completed)&select=id,status&limit=5`,
+    });
+    return Array.isArray(res) && res.length > 0;
   } catch (err) {
     console.log(`  ⚠️  Supabase hasClientAppliedToCompany query error: ${err.message?.slice(0, 100)}`);
+    return false;
+  }
+}
+
+/**
+ * Record a genuinely submitted company into `clients.applied_companies` JSONB
+ * keyed by (applywizz_id, email, company).
+ * @param {string} applywizzId
+ * @param {string} companyName
+ * @param {string} [candidateEmail]
+ * @returns {Promise<boolean>}
+ */
+export async function recordClientAppliedCompany(applywizzId, companyName, candidateEmail = '') {
+  if (!isSupabaseConfigured() || !applywizzId || !companyName) return false;
+  const cleanId = String(applywizzId).replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  const cleanCompany = String(companyName).trim();
+  const cleanEmail = String(candidateEmail || '').trim().toLowerCase();
+  if (!cleanId || !cleanCompany) return false;
+
+  try {
+    const clientRows = await request('clients', {
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=applywizz_id,company_email,applied_companies&limit=1`,
+    }).catch(() => null);
+    if (!Array.isArray(clientRows) || !clientRows[0]) return false;
+
+    const existing = Array.isArray(clientRows[0].applied_companies) ? clientRows[0].applied_companies : [];
+    const effectiveEmail = cleanEmail || String(clientRows[0].company_email || '').trim().toLowerCase();
+    const normComp = cleanCompany.toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    const updated = existing.filter((e) => {
+      if (!e || typeof e !== 'object') return false;
+      const eComp = String(e.company || '').trim().toLowerCase();
+      const eEmail = String(e.email || '').trim().toLowerCase();
+      return !(eComp === normComp && eEmail === effectiveEmail);
+    });
+    updated.unshift({
+      company: cleanCompany,
+      email: effectiveEmail,
+      applied_at: nowIso,
+    });
+
+    await request('clients', {
+      method: 'PATCH',
+      query: `?applywizz_id=eq.${encode(cleanId)}`,
+      body: { applied_companies: updated },
+    });
+    return true;
+  } catch (err) {
+    console.log(`  ⚠️  recordClientAppliedCompany warning: ${err.message?.slice(0, 100)}`);
     return false;
   }
 }
@@ -2212,7 +2332,7 @@ export async function leaseSpecificQueueTask(taskId, workerId = 'worker-1') {
       query: `?id=eq.${encode(taskId)}&status=in.(pending,pre_resolved)`,
       prefer: 'return=representation',
       body: {
-        status: 'processing',
+        status: 'scanning',
         worker_id: workerId,
         locked_at: now,
         updated_at: now,
@@ -2519,8 +2639,9 @@ export async function saveResolvedAnswers({
   company,
   roleTitle,
   resolvedAnswersJson = [],
-  isFullyAnswered = false,
-  unansweredCount = 0,
+  unansweredQuestions = [],
+  isFullyAnswered = null,
+  unansweredCount = null,
   status = 'ready_for_review',
   screenshotUrl = null,
   errorMessage = null,
@@ -2529,6 +2650,14 @@ export async function saveResolvedAnswers({
   const cleanId = String(applywizzId).trim().toUpperCase();
   const cleanUrl = String(jobUrl).trim();
   const answersArr = Array.isArray(resolvedAnswersJson) ? resolvedAnswersJson : [];
+  const filteredUnanswered = (Array.isArray(unansweredQuestions) ? unansweredQuestions : [])
+    .filter((u) => !isNoiseQuestionLabel(typeof u === 'string' ? u : (u?.question || u?.label || '')));
+  const derivedUnansweredCount = filteredUnanswered.length > 0
+    ? filteredUnanswered.length
+    : (unansweredCount !== null && unansweredCount !== undefined ? Number(unansweredCount) || 0 : 0);
+  const dynamicFullyAnswered = isFullyAnswered !== null && isFullyAnswered !== undefined
+    ? (Boolean(isFullyAnswered) && derivedUnansweredCount === 0)
+    : (derivedUnansweredCount === 0 && answersArr.length > 0);
 
   // STRICT GATE: Ensure target job exists in scanned_jobs with question_count > 0
   let scanned = null;
@@ -2549,12 +2678,14 @@ export async function saveResolvedAnswers({
     scraped_questions: scanned.scraped_questions || [],
     question_count: (scanned.scraped_questions || []).length,
     resolved_answers: answersArr,
-    unanswered_questions: Boolean(isFullyAnswered) ? [] : undefined,
-    is_fully_answered: Boolean(isFullyAnswered),
-    unanswered_count: Boolean(isFullyAnswered) ? 0 : (Number(unansweredCount) || 0),
+    unanswered_questions: dynamicFullyAnswered ? [] : filteredUnanswered,
+    is_fully_answered: dynamicFullyAnswered,
+    unanswered_count: dynamicFullyAnswered ? 0 : derivedUnansweredCount,
     status: (/\[Attempt 3\/3|Attempt 3\/3 Failed/i.test(errorMessage || ''))
       ? 'failed'
-      : (isFullyAnswered ? status : (status === 'submitted' ? 'submitted' : 'incomplete')),
+      : (status === 'submitted'
+          ? 'submitted'
+          : (dynamicFullyAnswered ? 'ready_for_review' : 'needs_answers')),
     screenshot_url: screenshotUrl || scanned.screenshot_path || null,
     applied_screenshot: screenshotUrl || scanned.screenshot_path || null,
     error_message: errorMessage || null,
@@ -3271,35 +3402,57 @@ export async function recordJobDistributions({
           reason: 'unresolved_answer',
         }));
 
-      // Track truly required form questions that are not yet answered for this client
-      const answeredQSet = new Set(structuredClientResolved.filter(a => a.answer_is_question_true).map(a => String(a.question || '').toLowerCase().trim()));
-      const missingFormQuestions = questions
-        .filter(q => {
-          const isReq = Boolean(q.is_required || q.required);
-          if (!isReq) return false; // Optional questions never block ready_for_review status
-          const qText = String(q.label || q.question || '').toLowerCase().trim();
-          return qText && !answeredQSet.has(qText);
-        })
-        .map(q => ({
-          question: q.label || q.question,
-          field_type: q.field_type || q.type || 'text',
-          reason: 'awaiting_stage2_client_resolution',
-        }));
+      // Track truly required genuine form questions that are not yet answered for this client
+      const answeredQSet = new Set(
+        structuredClientResolved
+          .filter((a) => a.answer_is_question_true)
+          .map((a) => normQuestionKey(a.question))
+      );
+      const hasExplicitStage2Unanswered = typeof c === 'object' && Array.isArray(c.unansweredQuestions);
+      const missingFormQuestions = hasExplicitStage2Unanswered
+        ? []
+        : questions
+          .filter((q) => {
+            const isReq = Boolean(q.is_required || q.required);
+            if (!isReq) return false;
+            const rawQ = String(q.label || q.question || '').trim();
+            if (isNoiseQuestionLabel(rawQ)) return false;
+            const qKey = normQuestionKey(rawQ);
+            return qKey && !answeredQSet.has(qKey);
+          })
+          .map((q) => ({
+            question: q.label || q.question,
+            field_type: q.field_type || q.type || 'text',
+            reason: 'awaiting_stage2_client_resolution',
+          }));
 
+      const seenUnresolved = new Set();
       const allUnresolvedFields = [
         ...unresolvedFromAnswers,
-        ...clientUnanswered.map(u => ({
+        ...clientUnanswered.map((u) => ({
           question: u.question,
           field_type: u.field_type || 'text',
           reason: u.reason || 'missing_required_answer',
         })),
-        ...missingFormQuestions.filter(m => !unresolvedFromAnswers.some(u => u.question.toLowerCase() === m.question.toLowerCase())),
-      ];
+        ...missingFormQuestions,
+      ].filter((item) => {
+        const qText = String(item.question || '').trim();
+        if (isNoiseQuestionLabel(qText)) return false;
+        const k = normQuestionKey(qText);
+        if (!k || seenUnresolved.has(k)) return false;
+        seenUnresolved.add(k);
+        return true;
+      });
 
       const callerStatus = (typeof c === 'object' && c.status) ? c.status : status;
-      const clientCountUnanswered = (callerStatus === 'ready_for_review' || callerStatus === 'ready_to_review') ? 0 : allUnresolvedFields.length;
-      const clientIsFully = (callerStatus === 'ready_for_review' || callerStatus === 'ready_to_review') ? true : (clientCountUnanswered === 0 && structuredClientResolved.length >= questionCount);
-      const clientStatus = (callerStatus === 'ready_for_review' || callerStatus === 'ready_to_review') ? 'ready_for_review' : (clientIsFully ? 'ready_for_review' : 'needs_answers');
+      const isTerminalCaller = callerStatus === 'submitted' || callerStatus === 'completed' || callerStatus === 'already_applied';
+      const clientCountUnanswered = isTerminalCaller ? 0 : allUnresolvedFields.length;
+      const clientIsFully = isTerminalCaller
+        ? true
+        : (clientCountUnanswered === 0 && (structuredClientResolved.length > 0 || questionCount === 0));
+      const clientStatus = isTerminalCaller
+        ? callerStatus
+        : (clientIsFully ? 'ready_for_review' : 'needs_answers');
       const clientShot = (typeof c === 'object' && c.screenshotUrl) ? c.screenshotUrl : (screenshotUrl || null);
 
       const rawAwl = String(awlId).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
@@ -3640,18 +3793,29 @@ export async function syncQueueWithScannedAndFailedJobs() {
         // STRICT GUARD: NEVER overwrite fresh pending or queued jobs to 'failed' based on historical non-expired failure!
         // Non-expired links must be scanned and resolved. Only mark 'expired' if link is verifiably dead.
         if (isExpired) {
+          const expReason = String(matchedFj.failure_reason || 'Link expired on Workday').slice(0, 500);
+          const expBody = {
+            status: 'already_expired',
+            reason: expReason,
+            screenshot_path: matchedFj.screenshot_path || row.screenshot_path || null,
+            worker_id: null,
+            locked_at: null,
+            updated_at: new Date().toISOString(),
+          };
           await request('batch_job_queue', {
             method: 'PATCH',
             query: `?id=eq.${row.id}`,
             prefer: 'return=minimal',
-            body: {
-              status: 'expired',
-              screenshot_path: matchedFj.screenshot_path || row.screenshot_path || null,
-              worker_id: null,
-              locked_at: null,
-              updated_at: new Date().toISOString(),
-            },
-          }).catch(() => { });
+            body: expBody,
+          }).catch(async () => {
+            const { reason: _drop, ...fallbackBody } = expBody;
+            await request('batch_job_queue', {
+              method: 'PATCH',
+              query: `?id=eq.${row.id}`,
+              prefer: 'return=minimal',
+              body: fallbackBody,
+            }).catch(() => {});
+          });
           markedFailed++;
         }
       }
@@ -3836,14 +4000,14 @@ export async function reapExpiredBatchQueueLeases(timeoutMinutes = 15) {
   try {
     const cutoff = new Date(Date.now() - timeoutMinutes * 60 * 1000).toISOString();
     const stuckRows = await request('batch_job_queue', {
-      query: `?status=eq.scanning&select=id,job_url,worker_id,locked_at&or=(locked_at.lt.${encodeURIComponent(cutoff)},locked_at.is.null)&limit=100`,
+      query: `?status=in.(scanning,processing)&select=id,job_url,worker_id,locked_at&or=(locked_at.lt.${encodeURIComponent(cutoff)},locked_at.is.null)&limit=100`,
     }).catch(() => []);
     if (!Array.isArray(stuckRows) || stuckRows.length === 0) return [];
     const reapedIds = [];
     for (const row of stuckRows) {
       await request('batch_job_queue', {
         method: 'PATCH',
-        query: `?id=eq.${row.id}&status=eq.scanning`,
+        query: `?id=eq.${row.id}&status=in.(scanning,processing)`,
         body: {
           status: 'pending',
           worker_id: null,

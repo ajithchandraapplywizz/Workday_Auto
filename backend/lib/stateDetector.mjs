@@ -338,6 +338,21 @@ export async function detectWorkdayStep(page, { waitForRender = true, timeoutMs 
       /my\s*information/i.test(document.body?.innerText || '')
     );
 
+    // 1b. Priority check: Visible Congratulations / Submission Confirmation modal takes precedence even if background DOM has buttons
+    const modalConfirmEls = Array.from(document.querySelectorAll(
+      '[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-automation-id*="modal" i], [data-automation-id*="popup" i]'
+    ));
+    for (const el of modalConfirmEls) {
+      if (!isVisible(el)) continue;
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (
+        /congratulations\b/i.test(t) &&
+        /application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:successfully\s*)?(?:submitted|received)/i.test(t)
+      ) {
+        return 'Submitted';
+      }
+    }
+
     // 2a. If neither wizard navigation buttons nor wizard DOM containers exist, check Submitted, Already Applied or return Unknown
     if (!hasWizardNavBtn && !hasWizardDomElement) {
       // Priority check: Application Submission Confirmation (modal dialog, alert, or page)
@@ -701,7 +716,60 @@ export async function isWorkdaySubmissionSuccess(page) {
         return false;
       }
 
-      // Hard guard: never report submission success while on an Authentication / Sign In / Create Account / Verification screen
+      if (document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]')) {
+        return true;
+      }
+
+      if (/\/submitted\b|\/thankyou\b|\/application-submitted\b|\/applicationSubmitted\b/i.test(href)) {
+        return true;
+      }
+
+      const submittedRegex1 = /application\s*(?:has\s+(?:successfully\s+)?been|is|was|successfully)?\s*(?:successfully\s*)?(?:submitted|received)/i;
+      const submittedRegex2 = /your\s*application\s*(?:has\s+(?:successfully\s+)?been|has\s+been\s+successfully)\s*submitted/i;
+      const submittedRegex3 = /thank\s*you\s*(?:very\s*much\s*)?for\s*(?:applying|your\s*application)/i;
+
+      const popupEls = Array.from(document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [data-automation-id*="popup" i], [data-automation-id*="modal" i], h1, h2, h3, h4, div.wd-popup, #popup-container'
+      ));
+
+      for (const el of popupEls) {
+        if (!isVisible(el)) continue;
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/congratulations/i.test(t) && submittedRegex1.test(t)) {
+          return true;
+        }
+        if (submittedRegex2.test(t)) {
+          return true;
+        }
+        if (submittedRegex3.test(t) && !/already\s*(?:applied|submitted)/i.test(t)) {
+          return true;
+        }
+      }
+
+      // Check visible green Submitted badge/pill or confirmation banner text even if Create Account inputs appear in the same modal
+      const greenBadgeSubmitted = Array.from(document.querySelectorAll(
+        '[data-automation-id*="status" i], [data-automation-id*="badge" i], [data-automation-id*="pill" i], span, div'
+      )).some((el) => {
+        if (!isVisible(el)) return false;
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!/^submitted$/i.test(t)) return false;
+        const bg = window.getComputedStyle(el).backgroundColor || '';
+        const col = window.getComputedStyle(el).color || '';
+        return /rgb/i.test(bg) || /rgb/i.test(col);
+      });
+      if (greenBadgeSubmitted) {
+        return true;
+      }
+
+      const bodyText = (document.body?.innerText || '').slice(0, 3500);
+      if (/congratulations/i.test(bodyText) && (submittedRegex1.test(bodyText) || submittedRegex2.test(bodyText))) {
+        return true;
+      }
+      if (submittedRegex2.test(bodyText)) {
+        return true;
+      }
+
+      // Hard guard: never report submission success while on a standalone Authentication / Sign In / Create Account / Verification screen
       const isAuthVisible = Array.from(document.querySelectorAll(
         'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
         'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
@@ -729,37 +797,6 @@ export async function isWorkdaySubmissionSuccess(page) {
         );
       });
       if (authHeaderVisible) return false;
-
-      if (document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]')) {
-        return true;
-      }
-
-      if (/\/submitted\b|\/thankyou\b|\/application-submitted\b|\/applicationSubmitted\b/i.test(href)) {
-        return true;
-      }
-
-      const popupEls = Array.from(document.querySelectorAll(
-        '[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [data-automation-id*="popup" i], [data-automation-id*="modal" i], h1, h2, h3, h4, div.wd-popup, #popup-container'
-      ));
-
-      for (const el of popupEls) {
-        if (!isVisible(el)) continue;
-        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (/congratulations/i.test(t) && /application\s*(?:has\s*been|is|was)?\s*(?:successfully\s*)?(?:submitted|received)/i.test(t)) {
-          return true;
-        }
-        if (/your\s*application\s*has\s*been\s*successfully\s*submitted/i.test(t)) {
-          return true;
-        }
-        if (/thank\s*you\s*(?:very\s*much\s*)?for\s*(?:applying|your\s*application)/i.test(t) && !/already\s*(?:applied|submitted)/i.test(t)) {
-          return true;
-        }
-      }
-
-      const bodyText = (document.body?.innerText || '').slice(0, 3000);
-      if (/congratulations/i.test(bodyText) && /application\s*(?:has\s*been|is|was)?\s*(?:successfully\s*)?(?:submitted|received)/i.test(bodyText)) {
-        return true;
-      }
 
       return false;
     });

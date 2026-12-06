@@ -504,12 +504,17 @@ async function cmdApply(url, { isBatch = false } = {}) {
 
   try {
     let cacheHit = false;
+    let cacheResult = null;
     try {
-      const cacheResult = await checkAndPreResolveJobForClient({ jobUrl: url, profile });
-      cacheHit = cacheResult.hit;
+      cacheResult = await checkAndPreResolveJobForClient({ jobUrl: url, profile });
+      cacheHit = Boolean(cacheResult?.hit);
     } catch {}
 
     console.log('\n── Step 1: Scan form ──');
+    if (profile && typeof profile === 'object') {
+      profile._isSubmitter = true;
+      profile._isSubmission = true;
+    }
     const scan = await scanForm(url, {
       browser,
       context,
@@ -528,13 +533,19 @@ async function cmdApply(url, { isBatch = false } = {}) {
       console.log(`💼 Role: ${roleTitle}`);
     }
 
+    if (scan?.alreadyApplied || scan?.reason === 'already_applied') {
+      console.log('\nℹ️ Candidate has ALREADY APPLIED to this job — stopping cleanly.');
+      await Promise.race([browser.close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+      return 'already-applied';
+    }
+
     if (scan.authFailed || (scan.field_count === 0 && !await isWorkdayWizardVisible(page))) {
       // Check if wizard is reachable via Continue Application or reload before failing
       const wizardNow = await isWorkdayWizardVisible(page).catch(() => false);
       if (!wizardNow) {
         console.log('\n❌ Workday authentication could not be completed (account requires email verification or credentials invalid).');
         console.log('   Stopping pipeline cleanly.\n');
-        try { await browser.close(); } catch {}
+        await Promise.race([browser.close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
         return 'auth-failed';
       }
     }
@@ -1193,7 +1204,9 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(`\n❌ ${err.message}`);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch(err => {
+    console.error(`\n❌ ${err.message}`);
+    process.exit(1);
+  });

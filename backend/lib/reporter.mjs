@@ -41,40 +41,85 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
   // Zero Local Screenshots Policy: capture strictly in-memory buffer
   let buf = null;
 
-  // For submitted confirmation, target the popup/modal card rectangle instead of full-page
+  // For submitted confirmation, target ONLY the bounded Congratulations/Submitted popup card rectangle (never full-page backdrop)
   if (/submitted|complete|success/i.test(safeLabel)) {
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
-    const modalSelectors = [
-      '[data-automation-id="submissionSuccess"]',
-      '[data-automation-id="applicationSubmitted"]',
-      '[data-automation-id="congratulations"]',
-      '[data-automation-id="thankYouMessage"]',
-      'div[role="dialog"]',
-      'div[role="alertdialog"]',
-      'div[role="alert"]',
-      'div[role="status"]',
-      '[data-automation-id*="popup" i]',
-      '[data-automation-id*="banner" i]',
-      '[data-automation-id*="toast" i]',
-      '[data-automation-id*="notification" i]',
-      '[data-automation-id*="alert" i]',
-      '#popup-container',
-      '.wd-popup',
-      '[data-automation-id="card"]',
-      '[data-automation-id="modal"]',
-    ];
-    for (const sel of modalSelectors) {
-      try {
-        const locator = page.locator(sel).first();
-        if (await locator.isVisible({ timeout: 500 }).catch(() => false)) {
-          buf = await locator.screenshot({ type: 'png' }).catch(() => null);
-          if (buf) {
-            console.log(`  📸 [Screenshot] Captured cropped modal/popup rectangle: "${sel}"`);
-            break;
+    try {
+      const modalClip = await page.evaluate(() => {
+        const matchRe = /congratulations|application has (?:successfully )?been submitted|thank you for applying|application submitted/i;
+        const isElVisible = (node) => {
+          if (!node) return false;
+          const cs = window.getComputedStyle(node);
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return false;
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const candidates = Array.from(document.querySelectorAll(
+          '[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-automation-id*="modal" i], [data-automation-id*="popup" i], .wd-popup, [data-automation-id="card"]'
+        ));
+        let bestRect = null;
+        let bestArea = Infinity;
+        for (const el of candidates) {
+          if (!isElVisible(el)) continue;
+          const txt = (el.innerText || '').trim();
+          if (!matchRe.test(txt)) continue;
+          const r = el.getBoundingClientRect();
+          const elCs = window.getComputedStyle(el);
+          const elHasBg = elCs.backgroundColor && elCs.backgroundColor !== 'rgba(0, 0, 0, 0)' && elCs.backgroundColor !== 'transparent';
+          if (elHasBg && r.width >= 220 && r.width <= 960 && r.height >= 140 && r.height <= 960) {
+            const area = r.width * r.height;
+            if (area < bestArea) {
+              bestArea = area;
+              bestRect = {
+                x: Math.max(0, Math.floor(r.left)),
+                y: Math.max(0, Math.floor(r.top)),
+                width: Math.min(window.innerWidth, Math.ceil(r.width)),
+                height: Math.min(window.innerHeight, Math.ceil(r.height)),
+              };
+            }
+          }
+          // Check inner card children in case role="dialog" is a full-screen transparent/dimmed backdrop
+          for (const child of el.querySelectorAll('div, section, form')) {
+            if (!isElVisible(child)) continue;
+            const cTxt = (child.innerText || '').trim();
+            if (!matchRe.test(cTxt)) continue;
+            const cr = child.getBoundingClientRect();
+            const cs = window.getComputedStyle(child);
+            const hasCardBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+            if (hasCardBg && cr.width >= 220 && cr.width <= 900 && cr.height >= 140 && cr.height <= 900) {
+              const area = cr.width * cr.height;
+              if (area < bestArea) {
+                bestArea = area;
+                bestRect = {
+                  x: Math.max(0, Math.floor(cr.left)),
+                  y: Math.max(0, Math.floor(cr.top)),
+                  width: Math.min(window.innerWidth, Math.ceil(cr.width)),
+                  height: Math.min(window.innerHeight, Math.ceil(cr.height)),
+                };
+              }
+            }
+          }
+          // Fallback to el rect itself if no inner card background matched
+          if (!bestRect && r.width >= 220 && r.width <= 960 && r.height >= 140 && r.height <= 960) {
+            bestArea = r.width * r.height;
+            bestRect = {
+              x: Math.max(0, Math.floor(r.left)),
+              y: Math.max(0, Math.floor(r.top)),
+              width: Math.min(window.innerWidth, Math.ceil(r.width)),
+              height: Math.min(window.innerHeight, Math.ceil(r.height)),
+            };
           }
         }
-      } catch {}
-    }
+        return bestRect;
+      }).catch(() => null);
+
+      if (modalClip && modalClip.width > 0 && modalClip.height > 0) {
+        buf = await page.screenshot({ clip: modalClip, fullPage: false, type: 'png' }).catch(() => null);
+        if (buf) {
+          console.log(`  📸 [Screenshot] Captured cropped Congratulations popup (${modalClip.width}x${modalClip.height})`);
+        }
+      }
+    } catch {}
   }
 
   // For failures/errors, mandatorily capture fullPage to show the entire form & validation errors

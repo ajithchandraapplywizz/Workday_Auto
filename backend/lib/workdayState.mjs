@@ -136,6 +136,26 @@ export function stateValueMatches(actual, expected) {
  * @param {object} profile
  * @returns {Promise<{ success: boolean, value?: string, domValue?: string }>}
  */
+async function selectStateOptionFromOpenListbox(page, state, optionRegex) {
+  await page.waitForSelector('[role="option"], [data-automation-id="promptOption"]', { timeout: 2500 }).catch(() => {});
+  const opt = page.locator('[role="option"], [data-automation-id="promptOption"]').filter({ hasText: optionRegex }).first();
+  if (await opt.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await opt.scrollIntoViewIfNeeded().catch(() => {});
+    await opt.click({ force: true });
+    return true;
+  }
+  // Scroll listbox or type to filter if state is further down the list (e.g. Texas, Colorado)
+  await page.keyboard.type(state, { delay: 35 }).catch(() => {});
+  await page.waitForTimeout(350).catch(() => {});
+  if (await opt.isVisible({ timeout: 1200 }).catch(() => false)) {
+    await opt.scrollIntoViewIfNeeded().catch(() => {});
+    await opt.click({ force: true });
+    return true;
+  }
+  await page.keyboard.press('Enter').catch(() => {});
+  return false;
+}
+
 export async function fillStateFromDom(page, profile = {}) {
   const state = resolveStateValue(profile, profile?._tenant);
   if (!state) {
@@ -157,14 +177,7 @@ export async function fillStateFromDom(page, profile = {}) {
     const combobox = page.getByRole('combobox', { name: /state|province/i }).first();
     if (await combobox.isVisible({ timeout: 800 }).catch(() => false)) {
       await combobox.click({ force: true });
-      await page.waitForTimeout(300);
-      const option = page.getByRole('option', { name: optionRegex }).first();
-      if (await option.isVisible({ timeout: 1500 }).catch(() => false)) {
-        await option.click({ force: true });
-      } else {
-        await page.keyboard.type(state, { delay: 40 });
-        await page.keyboard.press('Enter');
-      }
+      await selectStateOptionFromOpenListbox(page, state, optionRegex);
       await page.waitForTimeout(400);
     } else {
       const input = page.getByLabel(/^state|province|state \/ province$/i).first();
@@ -177,14 +190,7 @@ export async function fillStateFromDom(page, profile = {}) {
           await input.press('Tab').catch(() => {});
         } else {
           await input.click({ force: true });
-          await page.waitForTimeout(300);
-          const opt = page.getByRole('option', { name: optionRegex }).first();
-          if (await opt.isVisible({ timeout: 1200 }).catch(() => false)) {
-            await opt.click({ force: true });
-          } else {
-            await page.keyboard.type(state, { delay: 40 });
-            await page.keyboard.press('Enter');
-          }
+          await selectStateOptionFromOpenListbox(page, state, optionRegex);
         }
       } else {
         // data-automation fallbacks
@@ -200,14 +206,7 @@ export async function fillStateFromDom(page, profile = {}) {
         for (const loc of locators) {
           if (!(await loc.isVisible({ timeout: 500 }).catch(() => false))) continue;
           await loc.click({ force: true });
-          await page.waitForTimeout(250);
-          const opt = page.getByRole('option', { name: optionRegex }).first();
-          if (await opt.isVisible({ timeout: 1200 }).catch(() => false)) {
-            await opt.click({ force: true });
-          } else {
-            await page.keyboard.type(state, { delay: 40 });
-            await page.keyboard.press('Enter');
-          }
+          await selectStateOptionFromOpenListbox(page, state, optionRegex);
           break;
         }
       }

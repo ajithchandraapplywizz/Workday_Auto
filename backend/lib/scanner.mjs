@@ -528,8 +528,12 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     let formUrl = url;
 
     // Step 1: Discover application form (clicks Apply -> Use My Last Application / Apply Manually on Workday)
+    const isScanRun = profile?._isSubmitter !== true && profile?._isSubmission !== true;
+    if (isScanRun && profile && typeof profile === 'object') {
+      profile._isScanning = true;
+    }
     console.log(`   Discovering application form for ${ats}...`);
-    const foundForm = await discoverApplicationForm(page, url, { mode, profile });
+    const foundForm = await discoverApplicationForm(page, url, { mode, profile, isScan: isScanRun });
     if (foundForm && typeof foundForm === 'object' && foundForm.ok === false) {
       if (foundForm.reason === 'already_applied') {
         console.log(`   ℹ️ [Scanner] Candidate has ALREADY APPLIED to this job: ${url}`);
@@ -563,11 +567,18 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     }
     if (foundForm) formUrl = typeof foundForm === 'string' ? foundForm : page.url();
 
-    // If "Autofill with Resume" landed on the resume-upload gateway before Step 1, upload & continue
-    try {
-      const { handleAutofillWithResumeUpload } = await import('./engine.mjs');
-      await handleAutofillWithResumeUpload(page, profile || {});
-    } catch {}
+    // Stage 1 (Scan Mode) strictly uses Apply Manually / Use My Last Application, never Autofill with Resume.
+    // Only invoke Autofill with Resume upload handler when NOT in scan mode.
+    const isScanOnlyMode = Boolean(
+      isScanRun || mode === 'scan' || mode === 'scanner' || mode === 'interactive'
+      || profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode
+    );
+    if (!isScanOnlyMode) {
+      try {
+        const { handleAutofillWithResumeUpload } = await import('./engine.mjs');
+        await handleAutofillWithResumeUpload(page, profile || {});
+      } catch {}
+    }
 
     // Step 2: Authenticate if Workday
     if (ats === 'workday') {
@@ -576,7 +587,7 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
         try { await page.waitForLoadState('networkidle', { timeout: 3000 }); } catch {}
         await page.waitForTimeout(600).catch(() => {});
         try {
-          await page.waitForSelector('input:not([type="hidden"]), select, textarea, button[data-automation-id="pageFooterNextButton"]', { timeout: 15000 });
+          await page.waitForSelector('input:not([type="hidden"]), select, textarea, [data-automation-id*="formField"]', { timeout: 15000 });
         } catch {}
       } else {
         console.log(`   Authenticating on Workday (${mode} mode) before scanning form fields...`);
@@ -640,7 +651,11 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     const pageTitle = await page.title();
 
     // Extract all form fields via updated discovery priority
-    const fields = await discoverFields(page);
+    let fields = await discoverFields(page);
+    if (fields.length === 0) {
+      await page.waitForTimeout(2500).catch(() => {});
+      fields = await discoverFields(page);
+    }
 
     // Detect submit buttons
     const submitButtons = await page.evaluate(() => {

@@ -22,8 +22,10 @@ import { clickVisiblePromptOption, clickFirstVisiblePromptOption, findBestOption
 import { waitForDomSettled } from './workdayDom.mjs';
 import { pickNearestSelectOption, claudeChat } from './claudeLlm.mjs';
 import { isComplianceSensitive } from './qaStore.mjs';
-import { upsertSupabaseAnswers } from './supabaseClient.mjs';
+import { upsertSupabaseAnswers, lookupSupabaseAnswerSync } from './supabaseClient.mjs';
 import { resolveAnswerFromLiveOptions } from './workdayQuestionFill.mjs';
+import { lookupSensitiveSafeAnswer } from './workdayDefaults.mjs';
+import { resolveTwoResumeSkills, isEducationOrInvalidSkill } from './workdaySkills.mjs';
 
 const DEFAULT_MAX_FIELDS = 6;
 const DEFAULT_TIMEOUT_MS = 25000;
@@ -107,7 +109,7 @@ export async function inspectUncommittedOrErrorFields(page) {
       for (const el of candidates) {
         if (!el || !el.isConnected) continue;
 
-        let container = el.closest(CONTAINER_SELECTOR) || el.parentElement;
+        let container = el.closest('[data-automation-id*="formField"]') || el.closest(CONTAINER_SELECTOR) || el.parentElement;
         if (!container) continue;
         // If inner container has no interactive controls or only a single date spinbutton, walk up to formField
         const hasInteractive = container.querySelector('input:not([type="hidden"]), select, textarea, button, [role="combobox"], [role="spinbutton"], [role="radio"], [role="checkbox"]');
@@ -133,26 +135,35 @@ export async function inspectUncommittedOrErrorFields(page) {
         }
         if (isOptionalSection) continue;
 
-        // Extract human question label
+        // Extract human question label (prefer exact control's <label for>, aria-labelledby, aria-label before container label)
         let label = '';
+        if (el.id) {
+          const forLbl = container.querySelector(`label[for="${CSS.escape(el.id)}"]`) || document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (forLbl) label = cleanText(forLbl.textContent);
+        }
+        if (!label && el.getAttribute('aria-labelledby')) {
+          const ids = el.getAttribute('aria-labelledby').split(/\s+/).filter(Boolean);
+          const lblText = ids.map((id) => cleanText(document.getElementById(id)?.textContent || '')).filter(Boolean).join(' ');
+          if (lblText) label = lblText;
+        }
+        if (!label && el.getAttribute('aria-label')) {
+          label = cleanText(el.getAttribute('aria-label'));
+        }
         const labelEl = container.querySelector('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]');
-        if (labelEl) {
-          label = cleanText(labelEl.textContent)
+        if (!label && labelEl) {
+          label = cleanText(labelEl.textContent);
+        }
+        if (label) {
+          label = label
             .replace(/^\*+|\*+$/g, '')
             .replace(/\s+select(\s+one)?(\s+required)?\s*$/i, '')
             .replace(/\s+required\s*$/i, '')
             .trim();
         }
-        if (!label && el.getAttribute('aria-label')) {
-          label = cleanText(el.getAttribute('aria-label'));
-        }
         if (!label) {
           const firstHeading = container.querySelector('h1, h2, h3, h4, h5, [role="heading"]');
           if (firstHeading) label = cleanText(firstHeading.textContent);
         }
-
-        // Strictly skip optional labels
-        if (label && OPTIONAL_WORDS_RE.test(label)) continue;
 
         const isAriaReq = el.getAttribute('aria-required') === 'true' ||
           container.querySelector('[aria-required="true"]') !== null;
@@ -161,8 +172,14 @@ export async function inspectUncommittedOrErrorFields(page) {
           el.getAttribute('data-automation-id')?.toLowerCase().includes('error') ||
           el.getAttribute('role') === 'alert';
 
-        // STRICT POLICY: Only required fields or active errors on required fields
-        if (!isAriaReq && !hasAsterisk && !isErrorState) continue;
+        // STRICT POLICY: Only required fields or active errors on required fields.
+        // Check required/error BEFORE OPTIONAL_WORDS_RE so mandatory questions mentioning
+        // e.g. "(e.g., on social media)" are never skipped.
+        if (!isAriaReq && !hasAsterisk && !isErrorState) {
+          if (label && OPTIONAL_WORDS_RE.test(label)) continue;
+          continue;
+        }
+        if (label && /\bnot\s+required\b/i.test(label) && !isErrorState) continue;
 
         // Determine control type
         let controlType = 'text';
@@ -230,9 +247,12 @@ export async function inspectUncommittedOrErrorFields(page) {
         }
 
         // Check if field is actually empty or in error state
+        const errNode = container.querySelector('[data-automation-id*="error" i], [role="alert"], .css-error');
+        const errorText = cleanText(errNode?.textContent || (el.getAttribute('role') === 'alert' ? el.textContent : ''));
         const isError = el.getAttribute('aria-invalid') === 'true' ||
           el.getAttribute('data-automation-id')?.toLowerCase().includes('error') ||
-          el.getAttribute('role') === 'alert';
+          el.getAttribute('role') === 'alert' ||
+          Boolean(errorText);
 
         const isUnfilled = (
           (controlType === 'text' || controlType === 'textarea' || controlType === 'date') && !currentValue
@@ -248,18 +268,30 @@ export async function inspectUncommittedOrErrorFields(page) {
 
         if (isError || isUnfilled) {
           seenContainers.add(container);
-          // Set a unique temporary DOM attribute for scoped selector binding
+          // Set unique temporary DOM attributes for exact container & control binding
           const remId = `wd-rem-${Date.now()}-${results.length}`;
           container.setAttribute('data-mini-dom-id', remId);
+          if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/i.test(el.tagName)) {
+            el.setAttribute('data-mini-dom-ctrl', remId);
+          }
+
+          const stateBtn = document.querySelector('[data-automation-id="addressSection_countryRegion"] button, button[data-automation-id*="countryRegion" i], button[aria-label*="State" i], button[aria-label*="Province" i], button[aria-label*="Territory" i]');
+          const countryBtn = document.querySelector('[data-automation-id="countryDropdown"] button, button[data-automation-id*="country" i][aria-haspopup]');
+          const domState = cleanText(stateBtn?.textContent || '').replace(/^select one$/i, '');
+          const domCountry = cleanText(countryBtn?.textContent || '').replace(/^select one$/i, '');
 
           results.push({
             remediationId: remId,
             containerSelector: `[data-mini-dom-id="${remId}"]`,
             label: label || 'Unlabeled Required Question',
+            automationId: cleanText(container.getAttribute('data-automation-id') || el.getAttribute('data-automation-id') || ''),
             controlType,
             currentValue,
             options: liveOptions,
             isError,
+            errorText,
+            domState,
+            domCountry,
           });
         }
       }
@@ -287,7 +319,7 @@ export async function inspectUncommittedOrErrorFields(page) {
  * @returns {Promise<{ answer: any, source: string, confidence: number }>}
  */
 export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}) {
-  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode);
   const label = field.label || '';
   const lower = label.toLowerCase();
   const options = field.options || [];
@@ -315,6 +347,91 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
       return { answer: '1', source: 'scan_bypass', confidence: 1.0 };
     }
     return { answer: 'N/A', source: 'scan_bypass', confidence: 1.0 };
+  }
+
+  // 1.4 Strict Skills Isolation (never enter Degree/Education/University into Skills)
+  const isSkillsField = /type\s*to\s*add\s*skills|enter\s*a\s*skill|^skills$/i.test(lower) || /skill/i.test(String(field.automationId || ''));
+  if (isSkillsField) {
+    const validSkills = await resolveTwoResumeSkills(profile).catch(() => []);
+    const pickedSkill = validSkills.find((s) => s && !isEducationOrInvalidSkill(s)) || 'Python';
+    return {
+      answer: pickedSkill,
+      source: 'mini_dom_skills_isolated',
+      confidence: 0.96,
+      issueFaced: 'Uncommitted Skills multi-select field',
+      issueFixed: `Resolved verified non-degree skill "${pickedSkill}"`,
+    };
+  }
+
+  // 1.5 Postal Code Error Recovery (State-to-Postal lookup, N-digit format support, never repeat rejected codes)
+  const errorText = String(field.errorText || '');
+  const isPostalField = /postal\s*code|zip\s*code/i.test(label) || /postal\s*code|zip\s*code/i.test(errorText);
+  if (isPostalField && (field.isError || errorText)) {
+    profile._failedPostalCodes = profile._failedPostalCodes instanceof Set ? profile._failedPostalCodes : new Set();
+    const badPostal = String(field.currentValue || profile?.personal?.postal_code || profile?.personal?.zip || '').trim();
+    if (badPostal) {
+      profile._failedPostalCodes.add(badPostal);
+    }
+    // Evict bad postal code from caches so it is never repeated
+    if (profile?.personal?.postal_code && profile._failedPostalCodes.has(String(profile.personal.postal_code).trim())) {
+      profile.personal.postal_code = '';
+    }
+    if (profile?.personal?.zip && profile._failedPostalCodes.has(String(profile.personal.zip).trim())) {
+      profile.personal.zip = '';
+    }
+    for (const cacheObj of [profile?._supabaseQa, profile?.qa_answers]) {
+      if (cacheObj && typeof cacheObj === 'object') {
+        for (const k of Object.keys(cacheObj)) {
+          if (/postal|zip/i.test(k)) delete cacheObj[k];
+        }
+      }
+    }
+
+    const stateFromErr = errorText.match(/not a valid postal code for\s+([A-Za-z\s]+)/i)?.[1]?.replace(/[.]*$/, '').trim();
+    const state = stateFromErr || field.domState || profile?.personal?.state || '';
+    const country = field.domCountry || profile?.personal?.country || 'United States';
+    const city = profile?.personal?.city || '';
+    const digitsMatch = errorText.match(/(\d+)\s*digits?/i);
+    const requiredDigits = digitsMatch ? Number(digitsMatch[1]) : (/india/i.test(country) ? 6 : (/united states|\bus\b/i.test(country) ? 5 : null));
+    const excludeList = Array.from(profile._failedPostalCodes).join(', ');
+
+    if (typeof opts?.postalResolver === 'function') {
+      const customCode = await opts.postalResolver({ state, city, country, requiredDigits, exclude: Array.from(profile._failedPostalCodes) }).catch(() => null);
+      if (customCode && !profile._failedPostalCodes.has(String(customCode).trim())) {
+        if (profile.personal) profile.personal.postal_code = String(customCode).trim();
+        return {
+          answer: String(customCode).trim(),
+          source: 'mini_dom_postal_state_lookup',
+          confidence: 0.96,
+          issueFaced: errorText || 'Invalid postal code format',
+          issueFixed: `Resolved ${requiredDigits ? `${requiredDigits}-digit ` : ''}postal code for ${state || country} (${String(customCode).trim()})`,
+        };
+      }
+    }
+
+    try {
+      const prompt = `What is a valid ${requiredDigits ? `${requiredDigits}-digit ` : ''}postal/PIN/ZIP code for ${city ? city + ', ' : ''}${state ? `State="${state}", ` : ''}Country="${country}"?\n` +
+        `Error from form: "${errorText || 'Invalid postal code'}".\n` +
+        `${excludeList ? `Do NOT return any of these rejected codes: ${excludeList}.\n` : ''}` +
+        `Return ONLY the valid postal code with no extra words.`;
+      const resp = await claudeChat({
+        messages: [{ role: 'user', content: prompt }],
+        maxTokens: 32,
+      }).catch(() => null);
+      const raw = String(resp?.rawText || '').trim();
+      const codePattern = requiredDigits ? new RegExp(`\\b\\d{${requiredDigits}}\\b`) : /\b[A-Za-z0-9][A-Za-z0-9\s-]{2,9}\b/;
+      const matched = raw.match(codePattern)?.[0]?.trim();
+      if (matched && !profile._failedPostalCodes.has(matched)) {
+        if (profile.personal) profile.personal.postal_code = matched;
+        return {
+          answer: matched,
+          source: 'mini_dom_postal_state_lookup',
+          confidence: 0.95,
+          issueFaced: errorText || 'Invalid postal code format',
+          issueFixed: `Replaced rejected postal code with ${matched} for ${state || country}`,
+        };
+      }
+    } catch {}
   }
 
   // 2. Stage 3: Real Submission Mode — Tier 0 Pre-Resolved JSON Lookup
@@ -346,6 +463,135 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
       source: 'stage2_resolved_answers',
       confidence: 0.95,
     };
+  }
+
+  const unwrapMatch = (hit, fallback) => {
+    if (!hit) return fallback;
+    if (typeof hit === 'string') return hit;
+    return hit.option || hit.bestMatch || fallback;
+  };
+
+  const unwrapQa = (v) => (v && typeof v === 'object' ? String(v.answer ?? v.value ?? '').trim() : String(v || '').trim());
+
+  // 2.45 Instant Work Experience Lookup (Company, Location, Job Title) from Client Profile first, then valid QA Cache
+  const isValidExpText = (v) => {
+    const s = String(v ?? '').trim();
+    if (!s || /^(?:n\/?a|none|null|undefined|present|current)$/i.test(s)) return false;
+    if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,/-]+\d{2,4}$/i.test(s)) return false;
+    if (/^\d{1,2}[\/-]\d{2,4}$/.test(s) || /^\d{4}[\/-]\d{1,2}(?:[\/-]\d{1,2})?$/.test(s) || /^\d{4}$/.test(s)) return false;
+    return true;
+  };
+  const pickExp = (...vals) => vals.find(isValidExpText) || null;
+
+  if (/^(company|employer|organization|work\s*experience\s*company)$/i.test(lower.replace(/[\s*:]+$/, '')) || /companyName/i.test(String(field.automationId || ''))) {
+    const cachedComp = pickExp(
+      profile?.experience?.current_company,
+      profile?.experience?.company,
+      profile?.work_experience?.[0]?.company,
+      profile?._dbClient?.latest_company,
+      unwrapQa(lookupSupabaseAnswerSync('work_experience_company', profile)),
+      unwrapQa(lookupSupabaseAnswerSync('company', profile)),
+    );
+    if (cachedComp && String(cachedComp).trim()) {
+      return {
+        answer: String(cachedComp).trim(),
+        source: 'qa_bank_or_profile_experience',
+        confidence: 0.97,
+        issueFaced: 'Uncommitted Work Experience Company field',
+        issueFixed: `Fetched candidate company "${String(cachedComp).trim()}" directly without LLM delay`,
+      };
+    }
+  }
+  if (/^(location|work\s*location|work\s*experience\s*location)$/i.test(lower.replace(/[\s*:]+$/, '')) || /^location$/i.test(String(field.automationId || ''))) {
+    const cachedLoc = pickExp(
+      profile?.experience?.location,
+      profile?.work_experience?.[0]?.location,
+      [profile?.personal?.city, profile?.personal?.state].filter(Boolean).join(', '),
+      unwrapQa(lookupSupabaseAnswerSync('work_experience_location', profile)),
+      unwrapQa(lookupSupabaseAnswerSync('location', profile)),
+    );
+    if (cachedLoc && String(cachedLoc).trim()) {
+      return {
+        answer: String(cachedLoc).trim(),
+        source: 'qa_bank_or_profile_experience',
+        confidence: 0.97,
+        issueFaced: 'Uncommitted Work Experience Location field',
+        issueFixed: `Fetched candidate work location "${String(cachedLoc).trim()}" directly without LLM delay`,
+      };
+    }
+  }
+  if (/^(job\s*title|title|position)$/i.test(lower.replace(/[\s*:]+$/, '')) || /jobTitle/i.test(String(field.automationId || ''))) {
+    const cachedTitle = pickExp(
+      profile?.experience?.current_title,
+      profile?.experience?.role,
+      profile?.experience?.title,
+      profile?.work_experience?.[0]?.job_title,
+      profile?._dbClient?.latest_job_title,
+      unwrapQa(lookupSupabaseAnswerSync('work_experience_title', profile)),
+      unwrapQa(lookupSupabaseAnswerSync('job title', profile)),
+    );
+    if (cachedTitle && String(cachedTitle).trim()) {
+      return {
+        answer: String(cachedTitle).trim(),
+        source: 'qa_bank_or_profile_experience',
+        confidence: 0.97,
+        issueFaced: 'Uncommitted Work Experience Job Title field',
+        issueFixed: `Fetched candidate job title "${String(cachedTitle).trim()}" directly without LLM delay`,
+      };
+    }
+  }
+
+  // 2.5 Supabase DB (clients, client_questions, qa_bank) + ApplyWizz getClients API context
+  const dbOrApiHit = unwrapQa(lookupSupabaseAnswerSync(label, profile))
+    || (() => {
+      const addInfo = profile?._applyWizzClientContext?.additional_information
+        || profile?._dbClient?.raw_profile_json?.additional_information
+        || {};
+      const cleanLbl = label.toLowerCase().replace(/[\s*:]+$/, '').trim();
+      for (const [k, v] of Object.entries(addInfo)) {
+        if (v != null && String(v).trim() && (k.toLowerCase().trim() === cleanLbl || cleanLbl.includes(k.toLowerCase().replace(/_/g, ' ')))) {
+          return String(v).trim();
+        }
+      }
+      return null;
+    })();
+  if (dbOrApiHit) {
+    const alignedDb = options.length > 0 ? unwrapMatch(findBestOptionMatch(dbOrApiHit, options, 60), dbOrApiHit) : dbOrApiHit;
+    return {
+      answer: alignedDb,
+      source: 'supabase_db_or_getclients',
+      confidence: 0.95,
+    };
+  }
+
+  // 2.55 Safe Answer Policy (workdayDefaults.mjs) — strictly non-EEO, non-residency, non-hard-license
+  const isResidencyOrLicense = /residence\s*status|right\s*to\s*work|immigration\s*status|valid\s+.*\blicense\b|active\s+.*\bcertification\b/i.test(lower);
+  const isAuthOrFelonyDeterministic = /felony|criminal|convict|legally\s*authorized|work\s*in\s*(?:the\s*)?(?:us|united\s*states)|sponsor/i.test(lower);
+  if (!isComplianceSensitive(label) && !isResidencyOrLicense && !isAuthOrFelonyDeterministic) {
+    const policySafe = lookupSensitiveSafeAnswer(label);
+    if (policySafe) {
+      const alignedSafe = options.length > 0
+        ? (unwrapMatch(findBestOptionMatch(policySafe, options, 60), null)
+          || (/^yes\b/i.test(policySafe) ? options.find((o) => /^yes\b/i.test(o)) : null)
+          || (/^no\b/i.test(policySafe) ? options.find((o) => /^no\b/i.test(o)) : null)
+          || policySafe)
+        : policySafe;
+      return {
+        answer: alignedSafe,
+        source: 'safe_answer_policy',
+        confidence: 0.94,
+      };
+    }
+
+    // Safest non-disqualifying policy for common custom Workday questions
+    if (/non[- ]?compete|relatives?\s+(?:who\s+are\s+)?(?:currently\s+)?(?:employed|serving)|board\s+of\s+directors|conflict\s+of\s+interest|former(?:ly)?\s+employed/i.test(lower)) {
+      const noOpt = options.length > 0 ? (options.find((o) => /^no\b/i.test(o)) || 'No') : 'No';
+      return { answer: noOpt, source: 'safe_answer_policy', confidence: 0.92 };
+    }
+    if (/agree\s+to\s+use\s+.*video|willing\s+to\s+(?:participate|travel|relocate)|open\s+availability/i.test(lower)) {
+      const yesOpt = options.length > 0 ? (options.find((o) => /^yes\b/i.test(o) || /open/i.test(o)) || 'Yes') : 'Yes';
+      return { answer: yesOpt, source: 'safe_answer_policy', confidence: 0.92 };
+    }
   }
 
   // 2.6 Date Spinbutton Resolution (Self-Identify Date, Work/Education Dates)
@@ -393,8 +639,8 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
     return { answer: yesOpt, source: 'safe_compliance_policy', confidence: 0.95 };
   }
 
-  // Prior Employment -> "No"
-  if (/previously\s*employed|worked\s*for|former\s*employee/i.test(lower)) {
+  // Prior / Current Company Employment -> "No"
+  if (/previously\s*(?:employed|worked)|worked\s*(?:for|at|with)|former\s*employee|current(?:ly)?\s*(?:an?\s+)?(?:\w+\s+)?employee\b|are\s+you\s+(?:currently\s+)?employed\s+(?:by|at|with)\b/i.test(lower)) {
     const noOpt = options.find((o) => /^no\b/i.test(o)) || 'No';
     return { answer: noOpt, source: 'safe_compliance_policy', confidence: 0.95 };
   }
@@ -495,7 +741,7 @@ ${evidence}`;
       const ans = String(parsed.answer || '').trim();
       if (ans && conf >= MIN_REMEDIATION_CONFIDENCE) {
         if (options.length > 0) {
-          const aligned = findBestOptionMatch(ans, options, 65)
+          const aligned = unwrapMatch(findBestOptionMatch(ans, options, 65), null)
             || (/^yes\b/i.test(ans) ? options.find((o) => /^yes\b/i.test(o)) : null)
             || (/^no\b/i.test(ans) ? options.find((o) => /^no\b/i.test(o)) : null);
           if (aligned) {
@@ -535,7 +781,7 @@ ${evidence}`;
         company: profile?._company,
       });
       if (llmPick) {
-        const matched = findBestOptionMatch(llmPick, options, 70);
+        const matched = unwrapMatch(findBestOptionMatch(llmPick, options, 70), null);
         if (matched) {
           return { answer: matched, source: 'llm_haiku_aligned', confidence: 0.85 };
         }
@@ -546,6 +792,23 @@ ${evidence}`;
   // Numeric fallback for non-compliance experience counts
   if ((field.controlType === 'text' || field.controlType === 'textarea') && /how\s*many|years\s*of/i.test(lower)) {
     return { answer: '1', source: 'tier5_safe_fallback', confidence: 0.75 };
+  }
+
+  // Worst-case 5-tier fallback for non-compliance/non-EEO/non-residency custom questions:
+  // Dropdown/radio -> Not Applicable / None / Other (or first real option); Text/textarea -> N/A
+  if (!isComplianceSensitive(label) && !isResidencyOrWorkArrangement) {
+    if (options.length > 0) {
+      const safeOpt = options.find((o) => /\bnot\s*applicable\b|^n\/?a$|\bnot\s*there\b|\bnone\b/i.test(String(o).trim()))
+        || options.find((o) => /^other\b/i.test(String(o).trim()))
+        || options.find((o) => /^no\b/i.test(String(o).trim()))
+        || options.find((o) => o && !/^select(\s+one)?\.?$/i.test(String(o).trim()));
+      if (safeOpt) {
+        return { answer: String(safeOpt).trim(), source: 'tier5_worst_case_not_applicable', confidence: 0.7 };
+      }
+    }
+    if (field.controlType === 'text' || field.controlType === 'textarea') {
+      return { answer: 'N/A', source: 'tier5_worst_case_na', confidence: 0.7 };
+    }
   }
 
   return { answer: null, source: 'unresolved', confidence: 0.0 };
@@ -622,9 +885,10 @@ export async function commitScopedRemediation(page, field, answer) {
       return false;
     }
 
-    // 1. Text or Textarea
+    // 1. Text or Textarea (prefer exact tagged control to eliminate sibling cross-talk)
     if (field.controlType === 'text' || field.controlType === 'textarea') {
-      const input = await container.$('input:not([type="hidden"]), textarea');
+      const exactCtrl = field.remediationId ? await container.$(`[data-mini-dom-ctrl="${field.remediationId}"]`).catch(() => null) : null;
+      const input = exactCtrl || await container.$('input:not([type="hidden"]), textarea');
       if (input) {
         await input.click({ force: true }).catch(() => {});
         await input.fill(targetStr);
@@ -657,26 +921,27 @@ export async function commitScopedRemediation(page, field, answer) {
       }
     }
 
-    // 3. Radio Buttons
+    // 3. Radio Buttons (never blindly click radioLabels[0] unless targetStr is explicitly absent-safe)
     if (field.controlType === 'radio') {
       const radioLabels = await container.$$('label, [role="radio"]');
       for (const r of radioLabels) {
         const text = await r.textContent().catch(() => '');
-        if (text && text.toLowerCase().includes(targetStr.toLowerCase())) {
+        if (text && targetStr && text.toLowerCase().includes(targetStr.toLowerCase())) {
           await r.click({ force: true }).catch(() => {});
           await page.waitForTimeout(300);
           return true;
         }
       }
-      // Fallback: click first radio
-      if (radioLabels[0]) {
-        await radioLabels[0].click({ force: true }).catch(() => {});
-        return true;
-      }
+      return false;
     }
 
     // 4. Custom Combobox / Popup Dropdown / Searchable Multiselect
     if (field.controlType === 'combobox') {
+      const isSkillsTarget = /type\s*to\s*add\s*skills|enter\s*a\s*skill|^skills$/i.test(field.label || '') || /skill/i.test(String(field.automationId || ''));
+      if (isSkillsTarget && isEducationOrInvalidSkill(targetStr)) {
+        console.warn(`    🚫 [Mini DOM Agent] Blocked education/degree value "${targetStr}" from being typed into Skills!`);
+        return false;
+      }
       const searchInput = await container.$('[data-automation-id="multiselectInputContainer"] input, input[data-automation-id*="search" i], input[aria-autocomplete="list"]');
       if (searchInput) {
         await searchInput.click({ force: true }).catch(() => {});
@@ -684,7 +949,7 @@ export async function commitScopedRemediation(page, field, answer) {
         await searchInput.press('Enter').catch(() => {});
         await page.waitForTimeout(700);
         const picked = await clickVisiblePromptOption(page, [targetStr])
-          || await clickFirstVisiblePromptOption(page).catch(() => null);
+          || (field._isScanMode ? await clickFirstVisiblePromptOption(page).catch(() => null) : null);
         if (picked) {
           await waitForDomSettled(page);
           return true;
@@ -740,11 +1005,27 @@ export async function commitScopedRemediation(page, field, answer) {
       }
     }
 
-    // 5. Native Select
+    // 5. Native Select (never blindly pick index 1 in submission mode)
     if (field.controlType === 'select') {
       const select = await container.$('select');
       if (select) {
-        await select.selectOption({ label: targetStr }).catch(() => select.selectOption({ index: 1 }));
+        const selected = await select.selectOption({ label: targetStr }).catch(() => null);
+        if (!selected) {
+          const matchedVal = await select.evaluate((el, wanted) => {
+            const w = String(wanted || '').toLowerCase().trim();
+            const opts = Array.from(el.options || []);
+            const hit = opts.find((o) => (o.text || '').toLowerCase().trim() === w)
+              || opts.find((o) => (o.text || '').toLowerCase().includes(w) || w.includes((o.text || '').toLowerCase().trim()));
+            return hit ? hit.value : null;
+          }, targetStr).catch(() => null);
+          if (matchedVal !== null) {
+            await select.selectOption(matchedVal).catch(() => {});
+          } else if (field._isScanMode) {
+            await select.selectOption({ index: 1 }).catch(() => {});
+          } else {
+            return false;
+          }
+        }
         await select.evaluate((el) => {
           el.dispatchEvent(new Event('change', { bubbles: true }));
           el.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -801,7 +1082,7 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
   let unresolvedCount = 0;
   const report = [];
   const feedbackEntries = [];
-  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const isScanMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode);
 
   for (let i = 0; i < Math.min(uncommitted.length, maxFields); i++) {
     // Circuit breaker: check timeout deadline
@@ -835,6 +1116,7 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
       } catch {}
     }
 
+    field._isScanMode = isScanMode;
     const synthesis = await synthesizeRemediationAnswer(field, profile, opts);
 
     if (synthesis.answer != null) {
@@ -877,6 +1159,15 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
               fieldType: field.controlType,
               options: field.options || [],
             });
+            // Also persist canonical work_experience_* keys so Company/Location/Title are instant on future scans/submissions
+            const cleanLbl = String(field.label || '').toLowerCase().replace(/[\s*:]+$/, '').trim();
+            if (cleanLbl === 'company' || cleanLbl === 'employer') {
+              feedbackEntries.push({ question: 'work_experience_company', questionNormalized: 'work_experience_company', answer: String(synthesis.answer), source: synthesis.source, fieldType: 'text' });
+            } else if (cleanLbl === 'location' || cleanLbl === 'work location') {
+              feedbackEntries.push({ question: 'work_experience_location', questionNormalized: 'work_experience_location', answer: String(synthesis.answer), source: synthesis.source, fieldType: 'text' });
+            } else if (cleanLbl === 'job title') {
+              feedbackEntries.push({ question: 'work_experience_title', questionNormalized: 'work_experience_title', answer: String(synthesis.answer), source: synthesis.source, fieldType: 'text' });
+            }
           }
         }
         console.log(`     ✅ Committed & verified: "${synthesis.answer}" (${synthesis.source})`);
@@ -893,7 +1184,7 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
   }
 
   let feedbackSaved = false;
-  if (feedbackEntries.length > 0 && !isScanMode) {
+  if (feedbackEntries.length > 0) {
     const applyWizzId = String(
       profile?._applyWizzId
       || profile?.applywizz_id

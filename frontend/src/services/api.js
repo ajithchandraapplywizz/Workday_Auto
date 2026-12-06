@@ -587,16 +587,14 @@ export function isAuthenticSubmissionProof(item) {
     item.screenshot_url ||
     ''
   ).toLowerCase();
-  if (!shot) return false;
   if (
     shot.includes('review_blueprint') ||
     shot.includes('already_applied') ||
-    shot.includes('already-applied') ||
-    shot.includes('failed')
+    shot.includes('already-applied')
   ) {
     return false;
   }
-  return shot.includes('workday-submitted') || shot.includes('submitted-applications');
+  return st === 'submitted' || shot.includes('workday-submitted') || shot.includes('submitted-applications');
 }
 
 export function getApplicationEffectiveTimestamp(item) {
@@ -1161,20 +1159,8 @@ export async function fetchApplicationsDynamic({
       return true;
     });
 
-    // Filter out older unsubmitted/review links: Only show ready_for_review / queued items for recently uploaded batch or jobs created in last 24h
-    if (activeBatchUrls && activeBatchUrls.length > 0) {
-      const oneDayAgo = Date.now() - 24 * 3600 * 1000;
-      list = list.filter((item) => {
-        // Submitted or failed items are historical records for the date filter
-        if (item.status === 'submitted' || item.status === 'failed' || item.status === 'already_applied') {
-          return true;
-        }
-        // Unsubmitted / ready_for_review / queued items: must belong strictly to recently uploaded batch or be active within last 24h
-        const createdMs = item.created_at ? new Date(item.created_at).getTime() : 0;
-        const updatedMs = item.updated_at ? new Date(item.updated_at).getTime() : 0;
-        return activeBatchUrls.includes(item.job_url?.trim()) || createdMs >= oneDayAgo || updatedMs >= oneDayAgo;
-      });
-    }
+    // Pending ready_for_review / queued applications must always be visible regardless of 24h age
+    // so the dashboard list matches the true Supabase ready_for_review queue.
 
     // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable
     if (bounds) {
@@ -1306,14 +1292,9 @@ export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', 
     }).length;
 
     // 4. Queued: Strictly completely resolved applications with status ready_for_review / ready_to_review AND is_fully_answered === true
-    const oneDayAgo = Date.now() - 24 * 3600 * 1000;
     const queued = allApps.filter((a) => {
       const st = (a.status || '').toLowerCase();
-      const isQ = (st === 'ready_for_review' || st === 'ready_to_review') && a.is_fully_answered === true;
-      const createdMs = a.created_at ? new Date(a.created_at).getTime() : 0;
-      const updatedMs = a.updated_at ? new Date(a.updated_at).getTime() : 0;
-      const isRecentBatch = !activeBatchUrls?.length || activeBatchUrls.includes(a.job_url?.trim()) || createdMs >= oneDayAgo || updatedMs >= oneDayAgo;
-      return isQ && isRecentBatch;
+      return (st === 'ready_for_review' || st === 'ready_to_review') && a.is_fully_answered === true;
     }).length;
 
     const skipped = allApps.filter((a) => (a.status || '').toLowerCase() === 'skipped').length;
@@ -1477,28 +1458,17 @@ export function getBackendBaseUrls() {
     add(window.localStorage.getItem('WORKDAY_BACKEND_URL_2'));
     add(window.localStorage.getItem('VITE_BACKEND_URL_2'));
 
-    // 2. Dynamic host & port pairing:
-    // If dashboard is accessed on laptop (localhost) or mobile/LAN IP (e.g. 172.16.0.84),
-    // automatically attach to the backend daemon running on the paired dynamic port
+    // 2. Local backend daemon ports (3001 = Scanner, 3002 = Submitter)
+    // Avoid probing non-existent ports (p-1, 63496, 3003) that spam ERR_CONNECTION_REFUSED in DevTools.
     const host = window.location.hostname || 'localhost';
     const isHttps = window.location.protocol === 'https:';
     if (!isHttps) {
-      if (window.location.port) {
-        const p = Number(window.location.port);
-        if (p > 1000) {
-          add(`http://${host}:${p - 1}`);
-          add(`http://localhost:${p - 1}`);
-        }
-      }
-      // 3. Active dynamic port and local ports (only probe unencrypted http on local http hosts)
-      add(`http://${host}:63496`);
-      add(`http://localhost:63496`);
       add(`http://${host}:3001`);
       add(`http://${host}:3002`);
-      add(`http://${host}:3003`);
-      add(`http://localhost:3001`);
-      add(`http://localhost:3002`);
-      add(`http://localhost:3003`);
+      if (host !== 'localhost') {
+        add('http://localhost:3001');
+        add('http://localhost:3002');
+      }
     } else {
       // In production HTTPS, use same-origin relative API to avoid Mixed Content browser blocks
       add(window.location.origin);
@@ -3469,7 +3439,7 @@ export async function stopAllParallelStage() {
     supabase
       .from('batch_job_queue')
       .update({ status: 'pending', worker_id: null, locked_at: null, updated_at: now })
-      .eq('status', 'processing'),
+      .in('status', ['scanning', 'processing']),
     supabase
       .from('job_distributions')
       .update({ status: 'ready_for_review', worker_id: null, worker_leased_at: null, updated_at: now })
@@ -4371,4 +4341,248 @@ export async function submitApplicationReview({
   } catch (err) {
     return { success: false, error: err.message };
   }
+}
+
+function parseCsvLineClient(line = '') {
+  const parts = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current.trim());
+  return parts;
+}
+
+function normalizeQueueJobUrl(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return String(rawUrl || '').trim().toLowerCase();
+  }
+}
+
+/**
+ * Parses a Workday jobs CSV into unique-link rows matching upload_workday_jobs_20261123.mjs:
+ * 1 row per unique normalized job_url with applywizz_id as JSON array string.
+ */
+export function parseBatchCsvForQueue(rawContent = '') {
+  const cleanContent = rawContent.charCodeAt(0) === 0xFEFF ? rawContent.slice(1) : rawContent;
+  const lines = cleanContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length <= 1) {
+    return { jobs: [], totalCsvLines: 0 };
+  }
+
+  const headerParts = parseCsvLineClient(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+  const findCol = (patterns, fallbackIdx) => {
+    const idx = headerParts.findIndex((h) => patterns.some((p) => p.test(h)));
+    return idx >= 0 ? idx : fallbackIdx;
+  };
+
+  const idxJobId = findCol([/^job_?id$/, /^req_?id$/], 0);
+  const idxCompany = findCol([/^company/, /^organization/], 1);
+  const idxTitle = findCol([/^role_?title$/, /^job_?title$/, /^title$/], 2);
+  const idxUrl = findCol([/^job_?url$/, /^url$/, /^link$/], 3);
+  const idxAwl = findCol([/^applywizz_?id/, /^awl_?id/, /^client_?id/], 5);
+
+  const urlToJobMap = new Map();
+  let dataRows = 0;
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = parseCsvLineClient(lines[i]);
+    if (!parts.length || parts.length < 4) continue;
+
+    const jobUrl = parts[idxUrl] ? parts[idxUrl].trim() : '';
+    if (!jobUrl || !/^https?:\/\//i.test(jobUrl)) continue;
+    dataRows++;
+
+    const jobId = parts[idxJobId] ? parts[idxJobId].trim() : null;
+    const company = parts[idxCompany] ? parts[idxCompany].trim() : null;
+    const jobTitle = parts[idxTitle] ? parts[idxTitle].trim() : null;
+    const awlRaw = parts[idxAwl] || parts.slice(4).join(',') || '';
+    const awlMatches = [...awlRaw.matchAll(/\b(AWL[-_]?\d+)\b/gi)].map((m) => m[1].toUpperCase());
+    const normUrl = normalizeQueueJobUrl(jobUrl);
+
+    if (!urlToJobMap.has(normUrl)) {
+      urlToJobMap.set(normUrl, {
+        jobId,
+        company,
+        jobTitle,
+        jobUrl,
+        normUrl,
+        awlSet: new Set(awlMatches),
+      });
+    } else {
+      const existing = urlToJobMap.get(normUrl);
+      if (!existing.jobId && jobId) existing.jobId = jobId;
+      if (!existing.company && company) existing.company = company;
+      if (!existing.jobTitle && jobTitle) existing.jobTitle = jobTitle;
+      for (const awl of awlMatches) existing.awlSet.add(awl);
+    }
+  }
+
+  const jobs = Array.from(urlToJobMap.values()).map((item) => ({
+    jobId: item.jobId,
+    company: item.company,
+    jobTitle: item.jobTitle,
+    jobUrl: item.jobUrl,
+    normUrl: item.normUrl,
+    awlIds: Array.from(item.awlSet),
+  }));
+
+  return { jobs, totalCsvLines: dataRows };
+}
+
+/**
+ * Inspects parsed CSV jobs against batch_job_queue, scanned_jobs, and failed_jobs
+ * without writing anything (used for preview) or executes live chunked insert.
+ * Never deletes job_distributions and never triggers workers.
+ */
+export async function uploadBatchCsvToQueue(rawContent = '', { dryRun = false } = {}) {
+  if (!supabase) return { success: false, error: 'Supabase not configured' };
+
+  const { jobs, totalCsvLines } = parseBatchCsvForQueue(rawContent);
+  if (jobs.length === 0) {
+    return { success: false, error: 'No valid job rows with http/https URLs found in CSV.' };
+  }
+
+  const [bqRes, sjRes, fjRes] = await Promise.all([
+    supabase.from('batch_job_queue').select('job_url, job_id').limit(5000),
+    supabase.from('scanned_jobs').select('id, job_url, job_id, screenshot_path, scan_status').eq('scan_status', 'completed').limit(5000),
+    supabase.from('failed_jobs').select('job_url, failure_reason, failed_at_step, screenshot_path').limit(5000),
+  ]);
+
+  const fetchErr = bqRes.error || sjRes.error || fjRes.error;
+  if (fetchErr) {
+    return { success: false, error: `Failed to check existing jobs: ${fetchErr.message || fetchErr}` };
+  }
+
+  const existingUrls = new Set();
+  const existingJobIds = new Set();
+  for (const r of (bqRes.data || [])) {
+    if (r.job_url) existingUrls.add(normalizeQueueJobUrl(r.job_url));
+    if (r.job_id) existingJobIds.add(String(r.job_id).trim());
+  }
+
+  const scannedByUrl = new Map();
+  const scannedByJobId = new Map();
+  for (const sj of (sjRes.data || [])) {
+    if (sj.job_url) scannedByUrl.set(normalizeQueueJobUrl(sj.job_url), sj);
+    if (sj.job_id) scannedByJobId.set(String(sj.job_id).trim(), sj);
+  }
+
+  const expiredByUrl = new Map();
+  for (const fj of (fjRes.data || [])) {
+    if (!fj.job_url) continue;
+    const txt = `${fj.failure_reason || ''} ${fj.failed_at_step || ''}`;
+    const isExp = /(?:link\s*expired|job\s*expired|^expired$|does not exist|doesn'?t exist|page not found|\b404\b|no longer accepting|no longer available|closed|filled)/i.test(txt);
+    if (isExp) expiredByUrl.set(normalizeQueueJobUrl(fj.job_url), fj);
+  }
+
+  const rowsToInsert = [];
+  let skippedExisting = 0;
+  let pendingCount = 0;
+  let alreadyScannedCount = 0;
+  let alreadyExpiredCount = 0;
+
+  for (const job of jobs) {
+    const exists = existingUrls.has(job.normUrl) || (job.jobId && existingJobIds.has(String(job.jobId).trim()));
+    if (exists) {
+      skippedExisting++;
+      continue;
+    }
+
+    const matchedSj = scannedByUrl.get(job.normUrl) || (job.jobId && scannedByJobId.get(String(job.jobId).trim())) || null;
+    if (matchedSj) {
+      alreadyScannedCount++;
+      continue;
+    }
+
+    const matchedExp = expiredByUrl.get(job.normUrl) || null;
+    if (matchedExp) {
+      alreadyExpiredCount++;
+      continue;
+    }
+
+    pendingCount++;
+
+    rowsToInsert.push({
+      job_id: job.jobId,
+      company: job.company,
+      role_title: job.jobTitle,
+      job_url: job.jobUrl,
+      applywizz_id: JSON.stringify(job.awlIds),
+      status: 'pending',
+      attempt_count: 0,
+      scanned_job_id: null,
+      worker_id: null,
+      locked_at: null,
+      screenshot_path: null,
+    });
+  }
+
+  const summary = {
+    totalCsvLines,
+    uniqueLinks: jobs.length,
+    skippedExisting,
+    toInsert: rowsToInsert.length,
+    pendingCount,
+    alreadyScannedCount,
+    alreadyExpiredCount,
+    previewRows: rowsToInsert.slice(0, 8),
+  };
+
+  if (dryRun || rowsToInsert.length === 0) {
+    return { success: true, dryRun: true, ...summary, insertedCount: 0 };
+  }
+
+  const insertWithRetry = async (batch, maxRetries = 3) => {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const { data, error } = await supabase.from('batch_job_queue').insert(batch).select('id');
+        if (!error) {
+          return { data, error: null };
+        }
+        lastError = error;
+        const msg = String(error.message || '');
+        if (!/failed to fetch|network|timeout|502|503|504/i.test(msg)) {
+          return { data: null, error };
+        }
+      } catch (err) {
+        lastError = err;
+      }
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+    return { data: null, error: lastError };
+  };
+
+  const CHUNK_SIZE = 20;
+  let insertedCount = 0;
+  for (let i = 0; i < rowsToInsert.length; i += CHUNK_SIZE) {
+    const chunk = rowsToInsert.slice(i, i + CHUNK_SIZE);
+    const { data, error } = await insertWithRetry(chunk);
+    if (error) {
+      return { success: false, error: `Chunk insert failed: ${error.message || error}`, ...summary, insertedCount };
+    }
+    insertedCount += Array.isArray(data) ? data.length : chunk.length;
+  }
+
+  return { success: true, dryRun: false, ...summary, insertedCount };
 }

@@ -20,6 +20,7 @@ import {
   resolveSupabaseStorageUrl,
   cleanCanonicalJobUrl,
   getBackendBaseUrl,
+  uploadBatchCsvToQueue,
   supabase,
 } from '../services/api';
 
@@ -303,6 +304,13 @@ export default function DeveloperDashboard() {
 
   const [isTriggering, setIsTriggering] = useState(false);
   const [isSubmitTriggering, setIsSubmitTriggering] = useState(false);
+  const [showCsvUploadModal, setShowCsvUploadModal] = useState(false);
+  const [csvDragOver, setCsvDragOver] = useState(false);
+  const [csvFileName, setCsvFileName] = useState('');
+  const [csvRawText, setCsvRawText] = useState('');
+  const [csvPreview, setCsvPreview] = useState(null);
+  const [csvUploading, setCsvUploading] = useState(false);
+  const csvFileInputRef = useRef(null);
   const [triggerToast, setTriggerToast] = useState(null);
 
   // Dedicated Backend Daemon URL & Connection Status
@@ -1327,6 +1335,33 @@ export default function DeveloperDashboard() {
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => {
+              setShowCsvUploadModal(true);
+              setCsvPreview(null);
+              setCsvFileName('');
+              setCsvRawText('');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '0.65rem 1.1rem',
+              borderRadius: '6px',
+              border: '1px solid rgba(56, 189, 248, 0.4)',
+              background: 'rgba(15, 23, 42, 0.85)',
+              color: '#38bdf8',
+              fontSize: '0.88rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              transition: 'all 0.15s ease',
+            }}
+            title="Drag and drop a Workday Jobs CSV to format and upload directly into batch_job_queue (no auto-trigger)"
+          >
+            <span>📤 Upload CSV</span>
+          </button>
+
           {(isScanActive || isSubmitActive) && (
             <button
               type="button"
@@ -1367,6 +1402,158 @@ export default function DeveloperDashboard() {
           border: triggerToast.type === 'error' ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)',
         }}>
           {triggerToast.text}
+        </div>
+      )}
+
+      {showCsvUploadModal && (
+        <div style={{
+          position: 'fixed',
+          inset: 0,
+          background: 'rgba(2, 6, 23, 0.78)',
+          zIndex: 9999,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '1rem',
+        }}>
+          <div style={{
+            width: '100%',
+            maxWidth: '640px',
+            background: '#0f172a',
+            border: '1px solid rgba(56, 189, 248, 0.35)',
+            borderRadius: '12px',
+            padding: '1.5rem',
+            color: '#e2e8f0',
+            boxShadow: '0 24px 60px rgba(0,0,0,0.6)',
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc' }}>Upload Workday Jobs CSV to Queue</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                  Auto-groups by unique URL, packs AWL IDs as JSON array, checks scanned/expired jobs, and uploads without auto-starting workers.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCsvUploadModal(false)}
+                style={{ background: 'transparent', border: 'none', color: '#94a3b8', fontSize: '1.25rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div
+              onDragOver={(e) => { e.preventDefault(); setCsvDragOver(true); }}
+              onDragLeave={() => setCsvDragOver(false)}
+              onDrop={async (e) => {
+                e.preventDefault();
+                setCsvDragOver(false);
+                const file = e.dataTransfer?.files?.[0];
+                if (!file) return;
+                const text = await file.text();
+                setCsvFileName(file.name);
+                setCsvRawText(text);
+                setCsvUploading(true);
+                const preview = await uploadBatchCsvToQueue(text, { dryRun: true });
+                setCsvPreview(preview);
+                setCsvUploading(false);
+              }}
+              onClick={() => csvFileInputRef.current?.click()}
+              style={{
+                border: `2px dashed ${csvDragOver ? '#38bdf8' : 'rgba(148, 163, 184, 0.35)'}`,
+                background: csvDragOver ? 'rgba(56, 189, 248, 0.1)' : 'rgba(30, 41, 59, 0.55)',
+                borderRadius: '10px',
+                padding: '2rem 1rem',
+                textAlign: 'center',
+                cursor: 'pointer',
+                marginBottom: '1rem',
+              }}
+            >
+              <input
+                ref={csvFileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                style={{ display: 'none' }}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const text = await file.text();
+                  setCsvFileName(file.name);
+                  setCsvRawText(text);
+                  setCsvUploading(true);
+                  const preview = await uploadBatchCsvToQueue(text, { dryRun: true });
+                  setCsvPreview(preview);
+                  setCsvUploading(false);
+                }}
+              />
+              <div style={{ fontSize: '1.5rem', marginBottom: '6px' }}>📄</div>
+              <div style={{ fontWeight: 600, color: '#f1f5f9' }}>
+                {csvFileName ? `Selected: ${csvFileName}` : 'Drag & drop your CSV file here, or click to browse'}
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '4px' }}>
+                Matches batch_job_queue schema (job_id, company, role_title, job_url, applywizz_id)
+              </div>
+            </div>
+
+            {csvPreview && !csvPreview.success && (
+              <div style={{ padding: '0.75rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', fontSize: '0.84rem', marginBottom: '1rem' }}>
+                {csvPreview.error}
+              </div>
+            )}
+
+            {csvPreview && csvPreview.success && (
+              <div style={{ background: 'rgba(30, 41, 59, 0.7)', borderRadius: '8px', padding: '0.9rem', marginBottom: '1rem', fontSize: '0.83rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', marginBottom: '0.6rem' }}>
+                  <div>Unique Links: <strong style={{ color: '#38bdf8' }}>{csvPreview.uniqueLinks}</strong></div>
+                  <div>New (pending): <strong style={{ color: '#34d399' }}>{csvPreview.pendingCount}</strong></div>
+                  <div>Skipped (in queue): <strong style={{ color: '#94a3b8' }}>{csvPreview.skippedExisting}</strong></div>
+                  <div>Already Scanned: <strong style={{ color: '#a78bfa' }}>{csvPreview.alreadyScannedCount}</strong></div>
+                  <div>Already Expired: <strong style={{ color: '#f87171' }}>{csvPreview.alreadyExpiredCount}</strong></div>
+                  <div>Total to Insert: <strong style={{ color: '#facc15' }}>{csvPreview.toInsert}</strong></div>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setShowCsvUploadModal(false)}
+                style={{ padding: '0.55rem 1rem', borderRadius: '6px', border: '1px solid #334155', background: 'transparent', color: '#cbd5e1', cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={csvUploading || !csvRawText || !csvPreview?.success || csvPreview?.toInsert === 0}
+                onClick={async () => {
+                  setCsvUploading(true);
+                  const res = await uploadBatchCsvToQueue(csvRawText, { dryRun: false });
+                  setCsvUploading(false);
+                  if (res.success) {
+                    setShowCsvUploadModal(false);
+                    setTriggerToast({
+                      type: 'success',
+                      text: `Uploaded ${res.insertedCount} pending links to batch_job_queue (skipped ${res.alreadyScannedCount} already scanned, ${res.alreadyExpiredCount} already expired, ${res.skippedExisting} already in queue). Workers remain idle until triggered.`,
+                    });
+                    await loadDataRef.current?.();
+                  } else {
+                    setCsvPreview(res);
+                  }
+                }}
+                style={{
+                  padding: '0.55rem 1.2rem',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: csvPreview?.toInsert > 0 ? 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)' : '#334155',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  cursor: csvPreview?.toInsert > 0 && !csvUploading ? 'pointer' : 'not-allowed',
+                }}
+              >
+                {csvUploading ? 'Uploading...' : `Upload ${csvPreview?.toInsert ?? 0} Rows to Queue`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

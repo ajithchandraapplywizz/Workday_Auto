@@ -2,8 +2,8 @@ title: Workday Auto Master Question & Answer Reference Bank
 description: Consolidated, deduplicated form questions, types, and sample
   answers captured by Blueprint Workers
 version: 1.0.0
-last_updated: 2026-12-02T10:13:38.514Z
-total_unique_questions: 358
+last_updated: 2026-12-06T18:34:53.675Z
+total_unique_questions: 538
 questions:
   are you legally authorized to work in the united states:
     question: Are you legally authorized to work in the United States?
@@ -340,9 +340,11 @@ questions:
     field_type: dropdown
     step: Voluntary Disclosures
     options:
-      - I am not a protected veteran
-      - I identify as one or more of the classifications of protected veteran
-      - I do not wish to self-identify
+      - I IDENTIFY AS ONE OR MORE OF THE CLASSIFICATIONS OF PROTECTED VETERANS
+        LISTED ABOVE
+      - I IDENTIFY AS A VETERAN, JUST NOT A PROTECTED VETERAN
+      - I AM NOT A VETERAN
+      - I DO NOT WISH TO SELF-IDENTIFY
     sample_answer: Not currently serving and not a veteran
     source: scan_placeholder
     tenant: global
@@ -458,9 +460,11 @@ questions:
     field_type: dropdown
     step: Review
     options:
-      - Male
       - Female
-      - Decline to self-identify
+      - I use another term
+      - Male
+      - Nonbinary
+      - Prefer not to disclose
     sample_answer: Male
     source: scan_placeholder
     tenant: global
@@ -690,8 +694,11 @@ questions:
     field_type: dropdown
     step: Review
     options:
+      - Decline to state
       - Female
       - Male
+      - Non-binary
+      - Other
     sample_answer: Male
     source: scan_placeholder
     tenant: global
@@ -1014,7 +1021,12 @@ questions:
     question: Country / Territory*
     field_type: dropdown
     step: My Information
-    options: []
+    options:
+      - United States of America
+      - Canada
+      - United Kingdom
+      - India
+      - Australia
     sample_answer: United States of America
     source: scan_placeholder
     tenant: global
@@ -1502,6 +1514,7 @@ questions:
     options:
       - Yes
       - No
+      - Decline to self-identify
     sample_answer: No
     source: scan_placeholder
     tenant: global
@@ -2892,8 +2905,9 @@ questions:
       - American Indian or Alaska Native (United States of America)
       - Asian (United States of America)
       - Black or African American (United States of America)
-      - I do not wish to answer. (United States of America)
+      - Middle Eastern/North African (United States of America)
       - Native Hawaiian or Other Pacific Islander (United States of America)
+      - Prefer not to disclose (United States of America)
       - Two or More Races (United States of America)
       - White (United States of America)
     sample_answer: brighton
@@ -3633,13 +3647,14 @@ questions:
     field_type: dropdown
     step: Voluntary Disclosures
     options:
-      - American Indian or Alaska Native (United States of America)
-      - Asian (United States of America)
-      - Black or African American (United States of America)
-      - I do not wish to answer. (United States of America)
-      - Native Hawaiian or Other Pacific Islander (United States of America)
-      - Two or More Races (United States of America)
-      - White (United States of America)
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
     sample_answer: overland park
     source: manual
     tenant: global
@@ -3685,13 +3700,14 @@ questions:
     field_type: select
     step: Voluntary Disclosures
     options:
-      - American Indian or Alaska Native (United States of America)
-      - Asian (United States of America)
-      - Black or African American (United States of America)
-      - I do not wish to answer. (United States of America)
-      - Native Hawaiian or Other Pacific Islander (United States of America)
-      - Two or More Races (United States of America)
-      - White (United States of America)
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
     sample_answer: overland park
     source: manual
     tenant: global
@@ -5183,3 +5199,2658 @@ questions:
     first_seen_role: Careers
     mock_client_id: AWL-1568
     created_at: 2026-12-02T10:09:15.457Z
+  e5c0e923-7576-4214-ac36-2e5698b91c33:
+    question: E5c0e923-7576-4214-ac36-2e5698b91c33
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: dlapiper
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant Senior Financial Analyst
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T08:59:46.263Z
+  ed058fcb-1eb5-4784-9abe-96b307af1464:
+    question: Ed058fcb-1eb5-4784-9abe-96b307af1464
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indeed.com
+    source: manual
+    tenant: wustl
+    first_seen_company: Washington University in St. Louis
+    first_seen_role: Join us today
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T09:03:56.988Z
+  state illinois:
+    question: State Illinois
+    field_type: dropdown
+    step: My Information
+    options: []
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  degree non-graduate:
+    question: Degree Non-Graduate
+    field_type: dropdown
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: Non-Graduate
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  cleveland state university press delete to clear value:
+    question: Cleveland State University, press delete to clear value.
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  are you currently authorized to work in the united states:
+    question: Are you currently authorized to work in the United States?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  do you now or will you in the future require any immigration-related support or sponsorship to obtain and maintain us work authorization for purposes of this question immigration-related support or sponsorship includes documentation certification or other participation required from the employer in connection with any type of temporary work visa status including but not limited to f-1 opt/stem opt/cpt j-1 h-1b h-1b1 tn o-1 or e-3 visa status if you require employer support or sponsorship for any type of temporary work authorization or work visa status now or in the future please answer “yes”:
+    question: Do you now, or will you in the future, require any immigration-related
+      support or sponsorship to obtain and maintain U.S. work authorization? For
+      purposes of this question, immigration-related support or sponsorship
+      includes documentation, certification or other participation required from
+      the employer in connection with any type of temporary work visa status,
+      including but not limited to F-1 OPT/STEM OPT/CPT, J-1, H-1B, H-1B1, TN,
+      O-1, or E-3 visa status. If you require employer support or sponsorship
+      for any type of temporary work authorization or work visa status now or in
+      the future, please answer “Yes.”*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  as outlined in the job posting can you perform the essential functions of the job:
+    question: As outlined in the job posting, can you perform the essential
+      functions of the job?*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  have you ever worked for dla piper llp us or any of our legacy firms piper & marbury rudnick & wolfe piper rudnick gray cary ware & freidenrich dla piper rudnick gray cary:
+    question: Have you ever worked for DLA Piper LLP (US) or any of our legacy firms
+      (Piper & Marbury, Rudnick & Wolfe, Piper Rudnick, Gray Cary Ware &
+      Freidenrich, DLA Piper Rudnick Gray Cary)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  are you currently engaged as a contingent or contract worker or have you previously held a contingent or contract role with dla piper us:
+    question: Are you currently engaged as a contingent or contract worker, or have
+      you previously held a contingent or contract role with DLA Piper (US)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  do you have a familial relationship or share a household with any current or former dla piper employees or partners note a familial relationship includes but is not limited to parent guardian or stepparent sibling biological adopted stepsibling half sibling spouse or domestic partner child biological adopted stepchild grandparent grandchild:
+    question: "Do you have a familial relationship or share a household with any
+      current or former DLA Piper employees or partners? Note: a familial
+      relationship includes but is not limited to: parent, guardian, or
+      stepparent; sibling (biological, adopted, stepsibling, half sibling);
+      spouse or domestic partner; child (biological, adopted, stepchild);
+      grandparent; grandchild.*"
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  have you been personally accused by any employee partner client or other person of misconduct at any prior employer or partnership including allegations of sexual harassment or discrimination:
+    question: Have you been personally accused by any employee, partner, client or
+      other person of misconduct at any prior employer or partnership, including
+      allegations of sexual harassment or discrimination?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  has your employment or partnership ever ended or are you anticipating leaving your current employer or partnership at the demand request or suggestion of the employer or partnership please interpret this question broadly to include any ending of employment or partnership that was not entirely voluntary eg any involuntary separation requested withdrawal layoff reduction in force restructuring requested retirement etc:
+    question: Has your employment or partnership ever ended, or are you anticipating
+      leaving your current employer or partnership, at the demand, request, or
+      suggestion of the employer or partnership? Please interpret this question
+      broadly to include any ending of employment or partnership that was not
+      entirely voluntary (e.g., any involuntary separation, requested
+      withdrawal, layoff, reduction in force, restructuring, requested
+      retirement, etc.).*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  are there any facts or circumstances which in the interest of full disclosure dla piper would want to know which may reflect on your reputation character qualifications or ability to practice law or which may result in adverse publicity to you or the firm if you join the firm:
+    question: Are there any facts or circumstances which, in the interest of full
+      disclosure, DLA Piper would want to know which may reflect on your
+      reputation, character, qualifications, or ability to practice law, or
+      which may result in adverse publicity to you or the firm if you join the
+      firm?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: frisco
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  please confirm that your complete 10-year employment history is included in your resume this includes all employment full-time part-time or contingent/contract work for the past 10 yearsnote if you had contingent employment please ensure the agency is listed as the employer on your resume before submitting your application:
+    question: "Please confirm that your complete 10-year employment history is
+      included in your resume. This includes all employment (full-time,
+      part-time, or contingent/contract work) for the past 10 years.Note: If you
+      had contingent employment, please ensure the agency is listed as the
+      employer on your resume before submitting your application.*"
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes, all employment for the past 10 years is included on my resume.
+      - No, I would like to disclose the additional employers and the dates of
+        employment.
+    sample_answer: Yes, all employment for the past 10 years is included on my resume.
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  if “yes” please describe including the current status or the outcome thereof:
+    question: If “yes” please describe, including the current status or the outcome
+      thereof.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  as a potential government contractor who may be subject to vevraa we are required to submit a report to the united states department of labor each year identifying the number of our employees belonging to each specified protected veteran category if you believe you belong to any of the categories of protected veterans listed below please indicate by selecting the appropriate options below:
+    question: As a potential Government contractor who may be subject to VEVRAA, we
+      are required to submit a report to the United States Department of Labor
+      each year identifying the number of our employees belonging to each
+      specified protected veteran category. If you believe you belong to any of
+      the categories of protected veterans listed below, please indicate by
+      selecting the appropriate options below.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I identify as one or more of the classifications of protected veterans
+        listed above
+      - I identify as a veteran, just not a protected veteran
+      - I am not a veteran
+      - I do not wish to self-identify
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  the firm is subject to certain governmental recordkeeping and reporting requirements for the administration of civil rights laws and regulations to comply with these laws the firm invites applicants partners and employees to voluntarily self-identify their race/ethnicity and sex submission of this information is voluntary refusal to provide it will not result in any adverse action this information will be kept confidential but may be used in accordance with the provisions of applicable laws executive orders and regulations including those that require the information to be summarized and reported to the federal state or local governments for civil rights enforcement aggregated demographic data may also be released in firm reports publications and other surveys when reported data will not identify any specific individual please select your gender:
+    question: The firm is subject to certain governmental recordkeeping and
+      reporting requirements for the administration of civil rights laws and
+      regulations. To comply with these laws, the firm invites applicants,
+      partners, and employees to voluntarily self-identify their race/ethnicity
+      and sex. Submission of this information is voluntary; refusal to provide
+      it will not result in any adverse action. This information will be kept
+      confidential but may be used in accordance with the provisions of
+      applicable laws, executive orders, and regulations, including those that
+      require the information to be summarized and reported to the federal,
+      state, or local governments for civil rights enforcement. Aggregated
+      demographic data may also be released in firm reports, publications, and
+      other surveys. When reported, data will not identify any specific
+      individual. Please select your gender.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Female
+      - Male
+      - Not declared
+    sample_answer: frisco
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  i certify that i have read fully understand and accept all terms of the foregoing statement:
+    question: I certify that I have read, fully understand and accept all terms of
+      the foregoing statement.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I certify that I have read, fully understand and accept all terms of the
+        foregoing statement.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: DLA Piper
+    first_seen_role: Sr Accountant/Senior Financial Analyst
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:15:25.001Z
+  are you eligible to work in the us:
+    question: Are you eligible to work in the US?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  will you now or in the future require sponsonship for employment visa status:
+    question: Will you now or in the future require sponsonship for employment visa
+      status?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  are you a current compassus employee:
+    question: Are you a current Compassus employee?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  have you previously worked at compassus or a company we have acquired/joint ventured:
+    question: Have you previously worked at Compassus or a company we have
+      acquired/joint ventured?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  if you answered yes what title location and dates were you employed enter n/a if your answer is no or i don’t know:
+    question: If you answered yes, what title, location, and dates were you
+      employed? Enter N/A if your answer is No or I don’t know.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  please select your veteran status:
+    question: Please select your veteran status
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: I am not a veteran
+    source: manual
+    tenant: global
+    first_seen_company: Compassus
+    first_seen_role: Senior Operational Excellence Analyst
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T09:20:45.512Z
+  have you previously been employed by sei current employees please apply via the internal careers site:
+    question: "Have you previously been employed by SEI? CURRENT EMPLOYEES: Please
+      apply via the Internal Careers Site.*"
+    field_type: radio
+    step: My Experience
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  current value is 3/2020:
+    question: current value is 3/2020
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 03/2020
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  current value is 6/2021:
+    question: current value is 6/2021
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 06/2021
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  employment type desired:
+    question: Employment Type Desired*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Full-time
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  shift preference:
+    question: Shift Preference*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: 1st
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  available start date:
+    question: Available Start Date*
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 12/06/2026
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  current value is 10/1/2026:
+    question: current value is 10/1/2026
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 10/01/2026
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  do you wish to be considered for other opportunities:
+    question: Do you wish to be considered for other opportunities?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  what are your expectations with regards to base salary:
+    question: What are your expectations with regards to base salary?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "90000"
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  what is your desired annual bonus:
+    question: What is your desired Annual bonus?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "90000"
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  are you willing to accept employment that requires you to travel:
+    question: Are you willing to accept employment that requires you to travel?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  have you previously applied to or been employed by sei:
+    question: Have you previously applied to or been employed by SEI?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  do you have a relative employed by sei:
+    question: Do you have a relative employed by SEI?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  are you currently working for a client or vendor of sei:
+    question: Are you currently working for a client or vendor of SEI?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  you answered yes to the previous question please provide the name of the client/vendor:
+    question: You answered "Yes" to the previous question. Please provide the name
+      of the client/vendor.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Manisha Medasani
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  are you under obligation to a previous or current employer or have you signed an employment agreement or contract with a previous or current employer which restricts your acceptance of employment or performance of any job responsibilities with a competitive company:
+    question: Are you under obligation to a previous or current employer, or have
+      you signed an Employment Agreement or contract with a previous or current
+      employer which restricts your acceptance of employment or performance of
+      any job responsibilities with a competitive company?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  your gender female:
+    question: your gender. Female
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: Female
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  ? the vietnam era veterans readjustment assistance act of 1974 as amended by the jobs for veterans act of 2002 38 usc 4212 vevraa requires government contractors to take affirmative action to employ and advance in employment 1 disabled veterans 2 recently separated veterans 3 active duty wartime or campaign badge veterans and 4 armed forces service medal veterans these classifications are defined as follows a disabled veteran is one of the following i a veteran of the us military ground naval or air service who is entitled to compensation or who but for the receipt of military retired pay would be entitled to compensation under laws administered by the secretary of veterans affairs or ii a person who was discharged or released from active duty because of a service-connected disability a recently separated veteran means any veteran during the three-year period beginning on the date of such veterans discharge or release from active duty in the us military ground naval or air service an active duty wartime or campaign badge veteran means a veteran who served on active duty in the us military ground naval or air service during a war or in a campaign or expedition for which a campaign badge has been authorized under the laws administered by the department of defense an armed forces service medal veteran means a veteran who while serving on active duty in the us military ground naval or air service participated in a united states military operation for which an armed forces service medal was awarded pursuant to executive order 12985 protected veterans may have additional rights under userra - the uniformed services employment and reemployment rights act in particular if you were absent from employment in order to perform service in the uniformed service you may be entitled to be reemployed by your employer in the position you would have obtained with reasonable certainty if not for the absence due to service for more information call the us department of labor’s veterans employment and training service vets toll-free at 1-866-4-usa-dol veteran status are you a protected veteran protected veteran means a veteran who is protected under the non-discrimination and affirmative action provisions of the act specifically a veteran who may be classified as a disabled veteran recently separated veteran active duty wartime or campaign badge veteran or an armed forces service medal veteran as defined by this section if you believe you belong to any of the categories of protected veterans listed above please indicate by checking the appropriate box below although we are not a government contractor subject to vevraa we request this information in order to voluntarily measure the effectiveness of the outreach and positive recruitment efforts we undertake pursuant to vevraa i believe that please select one
+  : question: "The Vietnam Era Veterans' Readjustment Assistance Act of 1974, as
+      amended by the Jobs for Veterans Act of 2002, 38 U.S.C. 4212 (VEVRAA),
+      requires Government contractors to take affirmative action to employ and
+      advance in employment: (1) disabled veterans; (2) recently separated
+      veterans; (3) active duty wartime or campaign badge veterans; and (4)
+      Armed Forces service medal veterans. These classifications are defined as
+      follows: A \"disabled veteran\" is one of the following: i. a veteran of
+      the U.S. military, ground, naval or air service who is entitled to
+      compensation (or who but for the receipt of military retired pay would be
+      entitled to compensation) under laws administered by the Secretary of
+      Veterans Affairs; or ii. a person who was discharged or released from
+      active duty because of a service-connected disability. A \"recently
+      separated veteran\" means any veteran during the three-year period
+      beginning on the date of such veteran's discharge or release from active
+      duty in the U.S. military, ground, naval, or air service. An \"active duty
+      wartime or campaign badge veteran\" means a veteran who served on active
+      duty in the U.S. military, ground, naval or air service during a war, or
+      in a campaign or expedition for which a campaign badge has been authorized
+      under the laws administered by the Department of Defense. An \"Armed
+      forces service medal veteran\" means a veteran who, while serving on
+      active duty in the U.S. military, ground, naval or air service,
+      participated in a United States military operation for which an Armed
+      Forces service medal was awarded pursuant to Executive Order 12985.
+      Protected veterans may have additional rights under USERRA - the Uniformed
+      Services Employment and Reemployment Rights Act. In particular, if you
+      were absent from employment in order to perform service in the uniformed
+      service, you may be entitled to be reemployed by your employer in the
+      position you would have obtained with reasonable certainty if not for the
+      absence due to service. For more information, call the U.S. Department of
+      Labor’s Veterans Employment and Training Service (VETS), toll-free, at
+      1-866-4-USA-DOL. Veteran Status Are you a Protected Veteran? Protected
+      veteran means a veteran who is protected under the non-discrimination and
+      affirmative action provisions of the Act; specifically, a veteran who may
+      be classified as a \"disabled veteran\", \"recently separated veteran\",
+      \"active duty wartime or campaign badge veteran\", or an \"Armed Forces
+      service medal veteran\", as defined by this section. If you believe you
+      belong to any of the categories of protected veterans listed above, please
+      indicate by checking the appropriate box below. Although we are not a
+      Government contractor subject to VEVRAA, we request this information in
+      order to voluntarily measure the effectiveness of the outreach and
+      positive recruitment efforts we undertake pursuant to VEVRAA. I believe
+      that (Please select one):"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  current value is 12/6/2026:
+    question: current value is 12/6/2026
+    field_type: date
+    step: Self Identify
+    options: []
+    sample_answer: 12/06/2026
+    source: manual
+    tenant: global
+    first_seen_company: SEI Investments
+    first_seen_role: Investment Analyst - Operational Due Diligence
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:29:03.373Z
+  a814222c-b4ee-4556-9abc-c7c343a2545a:
+    question: A814222c-b4ee-4556-9abc-c7c343a2545a
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Northeastern University
+    source: manual
+    tenant: wustl
+    first_seen_company: Washington University in St. Louis
+    first_seen_role: Join us today
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T09:36:08.430Z
+  a928f3b7-c4b6-404e-b4b9-6b2cccd2cb8e:
+    question: A928f3b7-c4b6-404e-b4b9-6b2cccd2cb8e
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Monster
+    source: manual
+    tenant: keybank
+    first_seen_company: KeyBank
+    first_seen_role: Key Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T09:38:33.386Z
+  2c8708ce-77ad-4772-8a7f-7fc03541a2a8:
+    question: 2c8708ce-77ad-4772-8a7f-7fc03541a2a8
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: sbdinc
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Careers
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T09:40:51.386Z
+  have you previously worked for stanley black & decker if yes please answer the questions below if no please continue to the next section:
+    question: Have you previously worked for Stanley Black & Decker? If Yes, please
+      answer the questions below. If No, please continue to the next section.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  location:
+    question: Location*
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: USA
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  do you currently or will you in the future require sponsorship for visa status in the country in which you are applying eg h1-b visa status:
+    question: Do you currently or will you in the future require sponsorship for
+      visa status in the country in which you are applying? (e.g H1-B Visa
+      Status)*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  when can you start:
+    question: When can you start?*
+    field_type: date
+    step: Application Questions
+    options: []
+    sample_answer: 12/06/2026
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  what are your base salary expectations:
+    question: What are your base salary expectations?*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: 20,000 - 29,999
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  required:
+    question: Required
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  i hereby consent to sharing and provision of my personal information to third parties including transfer to other countries as described in the candidate privacy notice:
+    question: I hereby consent to sharing and provision of my Personal Information
+      to third parties, including transfer to other countries, as described in
+      the Candidate Privacy Notice.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: 12/06/2026
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  we respect the privacy of candidates for employment this privacy notice sets forth how we will use the information we obtain when you apply for a position through this career site if you do not consent to the terms of this privacy notice please do not submit information to usfor privacy policy please visit https//wwwstanleyblackanddeckercom/privacy-policyi understand the purposes for which my personal data will be collected during application stage:
+    question: We respect the privacy of candidates for employment. This Privacy
+      Notice sets forth how we will use the information we obtain when you apply
+      for a position through this career site. If you do not consent to the
+      terms of this Privacy Notice, please do not submit information to us.For
+      Privacy Policy, please visit
+      https://www.stanleyblackanddecker.com/privacy-policyI understand the
+      purposes for which my personal data will be collected during application
+      stage.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: 12/06/2026
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  your ethnicity:
+    question: Your Ethnicity.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: frisco
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  please select your ethnicity:
+    question: Please Select Your Ethnicity.*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: frisco
+    source: manual
+    tenant: global
+    first_seen_company: Stanley Black & Decker
+    first_seen_role: Cost Analyst, SEF Industrial
+    mock_client_id: AWL-35049
+    created_at: 2026-12-06T09:50:45.952Z
+  9d7b1788-0e8a-4b2a-9b06-405268afa3b1:
+    question: 9d7b1788-0e8a-4b2a-9b06-405268afa3b1
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indeed
+    source: manual
+    tenant: skadden
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Business Services Professionals Opportunities
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:10:03.899Z
+  is any member of your household or immediate family engaged professionally in any aspect of the securities business or employed by any firm engaged in any aspect of the securities business:
+    question: Is any member of your household or immediate family engaged
+      professionally in any aspect of the securities business or employed by any
+      firm engaged in any aspect of the securities business?*
+    field_type: custom-dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: skadden
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Business Services Professionals Opportunities
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:11:08.673Z
+  if you were a previous unity employee:
+    question: if you were a previous Unity employee.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  state missouri:
+    question: State Missouri
+    field_type: dropdown
+    step: My Information
+    options: []
+    sample_answer: Missouri
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  are you legally eligible to work in the country in which this position is located:
+    question: Are you legally eligible to work in the country in which this position
+      is located?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  will you now or in the future require work visa sponsorship to work for unity in the country where this position is located:
+    question: Will you now or in the future require Work Visa Sponsorship to work
+      for Unity in the country where this position is located?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  have you previously worked at unity and if so in what capacity:
+    question: Have you previously worked at Unity, and if so, in what capacity?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: maryville
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  global data privacy notice to applicants - for more information on how unity handles the personal data of job applicants please read our global data privacy notice to applicants:
+    question: Global Data Privacy Notice to Applicants - For more information on how
+      Unity handles the personal data of job applicants, please read our Global
+      Data Privacy Notice to Applicants.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Acknowledged
+      - Not Acknowledged
+    sample_answer: Acknowledged
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  do you consent to the use of ai to create written transcripts and summaries of your interviews:
+    question: Do you consent to the use of AI to create written transcripts and
+      summaries of your interviews?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Unity Technologies
+    first_seen_role: Sr. Data Engineer
+    mock_client_id: AWL-47303
+    created_at: 2026-12-06T16:12:55.860Z
+  have you previously worked for skadden:
+    question: Have you previously worked for Skadden?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  masters or above:
+    question: Master's or above
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: Master's or above
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  did you graduate:
+    question: Did you graduate?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  application questionsare you over the age of 18:
+    question: Application QuestionsAre you over the age of 18?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  are you legally authorized to work in the us:
+    question: Are you legally authorized to work in the U.S.?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  will you now or in the future require sponsorship for employment visa status eg h-1b visa status:
+    question: Will you now or in the future require sponsorship for employment visa
+      status (e.g., H-1B visa status)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  please provide your expected annual salary in usd using numeric values only eg 60000:
+    question: Please provide your expected annual salary in USD using numeric values
+      only (e.g., 60000).*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "50000"
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  have you previously applied for employment with skadden in any of its offices:
+    question: Have you previously applied for employment with Skadden in any of its
+      offices?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  are you related to any individual currently working for skadden:
+    question: Are you related to any individual currently working for Skadden?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  are you admitted to practice law in any state or jurisdiction:
+    question: Are you admitted to practice law in any State or Jurisdiction?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  have you ever professionally engaged in or been employed by any firm that was engaged in any aspect of the securities business such as stock brokerage or investment banking:
+    question: Have you ever professionally engaged in, or been employed by any firm
+      that was engaged in, any aspect of the securities business, such as stock
+      brokerage or investment banking?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Skadden, Arps, Slate, Meagher & Flom LLP & Affiliates
+    first_seen_role: Pro Bono Data & Reporting Specialist
+    mock_client_id: AWL-31380
+    created_at: 2026-12-06T16:15:29.133Z
+  cb0fe3a6-1a9d-41a5-9b34-ca54f237d8b1:
+    question: Cb0fe3a6-1a9d-41a5-9b34-ca54f237d8b1
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: "Job Board: Indeed"
+    source: manual
+    tenant: visa
+    first_seen_company: Visa
+    first_seen_role: Sr SW Engineer Software Engineering Analyst Team Lead
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:18:08.626Z
+  40ce7a62-9362-4758-b79e-8c6ce4899b5a:
+    question: 40ce7a62-9362-4758-b79e-8c6ce4899b5a
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: IMEG Careers Page
+    source: manual
+    tenant: jsrglobal
+    first_seen_company: KBI Biopharma
+    first_seen_role: KBI US Manufacturing Associate I II
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:23:22.289Z
+  state colorado:
+    question: State Colorado
+    field_type: dropdown
+    step: My Experience
+    options: []
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  are you 18 years of age or over:
+    question: Are you 18 years of age or over?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  do you or will you require sponsorship for an employment visa or for authorization to work in the united states:
+    question: Do you or will you require sponsorship for an employment visa or for
+      authorization to work in the United States?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  please indicate any current or former relationships you have with usc if you are a current usc employee/student worker please apply via the career icon in workday:
+    question: Please indicate any current or former relationships you have with USC.
+      If you are a current USC employee/student worker, please apply via the
+      career icon in Workday.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - None
+      - Former Employee (Faculty or Staff)
+      - Former Enrolled Student
+      - Former Student Worker (including RA and TA)
+      - Former Post-Doctoral Scholar
+      - Current Employee (Faculty or Staff)
+      - Current Enrolled Student
+      - Current Student Worker (including RA and TA)
+      - Current Post-Doctoral Scholar
+    sample_answer: None
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  if you are a former usc employee/student worker or former student please provide your 10-digit usc id number if known:
+    question: If you are a former USC Employee/student worker or former student
+      please provide your 10-Digit USC ID number (if known)
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  if you are a former usc employee/student worker please provide your 7-digit employee id if known:
+    question: If you are a former USC Employee/student worker please provide your
+      7-Digit Employee ID (if known)
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  have you received a layoff notification from usc within the past 12 months:
+    question: Have you received a layoff notification from USC within the past 12
+      months?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  do you have any close relatives who work at usc for this purpose close relatives include spouse domestic partner parent child or sibling and each of their respective spouses or domestic partners:
+    question: Do you have any close relatives who work at USC? For this purpose,
+      close relatives include spouse, domestic partner, parent, child, or
+      sibling, and each of their respective spouses or domestic partners.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  please enter the name and department of any of your close relatives who work at usc for this purpose close relatives include spouse domestic partner parent child or sibling and each of their respective spouses or domestic partners:
+    question: Please enter the Name and Department of any of your close relatives
+      who work at USC? For this purpose, close relatives include spouse,
+      domestic partner, parent, child, or sibling, and each of their respective
+      spouses or domestic partners
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Change Healthcare
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  desired annual compensation range:
+    question: Desired Annual Compensation Range*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: 18,000-30,000
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  what interests you about working at usc and this position:
+    question: What interests you about working at USC and this position?
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  note – your response to the following question may disqualify you from further consideration for this positiondo you meet the minimum education requirements listed for this position:
+    question: NOTE – Your response to the following question may disqualify you from
+      further consideration for this position:Do you meet the minimum education
+      requirements listed for this position?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  note – your response to the following question may disqualify you from further consideration for this positiondo you meet the minimum experience requirements listed for this position:
+    question: NOTE – Your response to the following question may disqualify you from
+      further consideration for this position:Do you meet the minimum experience
+      requirements listed for this position?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  do you meet the preferred qualifications for this position:
+    question: Do you meet the preferred qualifications for this position?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  what is the reason for leaving your current/previous employer:
+    question: What is the reason for leaving your current/previous employer?
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Change Healthcare
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  have you ever been terminated from a position if so why:
+    question: Have you ever been terminated from a position? If so, why?
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  do you consent to usc utilizing the admt described in the pre-use notice to identify future job opportunities that may align with your experience and skills using this application:
+    question: Do you consent to USC utilizing the ADMT described in the Pre-Use
+      Notice to identify future job opportunities that may align with your
+      experience and skills using this application?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes, I consent to the use of ADMT in evaluating my application for
+        future job opportunities.
+      - No, I do not consent to the use of ADMT in evaluating my application for
+        future job opportunities.
+    sample_answer: Yes, I consent to the use of ADMT in evaluating my application
+      for future job opportunities.
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  current value is 4/2023:
+    question: current value is 4/2023
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  current value is 11/2023:
+    question: current value is 11/2023
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  current value is 12/2022:
+    question: current value is 12/2022
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  degree master of science ms:
+    question: Degree Master of Science (MS)
+    field_type: select
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  degree bachelor of pharmacy bphar:
+    question: Degree Bachelor of Pharmacy (BPHAR)
+    field_type: select
+    step: My Experience
+    options:
+      - Bachelor's Degree
+      - Master's Degree
+      - Doctorate
+      - Associate's Degree
+      - High School Diploma
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Keck Medicine of USC
+    first_seen_role: Supervisor, Accounts Receivable Collections - USC Care MSO CBO
+      - Full Time 8 Hour Days (Exempt) (Non-Union)
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:24:41.363Z
+  f5098c7e-ae62-4e61-8690-1b3cd3630b71:
+    question: F5098c7e-ae62-4e61-8690-1b3cd3630b71
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: All
+    source: manual
+    tenant: massgeneralbrigham
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager Care Coordination
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:25:06.641Z
+  careerbuildercom press delete to clear value:
+    question: CareerBuilder.com, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: 08/15/2026
+    source: manual
+    tenant: massgeneralbrigham
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager Care Coordination
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:25:07.870Z
+  have you previously worked for this organization if yes please answer the questions below if no please continue to the next page:
+    question: Have you previously worked for this organization? If Yes, please
+      answer the questions below. If No, please continue to the next page.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  what is your desired annual salary:
+    question: What is your desired annual salary?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "115000"
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  are you legally authorized to work in the country you are applying to:
+    question: Are you legally authorized to work in the country you are applying to?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  will you require sponsorship now or in the future:
+    question: Will you require sponsorship now or in the future?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No – I do not require employer sponsorship now or in the future.
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  how soon are you available to start:
+    question: How soon are you available to start?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: 02/04/1927
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  are you currently employed:
+    question: Are you currently employed?*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  have you signed a non-compete agreement with your current company:
+    question: Have you signed a non-compete agreement with your current company?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  are you a participant of ncbiotech’s move boots to biotech program:
+    question: Are you a participant of NCBiotech’s MOVE Boots to Biotech Program?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  i consent to the above:
+    question: I consent to the above.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I consent to the above.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: KBI Biopharma
+    first_seen_role: "KBI: US - Manufacturing Associate I/II"
+    mock_client_id: AWL-41589
+    created_at: 2026-12-06T16:27:34.073Z
+  0ebdfa9a-3ee3-443c-be18-cd9a6caff0b9:
+    question: 0ebdfa9a-3ee3-443c-be18-cd9a6caff0b9
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: "2024"
+    source: manual
+    tenant: generalmotors
+    first_seen_company: General Motors (GM)
+    first_seen_role: Brand Producer Visualization Platforms
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:36:11.885Z
+  state united states minor outlying islands:
+    question: State United States Minor Outlying Islands
+    field_type: dropdown
+    step: My Information
+    options: []
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  are you legally authorized to work in the united states verification will be required upon hire:
+    question: Are you legally authorized to work in the United States? Verification
+      will be required upon hire.*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  do you live in or plan to live in any of these places while working for mass general brigham chicago illinois north dakota wyoming puerto rico or the us virgin islands:
+    question: "Do you live in, or plan to live in, any of these places while working
+      for Mass General Brigham: Chicago, Illinois; North Dakota; Wyoming; Puerto
+      Rico; or the U.S. Virgin Islands?*"
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  if you are currently working or have worked at one of the mass general brigham affiliates listed below please select ‘yes’mass general brigham health planbrigham & womens faulkner hospitalbrigham & womens hospital brigham and women’s physicians organizationbulfinch temporary servicescooley dickinson hospitalcooley dickinson medical groupcooley dickinson vna & hospicemarthas vineyard hospital windemere incmass general brighammass general brigham medical groupmass general brigham healthcare at homemassachusetts eye and earmassachusetts general hospital massachusetts general physicians organizationmclean hospitalmgh institute of health professionsnantucket cottage hospitalnewton-wellesley hospitalmass general brigham community physicians formerly pchisalem hospital north shore physicians groupspaulding hospital boston & cambridge spaulding hospital cape cod spaulding hospital north shore spaulding nursing & therapy centerswentworth-douglass hospital wentworth-douglass physicians organization:
+    question: If you are currently working or have worked at one of the Mass General
+      Brigham affiliates listed below, please select ‘Yes’.Mass General Brigham
+      Health PlanBrigham & Women's Faulkner HospitalBrigham & Women's Hospital,
+      Brigham and Women’s Physicians OrganizationBulfinch Temporary
+      ServicesCooley Dickinson HospitalCooley Dickinson Medical GroupCooley
+      Dickinson VNA & HospiceMartha's Vineyard Hospital, Windemere Inc.Mass
+      General BrighamMass General Brigham Medical GroupMass General Brigham
+      Healthcare at HomeMassachusetts Eye and EarMassachusetts General Hospital,
+      Massachusetts General Physicians OrganizationMcLean HospitalMGH Institute
+      of Health ProfessionsNantucket Cottage HospitalNewton-Wellesley
+      HospitalMass General Brigham Community Physicians (formerly PCHI)Salem
+      Hospital, North Shore Physicians GroupSpaulding Hospital Boston &
+      Cambridge, Spaulding Hospital Cape Cod, Spaulding Hospital North Shore,
+      Spaulding Nursing & Therapy CentersWentworth-Douglass Hospital
+      Wentworth-Douglass Physicians Organization*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  will you now or in the future require sponsorship for employment visa status eg h-1b visa status or opt:
+    question: Will you now or in the future require sponsorship for employment visa
+      status? (e.g. H-1B Visa Status or OPT)*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  what is your target salary range for this position:
+    question: What is your target salary range for this position?
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "70000"
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  your veterans status:
+    question: your Veterans Status*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: I AM NOT A VETERAN
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  choose your veterans status:
+    question: Choose your Veterans Status*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - I am not a protected veteran
+      - I identify as one or more of the classifications of protected veteran
+      - I do not wish to self-identify
+    sample_answer: I AM NOT A VETERAN
+    source: manual
+    tenant: global
+    first_seen_company: Brigham and Women's Hospital, Inc.
+    first_seen_role: Nurse Manager, Care Coordination
+    mock_client_id: AWL-31134
+    created_at: 2026-12-06T16:37:33.962Z
+  31849f5b-70d5-4dde-8218-59f9169e1d8f:
+    question: 31849f5b-70d5-4dde-8218-59f9169e1d8f
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: 1250 West Grove Parkway
+    source: manual
+    tenant: dtn
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:56:26.044Z
+  do your compensation expectations align with our posted range:
+    question: Do your compensation expectations align with our posted range?*
+    field_type: custom-dropdown
+    step: Application Questions
+    options: []
+    sample_answer: "80000"
+    source: manual
+    tenant: dtn
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T16:59:20.036Z
+  have you previously worked for dtn if yes please answer the questions below if no please continue to the next page:
+    question: Have you previously worked for DTN? If Yes, please answer the
+      questions below. If No, please continue to the next page.*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  do you require sponsorship either currently or in the future:
+    question: Do you require Sponsorship, either currently or in the future?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  have you been previously employed by our company:
+    question: Have you been previously employed by our company?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  what role did you last hold while employed by a dtn company:
+    question: What role did you last hold while employed by a DTN company*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: Molina Healthcare
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  please share more information why your compensation expectations are different:
+    question: Please share more information why your compensation expectations are
+      different.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "70000"
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  the gender you most identify with:
+    question: the gender you most identify with.*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: Male (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  i acknowledge:
+    question: I acknowledge*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I acknowledge*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  please select the gender you most identify with:
+    question: Please select the gender you most identify with.*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Male
+      - Female
+      - Decline to self-identify
+    sample_answer: Male (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: DTN
+    first_seen_role: Lead Full Stack Software Engineer
+    mock_client_id: AWL-42670
+    created_at: 2026-12-06T17:01:35.836Z
+  0eeb77e6-5d66-433d-89d2-38c6c8712e4f:
+    question: 0eeb77e6-5d66-433d-89d2-38c6c8712e4f
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: Careerbuilder
+    source: manual
+    tenant: nvidia
+    first_seen_company: NVIDIA
+    first_seen_role: CAREERS AT NVIDIA
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:05:04.637Z
+  algeria +213 press delete to clear value:
+    question: Algeria (+213), press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: 10/29/2026
+    source: manual
+    tenant: soterahealth
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:20:38.758Z
+  have you previously worked for this company:
+    question: Have you previously worked for this company?*
+    field_type: dropdown
+    step: 3
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: soterahealth
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:23:47.769Z
+  have you previously worked for agilent as an employee or contractor or employed by hewlett-packard prior to june 2 2000:
+    question: Have you previously worked for Agilent as an employee or contractor;
+      or employed by Hewlett-Packard prior to June 2, 2000?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Agilent Technologies
+    first_seen_role: Senior Electrical Engineer - Manufacturing Systems, Test & Automation
+    mock_client_id: AWL-31494
+    created_at: 2026-12-06T17:24:50.188Z
+  are you legally authorized to work in the country this job is located:
+    question: Are you legally authorized to work in the country this job is located?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Agilent Technologies
+    first_seen_role: Senior Electrical Engineer - Manufacturing Systems, Test & Automation
+    mock_client_id: AWL-31494
+    created_at: 2026-12-06T17:24:50.188Z
+  will you now or in the future require sponsorship for employment visa status in the country this position is located:
+    question: Will you now or in the future require sponsorship for employment visa
+      status in the country this position is located?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Agilent Technologies
+    first_seen_role: Senior Electrical Engineer - Manufacturing Systems, Test & Automation
+    mock_client_id: AWL-31494
+    created_at: 2026-12-06T17:24:50.188Z
+  i consent:
+    question: I consent.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - I consent.*
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Agilent Technologies
+    first_seen_role: Senior Electrical Engineer - Manufacturing Systems, Test & Automation
+    mock_client_id: AWL-31494
+    created_at: 2026-12-06T17:24:50.188Z
+  have you been previously employed with us:
+    question: Have you been previously employed with us?*
+    field_type: radio
+    step: My Information
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  will you now or in the future require a visa to work in this country:
+    question: Will you now or in the future require a Visa to work in this country?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  what is your desired wage:
+    question: What is your desired wage?*
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "115000"
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  if applicable to your area are you able to successfully complete a background check and pre-employment drug screening as part of our hiring process:
+    question: If applicable to your area, are you able to successfully complete a
+      background check and pre-employment drug screening as part of our hiring
+      process?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  your race asian united states of america:
+    question: "your race: Asian (United States of America)"
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: Asian (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  please indicate your race:
+    question: Please indicate your race
+    field_type: dropdown
+    step: Application
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: Asian (United States of America)
+    source: manual
+    tenant: global
+    first_seen_company: Nelson Labs
+    first_seen_role: Associate Laboratory Business Analyst
+    mock_client_id: AWL-46670
+    created_at: 2026-12-06T17:26:49.285Z
+  0de26278-787f-43a7-ba28-5c7db0dd3566:
+    question: 0de26278-787f-43a7-ba28-5c7db0dd3566
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Careerbuilder
+    source: manual
+    tenant: wgu
+    first_seen_company: Western Governors University
+    first_seen_role: Careers at WGU
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:28:07.524Z
+  salary expected:
+    question: Salary expected*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: "70000"
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  if you are offered a position with our company are you legally authorized to work in the united states for our company:
+    question: If you are offered a position with our company, are you legally
+      authorized to work in the United States for our company?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  do you now or will you in the future require employer visa sponsorship:
+    question: Do you now, or will you in the future, require employer visa sponsorship?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  have you worked for dauch or any of its subsidiaries:
+    question: Have you worked for Dauch or any of its subsidiaries?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  are any of your relatives current or previous associates of dauch:
+    question: Are any of your relatives current or previous associates of Dauch?*
+    field_type: dropdown
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  if you answered yes to having relatives currently or previously employed with dauch please indicate their location/position if you answered no please type n/a in the text box:
+    question: If you answered "Yes" to having relatives currently or previously
+      employed with Dauch, please indicate their location/position. If you
+      answered "No," please type N/A in the text box.*
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  have you been convicted of a misdemeanor felony or are there felony charges pending against you:
+    question: Have you been convicted of a misdemeanor, felony or are there felony
+      charges pending against you?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  please explain all convictions note that an affirmative answer to this question will not automatically disqualify you from employment:
+    question: Please explain all convictions. Note that an affirmative answer to
+      this question will not automatically disqualify you from employment.
+    field_type: textarea
+    step: Application Questions
+    options: []
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  can you perform the essential job functions of the position s for which you are applying with or without accommodation:
+    question: Can you perform the essential job functions of the position (s) for
+      which you are applying with or without accommodation?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: Yes
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  your gender at birth:
+    question: your gender at birth*
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: Female
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  please select your gender at birth:
+    question: Please select your gender at birth*
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Male
+      - Female
+      - Decline to self-identify
+    sample_answer: Female
+    source: manual
+    tenant: global
+    first_seen_company: Dauch
+    first_seen_role: Financial Analyst
+    mock_client_id: AWL-31752
+    created_at: 2026-12-06T17:31:48.696Z
+  given name:
+    question: Given Name*
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Indrayani Sd
+    source: manual
+    tenant: global
+    first_seen_company: Western Governors University
+    first_seen_role: Associate Software Engineer
+    mock_client_id: AWL-48549
+    created_at: 2026-12-06T17:34:06.565Z
+  agricultural journalism press delete to clear value:
+    question: Agricultural Journalism, press delete to clear value.
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: Agricultural Journalism
+    source: manual
+    tenant: global
+    first_seen_company: Western Governors University
+    first_seen_role: Associate Software Engineer
+    mock_client_id: AWL-48549
+    created_at: 2026-12-06T17:34:06.565Z
+  29b8c470-201c-4f6f-9162-79118b734fc5:
+    question: 29b8c470-201c-4f6f-9162-79118b734fc5
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: jabil
+    first_seen_company: Jabil
+    first_seen_role: Quality Engineer I Electronics Manufacturing
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:36:55.631Z
+  ee394f60-3ce8-4591-8987-588fdd20b2fd:
+    question: Ee394f60-3ce8-4591-8987-588fdd20b2fd
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: "3"
+    source: manual
+    tenant: unknown
+    first_seen_company: Wells Fargo
+    first_seen_role: Lead AI Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:43:24.409Z
+  85666066-b756-437c-9794-a1c8d44be5f6:
+    question: 85666066-b756-437c-9794-a1c8d44be5f6
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Yes
+    source: manual
+    tenant: pwc
+    first_seen_company: PwC
+    first_seen_role: IT Services Tech and Cyber Operations Acceleration Program Lead
+      Director D2A
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:46:07.259Z
+  glassdoorcom press delete to clear value:
+    question: Glassdoor.com, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Feb 2025
+    source: manual
+    tenant: pwc
+    first_seen_company: PwC
+    first_seen_role: IT Services Tech and Cyber Operations Acceleration Program Lead
+      Director D2A
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T17:46:08.497Z
+  c6accf88-9ae9-4e58-9643-907a8e49c5fd:
+    question: C6accf88-9ae9-4e58-9643-907a8e49c5fd
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: United States of America (+1)
+    source: manual
+    tenant: equiniti
+    first_seen_company: Notified
+    first_seen_role: Sr Database Developer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-06T18:30:04.754Z
+  glassdoor press delete to clear value:
+    question: Glassdoor, press delete to clear value.
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: Glassdoor
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  current value is 1/2025:
+    question: current value is 1/2025
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 01/2025
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  current value is 7/2024:
+    question: current value is 7/2024
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 07/2024
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  current value is 1/2021:
+    question: current value is 1/2021
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: 01/2021
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  elmhurst college press delete to clear value:
+    question: Elmhurst College, press delete to clear value.
+    field_type: text
+    step: My Experience
+    options: []
+    sample_answer: Elmhurst College
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  what is your minimum desired salary note to applicant this information is used for recruitment purposes only and does not constitute a job offer:
+    question: "What is your minimum desired salary? Note to Applicant: This
+      information is used for recruitment purposes only and does not constitute
+      a job offer.*"
+    field_type: text
+    step: Application Questions
+    options: []
+    sample_answer: "100000"
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  have you signed or are you otherwise bound by any non-compete confidentiality non-disclosure or other agreements that could impact or restrict your ability to fulfill the responsibilities of the position for which you are applying:
+    question: Have you signed or are you otherwise bound by, any non-compete,
+      confidentiality, non-disclosure or other agreement(s) that could impact or
+      restrict your ability to fulfill the responsibilities of the position for
+      which you are applying?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  ? you are instructed not to answer this question if you reside in or are applying for a position where work will be physically performed in whole or in substantial part in the following states ca co ct hi il me md ma mn nj nm ny or ri vt wa or wi you are also instructed not to answer this question if you reside in or are applying for a position where work will be physically performed in whole or in substantial part in the following districts cities or counties the district of columbia gainesville fl atlanta ga des moines ia waterloo ia allentown pa chester county pa delaware county pa philadelphia pa erie county pa lehigh county pa northampton county pa columbia mo kansas city mo st louis mo austin tx or desoto tx medline’s commitment medline complies with all applicable fair chance laws and ordinances including the los angeles county fair chance ordinance lafco the san francisco fair chance ordinance sffco and the california fair chance act fca an applicant’s criminal history will not result in automatic disqualification from employment qualified applicants with arrest or conviction records will be considered for employment if based upon the above instructions you should not have answered this question medline will not consider your answer when reviewing your application have you ever been convicted of plead guilty to or received a deferred adjudication for a felony or misdemeanor involving violence eg assault battery rape homicide theft eg burglary robbery larceny embezzlement dishonesty or drug distribution or - have you ever been convicted of two or more crimes excluding minor traffic violations you are instructed not to answer regarding any conviction plea or adjudication that has been voided sealed or expunged from your record
+  : question: "You are instructed not to answer this question if you reside in or
+      are applying for a position where work will be physically performed in
+      whole or in substantial part in the following states: CA, CO, CT, HI, IL,
+      ME, MD; MA, MN, NJ, NM, NY, OR, RI, VT, WA, or WI. You are also instructed
+      not to answer this question if you reside in or are applying for a
+      position where work will be physically performed in whole or in
+      substantial part in the following districts, cities or counties: the
+      District of Columbia; Gainesville, FL; Atlanta, GA: Des Moines, IA;
+      Waterloo, IA; Allentown, PA; Chester County, PA; Delaware County, PA;
+      Philadelphia, PA; Erie County, PA; Lehigh County, PA; Northampton County,
+      PA; Columbia, MO; Kansas City, MO; St. Louis, MO; Austin, TX; or Desoto,
+      TX. Medline’s Commitment: Medline complies with all applicable fair chance
+      laws and ordinances, including the Los Angeles County Fair Chance
+      Ordinance (LAFCO), the San Francisco Fair Chance Ordinance (SFFCO), and
+      the California Fair Chance Act (FCA). An applicant’s criminal history will
+      not result in automatic disqualification from employment. Qualified
+      applicants with arrest or conviction records will be considered for
+      employment. If based upon the above instructions you should not have
+      answered this question, Medline will not consider your answer when
+      reviewing your application. Have you ever been convicted of, plead guilty
+      to, or received a deferred adjudication for a felony or misdemeanor
+      involving violence (e.g., assault, battery, rape, homicide), theft (e.g.,
+      burglary, robbery, larceny, embezzlement), dishonesty, or drug
+      distribution?; or - Have you ever been convicted of two or more crimes
+      (excluding minor traffic violations)? You are instructed not to answer
+      regarding any conviction, plea, or adjudication that has been voided,
+      sealed, or expunged from your record.*"
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - No
+      - Yes
+    sample_answer: Naperville
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  have you ever worked for medline or one of our subsidiaries:
+    question: Have you ever worked for Medline or one of our subsidiaries?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No – I have never worked for Medline or a subsidiary of Medline
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  medline cannot employ persons on any federal or state exclusion list medline is required to screen all applicants using the oig’s list of excluded individuals/entities leie to ensure that new hires are not on the excluded list and excluded from participation in medicare medicaid and all other federal health care programs you may check the list at https//exclusionsoighhsgov/ in addition medline is required to also check the state medicaid exclusion lists based on this information do you have any concerns in proceeding with the application process:
+    question: Medline cannot employ person(s) on any Federal or State exclusion
+      list. Medline is required to screen all applicants using the OIG’s List of
+      Excluded Individuals/Entities (LEIE) to ensure that new hires are not on
+      the excluded list and excluded from participation in Medicare, Medicaid
+      and all other Federal health care programs. You may check the list at
+      https://exclusions.oig.hhs.gov/. In addition, Medline is required to also
+      check the state Medicaid exclusion lists. Based on this information, do
+      you have any concerns in proceeding with the application process?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - No concerns
+      - Yes
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  will you now or in the future require sponsorship for employment visa status eg h-1b opt or tn visa status:
+    question: Will you now or in the future require sponsorship for employment visa
+      status (e.g., H-1B, OPT, or TN visa status)?*
+    field_type: dropdown
+    step: Application Questions
+    options:
+      - Yes
+      - No
+    sample_answer: No – I do not and will not require future sponsorship for employment
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  the information i have provided in this application including all attachments is true and correct:
+    question: The information I have provided in this application (including all
+      attachments) is true and correct.*
+    field_type: checkbox
+    step: Voluntary Disclosures
+    options:
+      - The information I have provided in this application (including all
+        attachments) is true and correct.*
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  legal sex male:
+    question: Legal Sex Male
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options: []
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  race b asian united states of america:
+    question: Race b. Asian (United States of America)
+    field_type: dropdown
+    step: Voluntary Disclosures
+    options:
+      - Decline to self-identify
+      - White
+      - Black or African American
+      - Hispanic or Latino
+      - Asian
+      - American Indian or Alaska Native
+      - Native Hawaiian or Other Pacific Islander
+      - Two or More Races
+    sample_answer: United States of America
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  legal sex:
+    question: Legal Sex
+    field_type: select
+    step: Voluntary Disclosures
+    options:
+      - Male
+      - Female
+      - Decline to self-identify
+    sample_answer: Male
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  middle name:
+    question: Middle Name
+    field_type: text
+    step: Application
+    options: []
+    sample_answer: Krishna
+    source: manual
+    tenant: global
+    first_seen_company: Medline Industries
+    first_seen_role: Associate Business Operations Analyst - Namic
+    mock_client_id: AWL-28532
+    created_at: 2026-12-06T18:32:19.706Z
+  full legal name:
+    question: Full Legal Name*
+    field_type: text
+    step: My Information
+    options: []
+    sample_answer: null
+    source: manual
+    tenant: global
+    first_seen_company: Notified
+    first_seen_role: Sr Database Developer
+    mock_client_id: AWL-32936
+    created_at: 2026-12-06T18:34:53.675Z

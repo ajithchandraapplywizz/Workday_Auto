@@ -569,7 +569,7 @@ function getResumeMimeType(fileName = '') {
  * Upload resume PDF from resumes/ into Workday file input (no OS picker).
  * Re-resolves absolute path if the given path is stale/missing.
  */
-export async function handleWorkdayResumeUpload(page, resumePath, profile = null) {
+export async function handleWorkdayResumeUpload(page, resumePath, profile = null, opts = {}) {
   const targetAwl = String(
     profile?._applyWizzId
     || profile?.applywizz_id
@@ -608,6 +608,9 @@ export async function handleWorkdayResumeUpload(page, resumePath, profile = null
   try {
     const pageTitle = await page.title().catch(() => '');
     uploadFileName = buildDocumentFileName(profile, diskFileName, true, pageTitle);
+    if (opts?.docType === 'cv') {
+      uploadFileName = uploadFileName.replace(/^Resume_/i, 'CV_');
+    }
   } catch {
     uploadFileName = diskFileName;
   }
@@ -1104,9 +1107,10 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
         if (fillVal || val.trim()) {
           const domVal = val.trim();
           const cleanedDom = sanitizePersonNameText(domVal);
-          const hasUnwantedIcons = Boolean(domVal && cleanedDom !== domVal);
-          const targetVal = domVal ? (hasUnwantedIcons ? toTitleCase(cleanedDom) : domVal) : toTitleCase(fillVal);
-          if (targetVal && (!domVal || hasUnwantedIcons)) {
+          const normalizedDom = cleanedDom ? toTitleCase(cleanedDom) : '';
+          const needsCaseOrCleanFix = Boolean(domVal && normalizedDom && normalizedDom !== domVal);
+          const targetVal = domVal ? (needsCaseOrCleanFix ? normalizedDom : domVal) : toTitleCase(fillVal);
+          if (targetVal && (!domVal || needsCaseOrCleanFix)) {
             await interactAndRescan(page, async () => {
               await inputEl.scrollIntoViewIfNeeded().catch(() => {});
               await inputEl.fill(targetVal).catch(() => {});
@@ -1885,7 +1889,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     const curStateText = await stateControl.isVisible({ timeout: 600 }).catch(() => false)
       ? ((await stateControl.innerText().catch(() => '')) || (await stateControl.inputValue().catch(() => '')) || '').trim()
       : '';
-    const stateAlreadyFilled = Boolean(curStateText && !/^select(\s+one)?\.?$/i.test(curStateText));
+    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText));
     const stateHasError = stateAlreadyFilled
       ? await stateControl.evaluate((el) => {
           const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
@@ -1993,9 +1997,10 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
             shouldWrite = Boolean(fillVal && (!domVal || (isPreferredCompanyEmail && domVal.toLowerCase() !== fillVal.toLowerCase())));
           } else {
             const cleanedDom = sanitizePersonNameText(domVal);
-            const hasIcons = Boolean(domVal && cleanedDom !== domVal);
-            targetVal = domVal ? (hasIcons ? toTitleCase(cleanedDom) : domVal) : toTitleCase(fillVal);
-            shouldWrite = Boolean(targetVal && (!domVal || hasIcons));
+            const normalizedDom = cleanedDom ? toTitleCase(cleanedDom) : '';
+            const needsCaseOrCleanFix = Boolean(domVal && normalizedDom && normalizedDom !== domVal);
+            targetVal = domVal ? (needsCaseOrCleanFix ? normalizedDom : domVal) : toTitleCase(fillVal);
+            shouldWrite = Boolean(targetVal && (!domVal || needsCaseOrCleanFix));
           }
           if (shouldWrite) {
             await interactAndRescan(page, async () => {
@@ -2054,6 +2059,34 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     await ensureStep1PhoneDetailsComplete(page, profile);
   } catch (phoneErr) {
     console.log(`    ⚠️  Final phone verification notice: ${phoneErr.message?.substring(0, 100)}`);
+  }
+
+  // SMS Opt-In Checkbox: Whenever visible on Step 1 (both Stage 1 and Stage 3), check it simply
+  try {
+    const smsCheckboxChecked = await page.evaluate(() => {
+      const isVis = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+      for (const cb of checkboxes) {
+        if (!isVis(cb)) continue;
+        const box = cb.closest('[data-automation-id*="formField"], [role="group"], label, div') || cb.parentElement;
+        const text = `${cb.getAttribute('aria-label') || ''} ${cb.getAttribute('data-automation-id') || ''} ${box?.textContent || ''}`.toLowerCase();
+        if (!/\bsms\b|text\s*message|opt[\s-]*in.*(sms|text)|receive\s*(sms|text)/i.test(text)) continue;
+        const isChecked = cb.tagName === 'INPUT' ? Boolean(cb.checked) : cb.getAttribute('aria-checked') === 'true';
+        if (!isChecked) {
+          cb.scrollIntoView?.({ block: 'center' });
+          cb.click();
+          return { action: 'checked', text: text.slice(0, 80).trim() };
+        }
+        return { action: 'already_checked', text: text.slice(0, 80).trim() };
+      }
+      return null;
+    }).catch(() => null);
+    if (smsCheckboxChecked?.action === 'checked') {
+      console.log(`    ✅ SMS opt-in checkbox checked on Step 1`);
+      await page.waitForTimeout(250).catch(() => {});
+    }
+  } catch (smsErr) {
+    console.log(`    ⚠️  SMS opt-in check warning: ${smsErr.message?.substring(0, 80)}`);
   }
 
   console.log('  ℹ️  Step 1 important fields done — clicking Save and Continue next.');
@@ -2329,6 +2362,23 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
       }
       if (!uploaded) {
         console.log('    ⚠️  Resume still not confirmed — continuing required fields only (check resumes/ PDF)');
+      } else {
+        // If a separate REQUIRED CV upload input exists alongside Resume, upload with CV_ formatted filename; skip if optional.
+        const hasRequiredSeparateCv = await page.evaluate(() => {
+          const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+          if (inputs.length < 2) return false;
+          return inputs.some((inp) => {
+            const container = inp.closest('section, fieldset, [data-automation-id*="section" i], div') || inp.parentElement;
+            const txt = (container?.textContent || '').replace(/\s+/g, ' ');
+            const isCv = /\bcv\b|curriculum\s*vitae/i.test(txt) && !/resume\s*\/\s*cv/i.test(txt);
+            const isReq = inp.required || inp.getAttribute('aria-required') === 'true' || /\*/.test(txt) || /required/i.test(txt);
+            const hasUploaded = Boolean(container?.querySelector('[data-automation-id="file-upload-item"], [data-automation-id="delete-file"]'));
+            return isCv && isReq && !hasUploaded;
+          });
+        }).catch(() => false);
+        if (hasRequiredSeparateCv) {
+          await handleWorkdayResumeUpload(page, resumePath, profile, { docType: 'cv' });
+        }
       }
     } else if (needsResume && !resumePath) {
       console.log('    ⚠️  Resume required but no PDF found in resumes/ folder');
@@ -2456,10 +2506,10 @@ async function clickSaveAndContinueAtAnyCost(page, stepName, profile, plan) {
       }
       if (lastErrors.length) {
         repaired += await repairRequiredFieldsFromErrors(page, profile, before, lastErrors).catch(() => 0);
-      }
-      if (repaired === 0) {
-        const domRes = await runMiniDomRemediation(page, profile, { currentStep: before }).catch(() => null);
-        repaired += domRes?.remediatedCount || 0;
+        if (repaired === 0) {
+          const domRes = await runMiniDomRemediation(page, profile, { currentStep: before }).catch(() => null);
+          repaired += domRes?.remediatedCount || 0;
+        }
       }
 
       if (repaired > 0) {
@@ -2470,9 +2520,7 @@ async function clickSaveAndContinueAtAnyCost(page, stepName, profile, plan) {
       await page.waitForTimeout(RAPID.settleMs);
     }
 
-    if (!/voluntary|self[- ]?identif|cc-?305/i.test(before)) {
-      await acknowledgeAllPageAgreements(page, profile, before);
-    }
+    await acknowledgeAllPageAgreements(page, profile, before);
 
     const rapid = await rapidAdvanceOnce(page, before);
     if (rapid.transitioned) {
@@ -2815,11 +2863,6 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
     profile?._onLog?.(5, 'Step 5: Review reached! Signing agreements and clicking Submit...');
     await ensureReviewAgreementsAndSignatures(page, profile);
     await acknowledgeAllPageAgreements(page, profile, 'Review');
-
-    // Mini DOM Agent: Real-time pre-submit remediation safety net
-    await runMiniDomRemediation(page, profile, { currentStep: 'Review' }).catch((err) => {
-      console.warn('  ⚠️ [Mini DOM Agent] Pre-submit remediation warning:', err.message);
-    });
 
     console.log('🚀 Clicking final "Submit" button...');
     profile?._onLog?.(5, 'Step 5: CA submission triggered! Bot clicking final "Submit" button on Workday...');
@@ -3350,14 +3393,19 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   }
 
   const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
-  const maxSteps = isScanSession ? 18 : 14;
-  const maxNoProgress = isScanSession ? 8 : 6;
+  const keepFillingUntilSubmit = Boolean(confirmSubmit && !dryRun && !isScanSession);
+  const maxSteps = keepFillingUntilSubmit ? Number.MAX_SAFE_INTEGER : (isScanSession ? 18 : 14);
+  const maxNoProgress = (isScanSession ? 10 : 8);
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
   const stepStuck = { name: '', count: 0, lastUnfilled: -1 };
 
   while (currentIteration < maxSteps) {
+    if (page.isClosed() || (page.context()?.browser() && !page.context().browser().isConnected())) {
+      console.log('  🛑 Browser/page closed — exiting Stage 3 fill loop cleanly.');
+      break;
+    }
     const isScanOperation = Boolean(profile?._isScanning || mode === 'scan' || mode === 'scanning');
     let isStop = isGlobalStopRequested() || (isScanOperation ? isScanStopRequested() : isSubmitStopRequested());
     if (!isStop && process.env.IGNORE_CLOUD_SIGNALS !== 'true') {
@@ -3706,18 +3754,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     const stepAfterAdvance = await detectWorkdayStep(page).catch(() => 'Unknown');
     if (stepAfterAdvance === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
-      profile._reachedReviewOrSubmit = true;
-      try { markBrowserReachedReview(page.context()?.browser()); } catch {}
-      console.log('✅ Workday application successfully submitted post-advance!');
-      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
-      await page.waitForTimeout(400);
-      const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
-      profile._submissionScreenshotUrl = finalProofUrl;
-      const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-      console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
-      await recordClientApplication(profile, { url: profile._canonicalJobUrl || plan?.url || page.url(), status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
-      await cleanupClientResume(profile);
-      return 'submitted';
+      return await finalizeSubmittedApplication(
+        page,
+        profile,
+        profile._canonicalJobUrl || plan?.url || page.url(),
+        5,
+        'Step 5: Workday application successfully submitted post-advance!',
+        { email: workdayEmail, password: workdayPassword }
+      );
     }
 
     const maybeReview = await detectWorkdayStep(page);
@@ -3735,36 +3779,23 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       clearStaleFilledValuesFromErrors(profile, advanceResult.errors || []);
       let repaired = await repairRequiredFieldsFromErrors(page, profile, stepName, advanceResult.errors || [])
         .catch(() => 0);
-      if (stepName === 'My Experience') {
+      if (repaired === 0 && stepName === 'My Experience') {
         const joinedErr = (advanceResult.errors || []).join(' | ');
-        const forced = profile._forcedRequiredSections instanceof Set
-          ? profile._forcedRequiredSections
-          : new Set(Array.isArray(profile?._forcedRequiredSections) ? profile._forcedRequiredSections : []);
-        if (/work\s*experience|job\s*title|company|from|to\s*date|position/i.test(joinedErr)) forced.add('work');
-        if (/education|school|degree|field\s*of\s*study|university/i.test(joinedErr)) forced.add('education');
-        profile._forcedRequiredSections = forced;
-        await handleStep2MyExperience(page, profile).catch(() => {});
-        await fillWorkdaySkillsSection(page, profile).catch(() => {});
-        const expLeft = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
-        if (expLeft > 0) {
-          await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 2, maxOuterPasses: 1 }).catch(() => {});
+        if (/skill/i.test(joinedErr)) {
+          const skillRes = await fillWorkdaySkillsSection(page, profile).catch(() => false);
+          if (skillRes) repaired++;
         }
-        repaired += 1;
       }
-      if (repaired === 0) {
-        const domRes = await runMiniDomRemediation(page, profile, { currentStep: stepName }).catch(() => null);
+      if (repaired === 0 && (advanceResult.errors || []).length > 0) {
+        const domRes = await runMiniDomRemediation(page, profile, {
+          currentStep: stepName,
+          maxFields: (stepName === 'My Information' || stepName === 'My Experience') ? 12 : 6,
+          timeoutMs: (stepName === 'My Information' || stepName === 'My Experience') ? 60000 : 25000,
+        }).catch(() => null);
         repaired += domRes?.remediatedCount || 0;
       }
       if (repaired > 0) {
         console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue`);
-        noProgressCount = 0;
-        lastFingerprint = fingerprint;
-        continue;
-      }
-    } else if (!advanceResult.transitioned && (noProgressCount === 0 || isScan)) {
-      const domRes = await runMiniDomRemediation(page, profile, { currentStep: stepName }).catch(() => null);
-      if (domRes?.remediatedCount > 0) {
-        console.log(`  🛡️  [Mini DOM Agent] Remediated ${domRes.remediatedCount} uncommitted field(s) on "${stepName}" — retrying Save and Continue`);
         noProgressCount = 0;
         lastFingerprint = fingerprint;
         continue;
@@ -3789,7 +3820,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       stepStuck.lastUnfilled = unfilledAfter;
     }
 
-    if (stepStuck.count >= (isScan || stepName === 'My Information' || stepName === 'My Experience' ? 6 : 5)) {
+    if (!keepFillingUntilSubmit && stepStuck.count >= ((stepName === 'My Information' || stepName === 'My Experience') ? 10 : (isScan ? 6 : 5))) {
       console.log(`  ⛔ Stuck on "${stepName}" (${stepStuck.count} passes, ${unfilledAfter} required empty) — stop refill loop`);
       break;
     }
@@ -3811,9 +3842,17 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       }
     }
 
-    if (noProgressCount >= maxNoProgress) {
+    if (!keepFillingUntilSubmit && noProgressCount >= maxNoProgress) {
       console.log(`  ⛔ Still on "${stepName}" after ${maxNoProgress} failed advances — stopping this URL (no refill loop)`);
       break;
+    }
+
+    if (keepFillingUntilSubmit && noProgressCount >= maxNoProgress) {
+      console.log(`  🔄 [Stage 3 Keep-Alive] Still on "${stepName}" — keeping browser open and continuing fill until Submit...`);
+      noProgressCount = 0;
+      stepStuck.count = 0;
+      await page.waitForTimeout(1500).catch(() => {});
+      continue;
     }
 
     console.log(`  ℹ️  No progress (${noProgressCount}/${maxNoProgress}) — one more fill + Save and Continue attempt...`);
@@ -3821,16 +3860,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
   const finalStep = await detectWorkdayStep(page);
   if (finalStep === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
-    profile._reachedReviewOrSubmit = true;
-    try { markBrowserReachedReview(page.context()?.browser()); } catch {}
-    console.log('  🎯 Workday application confirmed submitted during wizard exit check!');
-    const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
-    profile._submissionScreenshotUrl = finalProofUrl;
-    const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-    console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
-    await recordClientApplication(profile, { url: profile._canonicalJobUrl || plan?.url || page.url(), status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
-    await cleanupClientResume(profile);
-    return 'submitted';
+    return await finalizeSubmittedApplication(
+      page,
+      profile,
+      profile._canonicalJobUrl || plan?.url || page.url(),
+      5,
+      'Step 5: Workday application confirmed submitted during wizard exit check!',
+      { email: workdayEmail, password: workdayPassword }
+    );
   }
 
   const stoppedTitle = (finalStep && finalStep !== 'Unknown') ? finalStep : (profile._currentStep || 'Step 1: My Information');
@@ -3856,8 +3893,19 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   if (confirmSubmit && !dryRun) {
     console.log(`  🛡️  [Stage 3 Guard] Attempting final recovery advance before reporting incomplete on "${stoppedTitle}"...`);
     const nextClicked = await page.evaluate(() => {
+      const footerBtn = document.querySelector('button[data-automation-id="pageFooterNextButton"], button[data-automation-id="bottom-navigation-next-button"]');
+      if (footerBtn && footerBtn.offsetParent !== null && !footerBtn.disabled && footerBtn.getAttribute('aria-disabled') !== 'true') {
+        footerBtn.click();
+        return (footerBtn.textContent || 'Save and Continue').trim();
+      }
       const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
-      const target = btns.find(b => /save\s*(&|and)\s*continue|next|review\s*and\s*submit|submit/i.test((b.textContent || '').trim()));
+      const target = btns.find((b) => {
+        if (!b || b.offsetParent === null || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        if (b.closest('header, nav, [role="banner"], [role="navigation"], [data-automation-id*="calendar" i]')) return false;
+        const txt = (b.textContent || '').trim();
+        if (/back|cancel|delete|remove|sign\s*out|skip|close|clear/i.test(txt)) return false;
+        return /^(save\s*(&|and)\s*continue|continue|review\s*and\s*submit|submit(\s+application)?)$/i.test(txt);
+      });
       if (target) {
         target.click();
         return target.textContent.trim();
@@ -3869,14 +3917,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       await page.waitForTimeout(3000);
       const afterStep = await detectWorkdayStep(page).catch(() => 'Unknown');
       if (afterStep === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
-        console.log('  🎯 Workday application submitted on recovery advance!');
-        const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
-        profile._submissionScreenshotUrl = finalProofUrl;
-        const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-        console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
-        await recordClientApplication(profile, { url: profile._canonicalJobUrl || plan?.url || page.url(), status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
-        await cleanupClientResume(profile);
-        return 'submitted';
+        return await finalizeSubmittedApplication(
+          page,
+          profile,
+          profile._canonicalJobUrl || plan?.url || page.url(),
+          5,
+          'Step 5: Workday application submitted on recovery advance!',
+          { email: workdayEmail, password: workdayPassword }
+        );
       }
       if (afterStep === 'Review' || await isWorkdayReviewPage(page).catch(() => false)) {
         return await verifyAndSubmitReview(page, profile, { confirmSubmit, dryRun });
@@ -4639,8 +4687,16 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
             if (ownBrowser) await browser.close().catch(() => {});
             return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
-          console.log('  ❌ Workday authentication could not be confirmed — aborting wizard loop.');
-          if (ownBrowser) await browser.close().catch(() => {});
+          console.log('  ❌ Workday authentication could not be confirmed.');
+          if (ownBrowser) {
+            if (!headless && browser.isConnected()) {
+              console.log('🛡️ [BROWSER GUARD] Auth not confirmed yet — keeping headed browser open until user closes window or stops.');
+              while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
+                await page.waitForTimeout(2000).catch(() => {});
+              }
+            }
+            await browser.close().catch(() => {});
+          }
           return 'auth-failed';
         }
       } else {
@@ -4679,28 +4735,10 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         holdMs = 8000;
       }
       if (ownBrowser) {
-        const reachedReviewOrTerminal = Boolean(
-          profile._reachedReviewOrSubmit ||
-          statusLabel === 'submitted' ||
-          statusLabel === 'already_applied' ||
-          statusLabel === 'reached-review' ||
-          statusLabel === 'reached_review' ||
-          statusLabel === 'stopped' ||
-          isGlobalStopRequested() ||
-          isScanStopRequested() ||
-          isSubmitStopRequested()
-        );
-        if (!headless && !isBatch && !reachedReviewOrTerminal && browser.isConnected()) {
-          console.log(`\n🛡️ [BROWSER GUARD] Browser has NOT reached Review & Submit yet (${statusLabel}). Keeping browser open until Review & Submit is reached or window is closed.`);
-          while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
-            await page.waitForTimeout(2000).catch(() => {});
-          }
-        } else {
-          console.log(`\n   — Closing browser in ${Math.round(holdMs / 1000)}s...`);
-          try {
-            await page.waitForTimeout(holdMs);
-          } catch {}
-        }
+        console.log(`\n   — Closing browser in ${Math.round(holdMs / 1000)}s...`);
+        try {
+          await page.waitForTimeout(holdMs);
+        } catch {}
         try {
           await browser.close();
           unregisterActiveBrowser(browser);

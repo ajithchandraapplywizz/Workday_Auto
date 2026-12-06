@@ -2,6 +2,7 @@ import {
   workdayLogin,
   workdayCreateAccount,
   isWorkdaySignInPage,
+  authenticateWorkdayForm,
 } from './workday.mjs';
 import {
   isWorkdayVerificationPage,
@@ -106,9 +107,7 @@ export async function detectPostSubmitAuthPrompt(page) {
 
   const hasAuthPrompt = Boolean(
     state.hasVerifyPassword ||
-    state.hasPasswordInput ||
-    state.hasCreateButton ||
-    (state.hasSignInButton && state.hasCandidateHomeText)
+    state.hasPasswordInput
   );
 
   let mode = 'none';
@@ -188,6 +187,32 @@ export async function handlePostSubmitCandidateHomeAuth(page, opts = {}) {
   const effectivePassword = password || profile?._workdayPassword || DEFAULT_WORKDAY_PASSWORD;
   if (!effectiveEmail) {
     return { attempted: false, authenticated: false, reason: 'missing_email' };
+  }
+
+  // In production (when test deps are not injected), reuse the exact pre-login auth flow
+  // (signin -> create account -> Zoho email verification -> forgot password).
+  const hasInjectedAuthDeps = Boolean(
+    deps.createAccount || deps.login || deps.resolveVerification || deps.forgotPassword || deps.isAuthComplete
+  );
+  if (!hasInjectedAuthDeps) {
+    const authMode = detection.mode === 'create_account' ? 'signup' : 'signin';
+    const authRes = await authenticateWorkdayForm(page, {
+      email: effectiveEmail,
+      password: effectivePassword,
+      mode: authMode,
+      profile,
+    }).catch((err) => ({ status: 'error', reason: err?.message || 'post_submit_auth_error' }));
+
+    if (authRes?.isZohoNotConnected || authRes?.reason === 'zoho mail not connected' || authRes?.reason === 'mailbox_not_connected') {
+      return { attempted: true, authenticated: false, reason: 'zoho_not_connected' };
+    }
+    if (authRes?.passwordResetPending || authRes?.reason === 'password_reset_pending') {
+      return { attempted: true, authenticated: false, reason: 'password_reset_pending' };
+    }
+    if (authRes === true || authRes === 'already_applied' || await fn.isAuthComplete(page).catch(() => false)) {
+      return { attempted: true, authenticated: true, method: `shared_prelogin_${authMode}` };
+    }
+    return { attempted: true, authenticated: false, reason: 'post_submit_auth_incomplete' };
   }
 
   const pageUrl = typeof page.url === 'function' ? page.url() : '';

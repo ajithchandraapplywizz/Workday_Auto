@@ -147,6 +147,14 @@ export function isPhoneRelatedField(label = '', field = {}) {
 export function isSkippableUnimportantLabel(label = '', field = {}, stepName = '') {
   const text = String(label || '').trim();
   if (!text) return true;
+  // Never treat internal Workday DOM wrapper labels or raw UUIDs as fillable questions (even inside required containers)
+  const plainNoStar = text.replace(/\*+/g, '').trim();
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(plainNoStar)
+    || /^(?:multiselect\s*input\s*container|prompt\s*selection\s*label|items\s*selected|language\s*selector\s*button|select\s*one)$/i.test(plainNoStar)
+  ) {
+    return true;
+  }
   if (isCountryPhoneCodeField(label, field)) return true;
   if (isPhoneRelatedField(label, field)) return false;
   if (isCc305SelfIdentifyField(label, field, stepName)) return false;

@@ -23,6 +23,19 @@ import {
 import { resolveClientAnswer } from './clientAnswer.mjs';
 import { normalizeLabel } from './qaStore.mjs';
 import { normalizeWorkdayStepName, getStepOrder } from './stateDetector.mjs';
+import { isSkippableUnimportantLabel } from './scanFieldFilter.mjs';
+
+function isNoiseFieldLabel(rawLabel = '') {
+  const s = String(rawLabel || '').trim();
+  if (!s) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+  if (/^current value is\b/i.test(s)) return true;
+  if (/press delete to clear value/i.test(s)) return true;
+  if (/^(multiselect input container|prompt selection label|items selected|settings selector button|language selector button)$/i.test(s)) return true;
+  if (/^(indicates a required field|application questions\s*\d+\s*of\s*\d*)$/i.test(s)) return true;
+  if (/dateSection(Month|Year|Day)/i.test(s)) return true;
+  return false;
+}
 
 /**
  * Checks if a job URL already has a cached form schema in Supabase.
@@ -218,6 +231,7 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
 
   for (const field of schema.fields_schema) {
     const rawLabel = field.label || field.question_label || '';
+    if (isNoiseFieldLabel(rawLabel)) continue;
     const norm = field.normalized_label || normalizeLabel(rawLabel);
     if (!norm) continue;
 

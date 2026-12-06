@@ -842,19 +842,25 @@ export async function resolvePostalCodeWithContext({
   profile = {},
   forceLlm = false,
   invalidPostal = '',
+  excludePostalCodes = [],
 } = {}) {
   const targetCountry = String(country || profile?.personal?.country || 'United States').trim();
   const targetState = String(state || profile?.personal?.state || '').trim();
   const targetCity = String(city || profile?.personal?.city || '').trim();
   const isUs = /united states|\+1/i.test(targetCountry) || /^(us|usa)$/i.test(targetCountry);
   const cleanInvalid = String(invalidPostal || '').trim();
+  const excludedSet = new Set(
+    [cleanInvalid, ...(Array.isArray(excludePostalCodes) ? excludePostalCodes : [])]
+      .map((z) => String(z || '').trim())
+      .filter(Boolean)
+  );
 
-  // 1. Check in-memory cached QA (ONLY if not forced to LLM and not matching the invalid postal)
+  // 1. Check in-memory cached QA (ONLY if not forced to LLM and not in excludedSet)
   if (!forceLlm) {
     const cachedQa = profile?._supabaseQa?.['postal code'] || profile?.qa_answers?.['postal code'];
     if (cachedQa && isUs && /^\d{5}$/.test(String(cachedQa).trim())) {
       const pinCandidate = String(cachedQa).trim();
-      if (!cleanInvalid || pinCandidate !== cleanInvalid) {
+      if (!excludedSet.has(pinCandidate)) {
         if (!targetState || isPostalMatchingState(pinCandidate, targetState)) {
           return pinCandidate;
         }
@@ -862,15 +868,18 @@ export async function resolvePostalCodeWithContext({
     }
   }
 
-  // 2. Query LLM with explicit location context
+  // 2. Query LLM with explicit location context and excluded codes
   try {
     const { claudeChat } = await import('./claudeLlm.mjs');
+    const excludeNote = excludedSet.size > 0
+      ? `\nDo NOT return any of these invalid/rejected postal codes: ${Array.from(excludedSet).join(', ')}. Pick a different valid postal code for that state.`
+      : '';
     const prompt = `Context:
 Country: "${targetCountry}"
 State/Province: "${targetState}"
 City: "${targetCity}"
 
-What is a valid standard ${isUs ? '5-digit US ZIP code' : 'postal code'} for this city, state, and country?
+What is a valid standard ${isUs ? '5-digit US ZIP code' : 'postal code'} for this city, state, and country?${excludeNote}
 Return ONLY the ${isUs ? '5-digit numeric ZIP code' : 'postal code'} as plain text (e.g. 02108), with NO explanation, no punctuation, and no other words.`;
 
     const res = await claudeChat({
@@ -880,10 +889,13 @@ Return ONLY the ${isUs ? '5-digit numeric ZIP code' : 'postal code'} as plain te
 
     const raw = String(res?.rawText || res?.choices?.[0]?.message?.content || res || '').trim();
     const zipMatch = isUs ? raw.match(/\b\d{5}\b/) : raw.match(/\b\w{3,10}\b/);
-    let pin = zipMatch ? zipMatch[0] : null;
+    let pin = zipMatch && !excludedSet.has(zipMatch[0]) ? zipMatch[0] : null;
 
     if (!pin && isUs && targetState) {
-      pin = getUsStateDefaultZip(targetState);
+      const stateDefault = getUsStateDefaultZip(targetState);
+      if (stateDefault && !excludedSet.has(stateDefault)) {
+        pin = stateDefault;
+      }
     }
 
     if (pin) {

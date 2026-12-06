@@ -561,7 +561,15 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
     const isPostalError = stateMismatch || /postal\s*code|zip\s*code/i.test(text);
 
     if (isPostalError) {
-      const errState = stateMismatch?.[1]?.replace(/[.]*$/, '').trim() || profile?.personal?.state || '';
+      const domStateText = await page.locator('[data-automation-id="addressSection_countryRegion"] button, button[data-automation-id*="countryRegion" i], button[aria-label*="State" i]')
+        .first()
+        .innerText()
+        .catch(() => '');
+      const cleanDomState = String(domStateText || '').replace(/\s+/g, ' ').trim();
+      const errState = stateMismatch?.[1]?.replace(/[.]*$/, '').trim()
+        || (cleanDomState && !/select one/i.test(cleanDomState) ? cleanDomState : '')
+        || profile?.personal?.state
+        || '';
       const postalLocator = page.locator('input[data-automation-id*="postalCode"], input#address--postalCode, input[id*="postalCode"]')
         .or(page.getByLabel('Postal Code', { exact: false }))
         .first();
@@ -601,18 +609,26 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
         profile,
         forceLlm: true,
         invalidPostal: invalidZip,
+        excludePostalCodes: Array.from(profile._failedPostalCodes),
       });
 
-      // If LLM/lookup returned the same failed postal code, ask LLM explicitly for a different valid ZIP for City/State
-      if (!fixedPostal || profile._failedPostalCodes.has(fixedPostal)) {
+      // If LLM/lookup returned the same failed postal code, ask LLM explicitly for a different valid code for the state/digits
+      const digitsMatch = text.match(/(\d+)\s*digits?/i);
+      const requiredDigits = digitsMatch ? Number(digitsMatch[1]) : (/india/i.test(errCountry) ? 6 : 5);
+      if (!fixedPostal || profile._failedPostalCodes.has(fixedPostal) || (digitsMatch && fixedPostal.length !== requiredDigits)) {
         try {
-          const { askClaudeText } = await import('./claudeLlm.mjs');
+          const { claudeChat } = await import('./claudeLlm.mjs');
           const excludeList = Array.from(profile._failedPostalCodes).join(', ');
-          const llmZipRaw = await askClaudeText(
-            `Return ONLY a single valid 5-digit US postal/ZIP code for ${errCity ? errCity + ', ' : ''}${errState}, ${errCountry}. ` +
-            `Do NOT return any of these invalid/rejected codes: ${excludeList}. Output digits only.`
-          );
-          const m = String(llmZipRaw || '').match(/\b\d{5}\b/);
+          const res = await claudeChat({
+            messages: [{
+              role: 'user',
+              content: `What is a valid ${requiredDigits}-digit postal/ZIP/PIN code for ${errCity ? errCity + ', ' : ''}${errState}, ${errCountry}? ` +
+                `Do NOT return any of these invalid/rejected codes: ${excludeList}. Output digits only.`
+            }],
+            max_tokens: 30,
+          });
+          const llmZipRaw = String(res?.rawText || res?.choices?.[0]?.message?.content || res || '').trim();
+          const m = llmZipRaw.match(new RegExp(`\\b\\d{${requiredDigits}}\\b`));
           if (m && !profile._failedPostalCodes.has(m[0])) {
             fixedPostal = m[0];
           }

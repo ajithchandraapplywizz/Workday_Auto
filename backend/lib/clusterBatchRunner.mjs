@@ -479,37 +479,49 @@ export async function failClusterTasksByIds(taskIds = [], reason = 'Link expired
   try {
     const isComposite = taskIds.some((id) => String(id).includes(':::'));
     const isExpired = /expired|does not exist|doesn'?t exist|page not found|404|no longer (?:accepting|available)|closed|filled/i.test(String(reason));
-    const isAuthFail = /auth|login|password|credential|zoho/i.test(String(reason));
-    const targetStatus = isExpired ? 'expired' : (isAuthFail ? 'auth_failure' : 'failed');
+    const targetStatus = isExpired ? 'expired' : 'failed';
+    const cleanReason = String(reason || '').trim().slice(0, 500) || null;
     const updateBody = {
       status: targetStatus,
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      worker_id: null,
       locked_at: null,
       updated_at: new Date().toISOString(),
     };
     if (screenshotUrl) {
       updateBody.screenshot_path = screenshotUrl;
     }
+    const patchSafe = async (q) => {
+      try {
+        await queueDbRequest('batch_job_queue', {
+          method: 'PATCH',
+          query: q,
+          prefer: 'return=minimal',
+          body: updateBody,
+        });
+      } catch (e) {
+        if (updateBody.reason && /reason|42703/i.test(String(e?.message || ''))) {
+          const { reason: _drop, ...fallbackBody } = updateBody;
+          await queueDbRequest('batch_job_queue', {
+            method: 'PATCH',
+            query: q,
+            prefer: 'return=minimal',
+            body: fallbackBody,
+          }).catch(() => {});
+        }
+      }
+    };
     if (isComposite) {
       const urls = Array.from(new Set(taskIds.map((cid) => {
         const [, ...rest] = String(cid).split(':::');
         return rest.join(':::');
       }).filter(Boolean)));
       for (const jUrl of urls) {
-        await queueDbRequest('batch_job_queue', {
-          method: 'PATCH',
-          query: `?job_url=eq.${encodeURIComponent(jUrl)}`,
-          prefer: 'return=minimal',
-          body: updateBody,
-        }).catch(() => { });
+        await patchSafe(`?job_url=eq.${encodeURIComponent(jUrl)}`);
       }
     } else {
       const idFilter = taskIds.map((id) => encodeURIComponent(String(id).trim())).join(',');
-      await queueDbRequest('batch_job_queue', {
-        method: 'PATCH',
-        query: `?id=in.(${idFilter})`,
-        prefer: 'return=minimal',
-        body: updateBody,
-      });
+      await patchSafe(`?id=in.(${idFilter})`);
     }
     console.log(`\n📥 [SUPABASE INGESTION] table: batch_job_queue | action: PATCH (${taskIds.length} candidate tasks marked status = '${targetStatus}' | reason: ${reason} | screenshot: ${screenshotUrl || 'preserved'})\n`);
   } catch (err) {
@@ -909,27 +921,49 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
           String(leadFailReason).toLowerCase().includes('review')
         );
         if (!reachedReview) {
-          console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: pending | Reason: ${leadFailReason} | Screenshot: ${leadProofShot || 'None'}`);
-          // USER STRICT RULE: In Stage 1 scanning, do NOT update status as failed if not expired!
-          // Save proof screenshot to screenshot_path and retain status as 'pending' for retry / inspection.
+          const failReason = String(leadFailReason || `Scan failed after ${MAX_ATTEMPTS}/${MAX_ATTEMPTS} attempts`).slice(0, 500);
+          console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: failed (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}) | Reason: ${failReason} | Screenshot: ${leadProofShot || 'None'}`);
+          const { recordFailedJob } = await import('./supabaseClient.mjs');
+          await recordFailedJob({
+            applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+            clientIds: allSiblingAwlIds,
+            failedClientCount: allSiblingAwlIds.length,
+            jobId: leadTask.job_id || cluster.reqId || null,
+            jobUrl,
+            company,
+            roleTitle: role,
+            failureReason: failReason,
+            failedAtStep: leadFailStep || 'Form Wizard',
+            screenshotPath: leadProofShot,
+          }).catch((e) => console.error(`❌ [${workerId}] failed_jobs write error:`, e.message || e));
+
           if (allTaskIds.length > 0) {
             for (const tId of allTaskIds) {
+              const failBody = {
+                status: 'failed',
+                attempt_count: MAX_ATTEMPTS,
+                screenshot_path: leadProofShot || null,
+                reason: failReason,
+                worker_id: null,
+                locked_at: null,
+                updated_at: new Date().toISOString(),
+              };
               await queueDbRequest('batch_job_queue', {
                 method: 'PATCH',
                 query: `?id=eq.${encodeURIComponent(tId)}`,
                 prefer: 'return=minimal',
-                body: {
-                  status: 'pending',
-                  attempt_count: MAX_ATTEMPTS,
-                  screenshot_path: leadProofShot || null,
-                  error_message: leadFailReason ? `[Scan Halted] ${leadFailReason}` : null,
-                  worker_id: null,
-                  locked_at: null,
-                  updated_at: new Date().toISOString(),
-                },
-              }).catch(() => {});
+                body: failBody,
+              }).catch(async () => {
+                const { reason: _drop, ...fallbackBody } = failBody;
+                await queueDbRequest('batch_job_queue', {
+                  method: 'PATCH',
+                  query: `?id=eq.${encodeURIComponent(tId)}`,
+                  prefer: 'return=minimal',
+                  body: fallbackBody,
+                }).catch(() => {});
+              });
             }
-            console.log(`   ✓ Retained batch_job_queue status as 'pending' with proof screenshot (non-expired scan halted).`);
+            console.log(`   ✓ Marked batch_job_queue status as 'failed' with reason & proof screenshot (${MAX_ATTEMPTS}/${MAX_ATTEMPTS} attempts exhausted).`);
           }
         } else {
           console.log(`ℹ️ [${workerId}] Link reached Review step ("${leadFailStep}"). Marking batch_job_queue as scanned.`);
@@ -1174,56 +1208,65 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
   try {
     const urlsToComplete = Array.from(new Set([
       ...allTasks.map((t) => t.job_url || t.rawJobUrl).filter(Boolean),
+      ...(cluster.rawUrls ? Array.from(cluster.rawUrls) : []),
       jobUrl,
     ]));
+    let updatedQueueCount = 0;
     for (const tId of allTaskIds) {
       if (tId && !String(tId).includes(':::')) {
-        await queueDbRequest('batch_job_queue', {
+        const res = await queueDbRequest('batch_job_queue', {
           method: 'PATCH',
           query: `?id=eq.${encodeURIComponent(tId)}`,
-          prefer: 'return=minimal',
+          prefer: 'return=representation',
           body: {
             scanned_job_id: scannedJobId,
             screenshot_path: reviewShotUrl || null,
-            status: 'already_scanned',
+            status: 'scanned',
             job_id: blueprintTask?.job_id || cluster.reqId || null,
             worker_id: null,
             locked_at: null,
             updated_at: new Date().toISOString(),
           },
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn(`⚠️ [${workerId}] Failed patching batch_job_queue id=${tId} to scanned: ${err?.message || err}`);
+          return null;
+        });
+        if (Array.isArray(res)) updatedQueueCount += res.length;
       }
     }
 
     for (const u of urlsToComplete) {
-      await queueDbRequest('batch_job_queue', {
+      const res = await queueDbRequest('batch_job_queue', {
         method: 'PATCH',
-        query: `?job_url=eq.${encodeURIComponent(u)}`,
-        prefer: 'return=minimal',
+        query: `?job_url=eq.${encodeURIComponent(u)}&status=in.(pending,queued,scanning)`,
+        prefer: 'return=representation',
         body: {
           scanned_job_id: scannedJobId,
           screenshot_path: reviewShotUrl || null,
-          status: 'already_scanned',
+          status: 'scanned',
           job_id: blueprintTask?.job_id || cluster.reqId || null,
           worker_id: null,
           locked_at: null,
           updated_at: new Date().toISOString(),
         },
-      }).catch(() => { });
+      }).catch((err) => {
+        console.warn(`⚠️ [${workerId}] Failed patching batch_job_queue url=${u} to scanned: ${err?.message || err}`);
+        return null;
+      });
+      if (Array.isArray(res)) updatedQueueCount += res.length;
     }
     console.log(`\n📤 [PATCH → batch_job_queue]`);
     console.log(`   URL: ${jobUrl}`);
-    console.log(`   Status: already_scanned (${allSiblingAwlIds.length} AWL-IDs covered by scanned_jobs ID: ${scannedJobId})`);
+    console.log(`   Status: scanned (${updatedQueueCount} queue row(s) updated, ${allSiblingAwlIds.length} AWL-IDs covered by scanned_jobs ID: ${scannedJobId})`);
     console.log(`   Screenshot Proof: ${reviewShotUrl || 'Uploaded to Supabase Storage'}\n`);
   } catch (qErr) {
     console.log(`⚠️ [${workerId}] Note updating queue task status: ${qErr.message}`);
   }
 
-  // PHASE 3: Background Parallel Distribution into job_distributions table
-  // Dispatched asynchronously so the scanning worker immediately proceeds to the next cluster without sitting idle
-  const runBackgroundDistribution = async () => {
+  // PHASE 3: Immediate Distribution into job_distributions table right after scanned_jobs insertion
+  const runImmediateDistribution = async () => {
     try {
-      console.log(`📍 [${workerId}] PHASE 3 (ASYNC): Resolving answers & distributing into job_distributions table...`);
+      console.log(`📍 [${workerId}] PHASE 3 (IMMEDIATE): Resolving answers & distributing into job_distributions table...`);
       const { loadProfile } = await import('./planner.mjs');
       const { preResolveClientAnswersDetailed } = await import('./jobFormCache.mjs');
 
@@ -1574,10 +1617,10 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
     }
   };
 
-  // Kick off background distribution immediately so worker loop is unblocked without delay
-  runBackgroundDistribution().catch((err) => console.warn(`[${workerId}] Async distribution failed:`, err?.message));
+  // Execute distribution immediately right after scanned_jobs insertion and batch_job_queue status='scanned' update
+  await runImmediateDistribution();
 
-  console.log(`\n🏁 [${workerId}] COMPLETED CLUSTER SCAN: ${company} — Blueprint scan finished & verified. Returning immediately to fill next cluster slot!`);
+  console.log(`\n🏁 [${workerId}] COMPLETED CLUSTER SCAN & DISTRIBUTION: ${company} — Blueprint saved, queue marked scanned, and distributed to job_distributions.`);
   return {
     workerId,
     jobUrl,
@@ -1747,7 +1790,7 @@ export async function runClusterBatchRunner({
           for (const u of urlsToClaim) {
             await queueDbRequest('batch_job_queue', {
               method: 'PATCH',
-              query: `?job_url=eq.${encodeURIComponent(u)}&status=in.(pending,queued,processing)`,
+              query: `?job_url=eq.${encodeURIComponent(u)}&status=in.(pending,queued,scanning,processing)`,
               prefer: 'return=minimal',
               body: {
                 status: 'already_scanned',

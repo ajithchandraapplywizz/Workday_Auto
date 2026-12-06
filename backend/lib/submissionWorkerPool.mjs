@@ -551,9 +551,8 @@ export async function getRemainingReadyForReviewCount() {
     const { count, error } = await supabase
       .from('job_distributions')
       .select('*', { count: 'exact', head: true })
-      .in('status', ['ready_for_review', 'applying'])
+      .in('status', ['ready_for_review', 'ready_to_review', 'applying'])
       .eq('is_fully_answered', true)
-      .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
       .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.not.ilike.%submitted-applications%')
       .neq('status', 'submitted')
       .neq('status', 'completed')
@@ -622,8 +621,8 @@ export async function claimNextTask(workerId) {
       .eq('status', 'applying');
 
     if (typeof rawApplyingCount === 'number' && rawApplyingCount >= maxConcurrent) {
-      // Proactively reap any stale / expired leases right now (>2m cutoff)
-      const reaped = await reapExpiredLeases(2).catch(() => []);
+      // Proactively reap any stale / expired leases right now (>10m cutoff)
+      const reaped = await reapExpiredLeases(10).catch(() => []);
       const remainingApplying = rawApplyingCount - (reaped?.length || 0);
       if (remainingApplying >= maxConcurrent) {
         return null;
@@ -657,24 +656,6 @@ export async function claimNextTask(workerId) {
       console.warn(`[${workerId}] candQuery error: ${candErr.message}`);
     }
 
-    if ((!allRawCandidates || allRawCandidates.length === 0) && activeBatchUrls && activeBatchUrls.length > 0) {
-      let fallback0Query = supabase
-        .from('job_distributions')
-        .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers')
-        .eq('status', 'ready_for_review')
-        .eq('is_fully_answered', true)
-        .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
-        .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
-        .neq('status', 'submitted')
-        .neq('status', 'completed')
-        .neq('status', 'archived');
-
-      const { data: fbCandidates } = await fallback0Query
-        .order('created_at', { ascending: true })
-        .limit(30);
-      allRawCandidates = fbCandidates || [];
-    }
-
     // In JavaScript: filter strictly for 0th attempt tasks (error_message null or not containing [Attempt)
     let candidates = (allRawCandidates || []).filter((r) => {
       const err = r.error_message || '';
@@ -700,10 +681,6 @@ export async function claimNextTask(workerId) {
         .or('error_message.ilike.%[Attempt 1/3]%,error_message.ilike.%[Attempt 1/2]%')
         .lte('updated_at', retryCooldownCutoff);
 
-      if (activeBatchUrls && activeBatchUrls.length > 0 && activeBatchUrls.length <= 30) {
-        retryQuery1 = retryQuery1.in('job_url', activeBatchUrls);
-      }
-
       const { data: retryCandidates, error: r1Err } = await retryQuery1
         .order('updated_at', { ascending: true })
         .limit(10);
@@ -724,10 +701,6 @@ export async function claimNextTask(workerId) {
         .neq('status', 'archived')
         .or('error_message.ilike.%[Attempt 2/3]%,error_message.ilike.%[Attempt 2/2]%')
         .lte('updated_at', retryCooldownCutoff);
-
-      if (activeBatchUrls && activeBatchUrls.length > 0 && activeBatchUrls.length <= 30) {
-        retryQuery2 = retryQuery2.in('job_url', activeBatchUrls);
-      }
 
       const { data: retryCandidates2, error: r2Err } = await retryQuery2
         .order('updated_at', { ascending: true })
@@ -1036,18 +1009,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-  // Start 30-second heartbeat interval with a 15-minute hard limit
+  // Start 30-second heartbeat interval (runs until task finishes or is stopped — no arbitrary time cap)
   let heartbeatActive = true;
-  const heartbeatStartTime = Date.now();
-  const MAX_HEARTBEAT_DURATION_MS = 15 * 60 * 1000; // 15 mins max for a single submission task
 
   const heartbeatTimer = setInterval(() => {
     if (heartbeatActive) {
-      if (Date.now() - heartbeatStartTime > MAX_HEARTBEAT_DURATION_MS) {
-        console.warn(`[${workerId}] Heartbeat duration limit reached (15m) for task #${task.id}. Stopping heartbeat so reaper can recover.`);
-        stopHeartbeat();
-        return;
-      }
       sendTaskHeartbeat(task.id, workerId).catch(() => { });
     }
   }, 30_000);
@@ -1064,10 +1030,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-  // B4 Task Watchdog: configurable or 25-minute default per task (prevents runaway browser while allowing multi-step forms)
+  // Optional Task Watchdog: disabled by default so long multi-step forms reach Review/Submit without forced browser close.
+  // Set SUBMISSION_WATCHDOG_TIMEOUT_MS or options.watchdogTimeoutMs explicitly if a hard limit is desired.
   const WATCHDOG_TIMEOUT_MS = options?.watchdogTimeoutMs
-    || (process.env.SUBMISSION_WATCHDOG_TIMEOUT_MS ? parseInt(process.env.SUBMISSION_WATCHDOG_TIMEOUT_MS, 10) : 25 * 60 * 1000);
-  const watchdogMins = Math.round(WATCHDOG_TIMEOUT_MS / 60000);
+    || (process.env.SUBMISSION_WATCHDOG_TIMEOUT_MS ? parseInt(process.env.SUBMISSION_WATCHDOG_TIMEOUT_MS, 10) : 0);
+  const watchdogMins = WATCHDOG_TIMEOUT_MS > 0 ? Math.round(WATCHDOG_TIMEOUT_MS / 60000) : 0;
 
   let watchdogTimer = null;
 
@@ -1268,103 +1235,59 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-    const watchdogPromise = new Promise((resolve) => {
+    if (WATCHDOG_TIMEOUT_MS > 0) {
+      const watchdogPromise = new Promise((resolve) => {
+        watchdogTimer = setTimeout(async () => {
+          console.log(`[${workerId}] watchdog fired: task timed out after ${watchdogMins} minutes (task #${task.id})`);
+          stopHeartbeat();
 
-      watchdogTimer = setTimeout(async () => {
-
-        console.log(`[${workerId}] watchdog fired: task timed out after ${watchdogMins} minutes (task #${task.id})`);
-
-        stopHeartbeat();
-
-
-
-        let shotPath = null;
-
-        let shotUrl = null;
-
-        try {
-
-          const ctx = getWorkerContext(workerId);
-
-          // Strictly capture and upload failure screenshot on ANY attempt where failure/timeout occurs
-          if (ctx?.page && !ctx.page.isClosed()) {
-
-            const buf = await ctx.page.screenshot({ type: 'png', fullPage: true, timeout: 8000 })
-              .catch(() => ctx.page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null));
-
-            if (buf) {
-
-              const cleanId = String(task.applywizz_id).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
-
-              const cleanCompany = String(task.company || '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
-
-              const compPrefix = cleanCompany ? `${cleanId}_${cleanCompany}` : cleanId;
-
-              const timestamp = Date.now();
-
-              shotPath = `${compPrefix}_${task.id}_attempt${currentAttempt}_failed_${timestamp}.png`;
-
-              const { error: upErr } = await supabase.storage
-
-                .from('failed-applications')
-
-                .upload(shotPath, buf, { contentType: 'image/png', upsert: true });
-
-              if (!upErr) {
-
-                const { data: urlData } = supabase.storage
-
+          let shotPath = null;
+          let shotUrl = null;
+          try {
+            const ctx = getWorkerContext(workerId);
+            if (ctx?.page && !ctx.page.isClosed()) {
+              const buf = await ctx.page.screenshot({ type: 'png', fullPage: true, timeout: 8000 })
+                .catch(() => ctx.page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null));
+              if (buf) {
+                const cleanId = String(task.applywizz_id).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+                const cleanCompany = String(task.company || '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+                const compPrefix = cleanCompany ? `${cleanId}_${cleanCompany}` : cleanId;
+                const timestamp = Date.now();
+                shotPath = `${compPrefix}_${task.id}_attempt${currentAttempt}_failed_${timestamp}.png`;
+                const { error: upErr } = await supabase.storage
                   .from('failed-applications')
-
-                  .getPublicUrl(shotPath);
-
-                shotUrl = urlData?.publicUrl || null;
-
-                console.log(`[${workerId}] Attempt ${currentAttempt} failure screenshot uploaded: ${shotPath}`);
-
+                  .upload(shotPath, buf, { contentType: 'image/png', upsert: true });
+                if (!upErr) {
+                  const { data: urlData } = supabase.storage
+                    .from('failed-applications')
+                    .getPublicUrl(shotPath);
+                  shotUrl = urlData?.publicUrl || null;
+                  console.log(`[${workerId}] Attempt ${currentAttempt} failure screenshot uploaded: ${shotPath}`);
+                }
               }
-
             }
-
+            if (ctx?.browser) {
+              await ctx.browser.close().catch(() => { });
+            }
+          } catch (wShotErr) {
+            console.warn(`[${workerId}] Watchdog screenshot error:`, wShotErr.message);
           }
 
-          if (ctx?.browser) {
+          resolve({
+            status: 'failed',
+            isTimeout: true,
+            error: `Task timed out after ${watchdogMins} minutes`,
+            stoppedAtStep: `Watchdog Timeout (${watchdogMins} min)`,
+            screenshotUrl: shotUrl,
+            screenshotPath: shotPath,
+          });
+        }, WATCHDOG_TIMEOUT_MS);
+      });
 
-            await ctx.browser.close().catch(() => { });
-
-          }
-
-        } catch (wShotErr) {
-
-          console.warn(`[${workerId}] Watchdog screenshot error:`, wShotErr.message);
-
-        }
-
-
-
-        resolve({
-
-          status: 'failed',
-
-          isTimeout: true,
-
-          error: `Task timed out after ${watchdogMins} minutes`,
-
-          stoppedAtStep: `Watchdog Timeout (${watchdogMins} min)`,
-
-          screenshotUrl: shotUrl,
-
-          screenshotPath: shotPath,
-
-        });
-
-      }, WATCHDOG_TIMEOUT_MS);
-
-    });
-
-
-
-    result = await Promise.race([taskExecutionPromise, watchdogPromise]);
+      result = await Promise.race([taskExecutionPromise, watchdogPromise]);
+    } else {
+      result = await taskExecutionPromise;
+    }
 
     if (watchdogTimer) clearTimeout(watchdogTimer);
 
@@ -1537,6 +1460,17 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
           updated_at: now,
         },
       });
+
+      // Persist (AWL-ID + email + company) into clients.applied_companies JSONB for future "Use My Last Application"
+      try {
+        const { recordClientAppliedCompany } = await import('./supabaseClient.mjs');
+        const { extractWorkdayCompanyName } = await import('./discovery.mjs');
+        const compName = task.company || extractWorkdayCompanyName(task.job_url) || '';
+        const candEmail = task.candidate_email || result?.email || '';
+        if (compName) {
+          await recordClientAppliedCompany(cleanId, compName, candEmail).catch(() => {});
+        }
+      } catch {}
 
     } else {
       const rawErrMsg = result?.error || result?.reason || result?.failureReason || `Submission ended with status: ${result?.status || 'failed'}`;

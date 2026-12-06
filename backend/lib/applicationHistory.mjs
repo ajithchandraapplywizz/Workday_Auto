@@ -7,7 +7,7 @@ import { resolve, dirname } from 'path';
 import { existsSync } from 'fs';
 import { getWorkdayTenant, extractWorkdayCompanyName } from './discovery.mjs';
 import { waitForDomSettled } from './workdayDom.mjs';
-import { isSupabaseConfigured, upsertSupabaseApplication, hasClientAppliedToCompany } from './supabaseClient.mjs';
+import { isSupabaseConfigured, upsertSupabaseApplication, hasClientAppliedToCompany, recordClientAppliedCompany } from './supabaseClient.mjs';
 
 let inMemoryHistory = { clients: [] };
 
@@ -150,8 +150,13 @@ export async function recordClientApplication(profile = {}, meta = {}) {
       failureReason: meta.failureReason || '',
       isDirectSubmission: isDirect,
       isFinalAttempt: isFinal,
-    }).then(() => console.log(`  ✓ Supabase application recorded: ${status} ← ${url} [Company: ${company || 'N/A'}, Role: ${roleTitle || 'N/A'}]`))
-      .catch((err) => console.log(`  ⚠️  Supabase application save skipped: ${err.message?.slice(0, 120) || err}`));
+    }).then(async () => {
+      console.log(`  ✓ Supabase application recorded: ${status} ← ${url} [Company: ${company || 'N/A'}, Role: ${roleTitle || 'N/A'}]`);
+      if (status === 'submitted' && company) {
+        const email = profile.personal?.email || profile.personal?.company_email || profile.company_email || '';
+        await recordClientAppliedCompany(applywizzId, company, email).catch(() => {});
+      }
+    }).catch((err) => console.log(`  ⚠️  Supabase application save skipped: ${err.message?.slice(0, 120) || err}`));
   }
   return row;
 }
@@ -177,9 +182,10 @@ export async function hasPriorApplicationForCompany(applywizzId, companyName, pr
   });
   if (localMatch) return true;
 
-  // 2. Check Supabase applications table
+  // 2. Check Supabase applications / clients.applied_companies (keyed by AWL-ID + email)
   if (cleanId && cleanComp) {
-    const fromSupabase = await hasClientAppliedToCompany(cleanId, cleanComp);
+    const candidateEmail = profile?.personal?.email || profile?.personal?.company_email || profile?.company_email || profile?.email || '';
+    const fromSupabase = await hasClientAppliedToCompany(cleanId, cleanComp, candidateEmail);
     if (fromSupabase) return true;
   }
 

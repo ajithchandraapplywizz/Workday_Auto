@@ -1081,12 +1081,42 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
         }
       } catch {}
       if (!await isWorkdayLogin(page)) {
-        console.log('   ⚠️  Neither Workday login nor application wizard detected after gateway scan.');
-        return false;
+        // Recovery pass: re-try wizard entry / Continue Application / single reload before ever declaring auth failure
+        const retryEntry = await ensureWorkdayApplicationWizard(page, { mode, profile }).catch(() => ({ entered: false }));
+        if (retryEntry?.entered || await isWorkdayWizardVisible(page)) {
+          console.log(`   ✅ Recovered application wizard via ${retryEntry?.method || 'wizard_check'}.`);
+          return true;
+        }
+        if (await isWorkdayAlreadyApplied(page)) {
+          return 'already_applied';
+        }
+        if (!await isWorkdayLogin(page)) {
+          console.log('   🔄 [handleWorkday] Gateway state unclear — reloading once to hydrate auth/wizard...');
+          await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+          await page.waitForTimeout(3000).catch(() => {});
+          if (await isWorkdayWizardVisible(page)) return true;
+          if (await isWorkdayAlreadyApplied(page)) return 'already_applied';
+          await handleAdaptiveGateway(page, mode).catch(() => {});
+        }
+        if (!await isWorkdayLogin(page)) {
+          console.log('   ⚠️  Neither Workday login nor application wizard detected after gateway recovery.');
+          return false;
+        }
       }
     }
   }
 
+  return await authenticateWorkdayForm(page, { email, password, mode, profile });
+}
+
+/**
+ * Shared Workday Sign-In / Create-Account / Email-Verification / Forgot-Password flow.
+ * Used by both pre-login (`handleWorkday`) and attached post-submit auth (`postSubmitAuth.mjs`).
+ */
+export async function authenticateWorkdayForm(page, { email, password, mode = 'signin', profile = null } = {}) {
+  if (!email || !String(email).trim()) {
+    return false;
+  }
   console.log(`   Workday auth mode: "${mode}"`);
 
   // Mode: "signin" — try login first; on wrong-password / no-account, create account then sign in
