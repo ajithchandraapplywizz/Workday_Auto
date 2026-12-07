@@ -849,7 +849,7 @@ export async function hasClientAppliedToCompany(applywizzId, companyName, candid
 
     // 2. Fallback check: job_distributions strictly for submitted/completed applications
     const res = await request('job_distributions', {
-      query: `?applywizz_id=eq.${encode(cleanId)}&company=ilike.${encode(cleanCompany)}&status=in.(submitted,completed)&select=id,status&limit=5`,
+      query: `?applywizz_id=eq.${encode(cleanId)}&company=ilike.${encode(`*${cleanCompany}*`)}&status=in.(submitted,completed)&select=id,status&limit=5`,
     });
     return Array.isArray(res) && res.length > 0;
   } catch (err) {
@@ -1122,12 +1122,15 @@ export function lookupSupabaseAnswerSync(rawLabel, profile = {}, opts = {}) {
   // 3. Substring match (non-essay)
   const looksOpenEssay = /^(briefly|describe|explain|tell us|please describe|please explain|why (are|do|would)|cover letter)/i.test(norm);
   const isOpenEnded = looksOpenEssay && norm.length > 80;
-  const GENERIC_SUBSTR_KEYS = new Set(['company', 'education', 'university', 'school', 'degree', 'major', 'location', 'title', 'job title', 'current title', 'experience', 'country', 'name', 'phone']);
+  const GENERIC_SUBSTR_KEYS = new Set(['company', 'education', 'university', 'school', 'degree', 'major', 'location', 'title', 'job title', 'current title', 'experience', 'country', 'name', 'phone', 'number', 'phone number', 'mobile number', 'cell number', 'telephone']);
+  const isSpecificCredentialQuery = /\b(license|certificate|certification|permit|credential|clearance|registration|badge|npi|faa|cpa|dea|ssn|passport|driver)\b/i.test(norm);
+  const isGenericContactKey = (k) => /^(phone|mobile|cell|telephone|number|phone\s*number|mobile\s*number|email|name|address)$/i.test(String(k || '').trim());
   if (!isOpenEnded) {
     for (const [key, answer] of Object.entries(qa)) {
       if (!answer || key.length < 8) continue;
       // Disallow overly generic keys from answering longer specific questions via substring
       if (GENERIC_SUBSTR_KEYS.has(key.toLowerCase().trim())) continue;
+      if (isSpecificCredentialQuery && isGenericContactKey(key)) continue;
       if (norm.length > key.length * 2.5 && key.split(/\s+/).length <= 2) continue;
       if (norm.includes(key) || key.includes(norm)) {
         const hit = acceptHit(answer, 'substring', 0.85, key);
@@ -1140,9 +1143,10 @@ export function lookupSupabaseAnswerSync(rawLabel, profile = {}, opts = {}) {
   const candidates = [];
   const fuzzyThreshold = Math.max(threshold, 0.52);
 
-  if (!isOpenEnded) {
+  if (!isOpenEnded && !isSpecificCredentialQuery) {
     for (const [key, answer] of Object.entries(qa)) {
       if (!answer || key.length < 6) continue;
+      if (GENERIC_SUBSTR_KEYS.has(key.toLowerCase().trim())) continue;
       if (key === 'country' && norm.length > 25) continue;
       const score = fuzzyScore(norm, key);
       candidates.push({ key, answer, score });
@@ -1162,6 +1166,8 @@ export function lookupSupabaseAnswerSync(rawLabel, profile = {}, opts = {}) {
     let bestTokenScore = 0;
     for (const [key, answer] of Object.entries(qa)) {
       if (!answer || key.length < 6) continue;
+      if (GENERIC_SUBSTR_KEYS.has(key.toLowerCase().trim())) continue;
+      if (norm.length > key.length * 2.5 && key.split(/\s+/).length <= 2) continue;
       if (key === 'country' && norm.length > 25) continue;
       const tsScore = tokenSetRatio(norm, key);
       if (tsScore > bestTokenScore) {
@@ -3381,11 +3387,13 @@ export async function recordJobDistributions({
       const structuredClientResolved = clientResolved.map((ans) => {
         qIndex++;
         const qText = String(ans.question || ans.label || '').trim();
-        const ansVal = ans.answer !== undefined && ans.answer !== null ? String(ans.answer).trim() : '';
-        const isAnswerTrue = ansVal !== '' && ansVal !== 'MISSING' && ansVal !== 'unresolved' && ans.answer_is_question_true !== false;
+        const rawVal = ans.answer !== undefined && ans.answer !== null ? ans.answer : ans.value;
+        const ansVal = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
+        const isPlaceholder = /^(select(\s*one)?|select\.\.\.|choose(\s*one)?|unanswered|please\s*select)$/i.test(ansVal);
+        const isAnswerTrue = ansVal !== '' && !isPlaceholder && ansVal !== 'MISSING' && ansVal !== 'unresolved' && ans.answer_is_question_true !== false;
         return {
           question: qText,
-          answer: ansVal,
+          answer: isPlaceholder ? '' : ansVal,
           source_type: ans.source_type || ans.source || (ans.tier ? `tier_${ans.tier}` : 'tier_1'),
           field_type: ans.field_type || ans.type || 'text',
           count_number: ans.count_number || ans.sequence || qIndex,
@@ -3402,30 +3410,9 @@ export async function recordJobDistributions({
           reason: 'unresolved_answer',
         }));
 
-      // Track truly required genuine form questions that are not yet answered for this client
-      const answeredQSet = new Set(
-        structuredClientResolved
-          .filter((a) => a.answer_is_question_true)
-          .map((a) => normQuestionKey(a.question))
-      );
-      const hasExplicitStage2Unanswered = typeof c === 'object' && Array.isArray(c.unansweredQuestions);
-      const missingFormQuestions = hasExplicitStage2Unanswered
-        ? []
-        : questions
-          .filter((q) => {
-            const isReq = Boolean(q.is_required || q.required);
-            if (!isReq) return false;
-            const rawQ = String(q.label || q.question || '').trim();
-            if (isNoiseQuestionLabel(rawQ)) return false;
-            const qKey = normQuestionKey(rawQ);
-            return qKey && !answeredQSet.has(qKey);
-          })
-          .map((q) => ({
-            question: q.label || q.question,
-            field_type: q.field_type || q.type || 'text',
-            reason: 'awaiting_stage2_client_resolution',
-          }));
-
+      // Option A: Keep unanswered_questions empty ([]) for waiting sibling candidates until
+      // Stage 2 resolver runs. Only genuinely unanswerable questions from actual resolution
+      // belong in unanswered_questions (never fake "awaiting_stage2_client_resolution" placeholders).
       const seenUnresolved = new Set();
       const allUnresolvedFields = [
         ...unresolvedFromAnswers,
@@ -3434,7 +3421,6 @@ export async function recordJobDistributions({
           field_type: u.field_type || 'text',
           reason: u.reason || 'missing_required_answer',
         })),
-        ...missingFormQuestions,
       ].filter((item) => {
         const qText = String(item.question || '').trim();
         if (isNoiseQuestionLabel(qText)) return false;

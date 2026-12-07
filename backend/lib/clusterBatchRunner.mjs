@@ -625,7 +625,7 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
 
   if (!canExecuteWorkers()) {
     console.warn(`[CLUSTER GUARD] 🛑 Local cluster worker blocked: Running in Railway cloud. (Set RUN_LOCAL_WORKERS=true in .env.development to enable).`);
-    return;
+    return { succeeded: 0, failed: 0, total: 0 };
   }
 
   const jobUrl = cluster.jobUrl;
@@ -1657,6 +1657,7 @@ export function print10BatchMilestoneReport({
   console.log(`${'─'.repeat(120)}`);
 
   batchesInCycle.forEach((b) => {
+    if (!b) return;
     const jobLink = b.jobUrl || 'N/A';
     const comp = b.company || 'Workday Partner';
     const awlId = b.applywizzId || 'AWL-1568';
@@ -2068,9 +2069,9 @@ export async function runClusterBatchRunner({
 
   // Step 3: Final Execution Summary
   const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
-  const totalProcessed = clusterResults.reduce((acc, r) => acc + (r.total || 0), 0);
-  const totalSuccess = clusterResults.reduce((acc, r) => acc + (r.succeeded || 0), 0);
-  const totalFailed = clusterResults.reduce((acc, r) => acc + (r.failed || 0), 0);
+  const totalProcessed = clusterResults.reduce((acc, r) => acc + (r?.total || 0), 0);
+  const totalSuccess = clusterResults.reduce((acc, r) => acc + (r?.succeeded || 0), 0);
+  const totalFailed = clusterResults.reduce((acc, r) => acc + (r?.failed || 0), 0);
 
   console.log(`🏁 ALL ${clusterResults.length} CLUSTERS COMPLETED IN ${elapsedSec}s | Processed: ${totalProcessed} | Succeeded: ${totalSuccess} | Failed: ${totalFailed}`);
 }

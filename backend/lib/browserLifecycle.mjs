@@ -250,6 +250,15 @@ const waitingQueue = [];
  * - Concurrency is scaled horizontally across container replicas (Submitting_1, Submitting_2).
  * - In local dev (Windows/Mac non-container), defaults safely to 2 or configured worker counts.
  */
+let scannerCrashFallback = false;
+
+export function triggerScannerCrashFallback(reason = '') {
+  if (!scannerCrashFallback) {
+    scannerCrashFallback = true;
+    console.warn(`⚠️  [LIFECYCLE] Scanner browser crash/exhaustion (${reason || 'unknown'}) — falling back from 2 to 1 active browser in this container.`);
+  }
+}
+
 export function getDynamicMaxBrowsers(workerId = null) {
   const envExplicit = Number(process.env.MAX_ACTIVE_BROWSERS);
 
@@ -269,6 +278,7 @@ export function getDynamicMaxBrowsers(workerId = null) {
     const isScanRole = (process.env.SERVICE_ROLE === 'scanner' || process.env.ROLE === 'scanner') ||
       Boolean(workerId && String(workerId).includes('scan'));
     if (isScanRole) {
+      if (scannerCrashFallback) return 1;
       const scanCount = Number(process.env.SCAN_WORKER_COUNT) ||
         Number(process.env.SCAN_WORKERS) ||
         Number(process.env.WORKER_COUNT) || 2;

@@ -808,7 +808,10 @@ export async function runPageOrchestrator({
             }
             return out;
           }, { pattern: (field.label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 80) }).catch(() => []);
-          matched = multiCheckboxAnswersMatch(gate.answer, checked)
+          const isSingleAffirmativeOn = /^(yes|true|1|on)$/i.test(String(gate.answer || '').trim())
+            && String(actual || '').trim().toLowerCase() === 'on';
+          matched = isSingleAffirmativeOn
+            || multiCheckboxAnswersMatch(gate.answer, checked)
             || multiCheckboxAnswersMatch(gate.answer, String(actual).split(','));
           if (checked.length) actual = checked.join(', ');
         }

@@ -298,22 +298,35 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
         }
       }
 
-      // Robust Tier 5 resolution fallback: Ensure NO question is left unanswered
+      // Deterministic policy fallback ONLY for known universal/compliance/EEO/profile patterns.
+      // Never blindly pick options[0] or Yes for genuinely out-of-profile questions.
       if (!ansVal) {
         const rawOpts = Array.isArray(field.options) ? field.options : [];
         if (rawOpts.length > 0) {
           const yesOpt = rawOpts.find((o) => /^yes\b/i.test(String(o).trim()));
           const noOpt = rawOpts.find((o) => /^no\b/i.test(String(o).trim()));
-          if (/family|romantic|relative|partner|felon|convict|crime|terminat|fired|sue|litigat|conflict|non-?compet|non-?solicit/i.test(rawLabel) && noOpt) {
+          if (/family|romantic|relative|partner|felon|convict|crime|terminat|fired|sue|litigat|conflict|non-?compet|non-?solicit|debar|sanction/i.test(rawLabel) && noOpt) {
             ansVal = String(noOpt);
-          } else if (yesOpt) {
+          } else if (/terms|condition|certif|acknowledge|agree|consent|foregoing|privacy|policy|declaration|18\s*(?:or\s*older|years\s*of\s*age)|background\s*check|drug\s*(?:screen|test)/i.test(rawLabel) && !/first\s*name|last\s*name|full\s*name|signature\s*name|license|pilot|faa|cpa|npi/i.test(rawLabel) && yesOpt) {
             ansVal = String(yesOpt);
-          } else {
-            ansVal = String(rawOpts[0]);
+          } else if (/(?:how|where)\s*(?:did|do)\s*you\s*hear|hear\s*about\s*(?:us|this)|referral\s*source|^source$/i.test(rawLabel)) {
+            const pref = profile?.personal?.source || 'LinkedIn';
+            ansVal = String(rawOpts.find((o) => new RegExp(pref, 'i').test(String(o))) || rawOpts.find((o) => /linkedin|job\s*board|career/i.test(String(o))) || rawOpts[0]);
+          } else if (/disabilit/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /no,?\s*i\s*(?:do\s*not|don't)|^no\b/i.test(String(o).trim())) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/race|ethnicity|ethnic/i.test(rawLabel) && !/hispanic|latino/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /asian/i.test(String(o))) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/veteran/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /not\s*a(?:\s*protected)?\s*veteran|not\s*identify|^no\b/i.test(String(o).trim())) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/gender|sex\b/i.test(rawLabel)) {
+            const g = profile?.eeo?.gender || profile?.gender || '';
+            ansVal = String((g && rawOpts.find((o) => new RegExp(`^${g}`, 'i').test(String(o).trim()))) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
           }
-          sourceTag = 'Tier 5: Policy Fallback';
-          tier = 5;
-          rawSource = 'policy_fallback';
+          if (ansVal) {
+            sourceTag = 'Tier 5: Policy Fallback';
+            tier = 5;
+            rawSource = 'policy_fallback';
+          }
         } else {
           // Freeform text / textarea fields
           const lowerLabel = String(rawLabel).toLowerCase();
@@ -364,6 +377,27 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
           } else if (/salary|compensation/i.test(lowerLabel)) {
             ansVal = profile?.salary_expectation || profile?.personal?.salary || '90000';
             if (ansVal) { sourceTag = 'Tier 3: CRM Profile'; tier = 3; rawSource = 'profile_salary'; }
+          } else if (/(?:how|where)\s*(?:did|do)\s*you\s*hear|hear\s*about\s*(?:us|this)|referral\s*source|^source$/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.source || profile?.qa_answers?.['how did you hear about us'] || 'LinkedIn';
+            sourceTag = 'Tier 1: Universal Source'; tier = 1; rawSource = 'universal_source';
+          } else if (/terms|condition|\bcertify\b|acknowledge|agree|consent|foregoing|privacy|policy|declaration/i.test(lowerLabel) && !/first\s*name|last\s*name|full\s*name|signature\s*name|license|certificate|number|pilot|faa|cpa|npi/i.test(lowerLabel)) {
+            ansVal = 'Yes';
+            sourceTag = 'Tier 1: Universal Terms'; tier = 1; rawSource = 'universal_terms';
+          } else if (/disabilit/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.disability_status || profile?.eeo?.disability || profile?.disability_status || profile?.disability || 'No, I do not have a disability';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/race|ethnicity|ethnic/i.test(lowerLabel) && !/hispanic|latino/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.race || profile?.race || 'Asian';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/hispanic|latino/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.hispanic_latino || 'No';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/veteran/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.veteran || profile?.veteran || 'I am not a protected veteran';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/gender|sex\b/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.gender || profile?.gender || 'Decline to self-identify';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
           } else {
             ansVal = null;
           }

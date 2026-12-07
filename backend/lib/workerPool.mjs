@@ -2169,32 +2169,40 @@ export async function executeWorkerTask({
             screenshotPath: completionShotUrl,
             scanStatus: 'completed',
           });
-          const unansweredQuestions = [];
+          const { preResolveClientAnswersDetailed } = await import('./jobFormCache.mjs');
 
-          // Check review questions that have empty / incomplete answers
+          const candidateUnanswered = [];
+
+          // Collect review questions that have empty / incomplete scraped values
           for (const q of finalScrapedQuestions) {
-            const val = String(q.value || '').trim();
+            const val = String(q.value ?? q.answer ?? '').trim();
             if (!val || /^(select(\s*one)?|select\.\.\.|choose(\s*one)?|unanswered|please\s*select)$/i.test(val)) {
-              unansweredQuestions.push({
+              candidateUnanswered.push({
+                label: q.label || q.question,
                 question: q.label || q.question,
                 field_type: q.field_type || q.type || 'text',
                 step: q.step || 'Review & Submit',
                 options: q.options || [],
+                is_required: true,
+                required: true,
               });
             }
           }
 
-          // Check wizard steps for blocked or unanswered required questions
+          // Collect wizard steps blocked or unanswered required questions
           if (profile._stepBlocked) {
             for (const [step, items] of Object.entries(profile._stepBlocked)) {
               for (const item of (Array.isArray(items) ? items : [])) {
                 const qText = typeof item === 'string' ? item : (item.label || item.id || item.question);
-                if (qText && !unansweredQuestions.some(u => u.question.toLowerCase() === qText.toLowerCase())) {
-                  unansweredQuestions.push({
+                if (qText && !candidateUnanswered.some(u => u.question.toLowerCase() === qText.toLowerCase())) {
+                  candidateUnanswered.push({
+                    label: qText,
                     question: qText,
                     field_type: item.type || item.controlType || 'unknown',
                     step,
                     options: item.options || [],
+                    is_required: true,
+                    required: true,
                   });
                 }
               }
@@ -2204,16 +2212,61 @@ export async function executeWorkerTask({
           if (Array.isArray(profile._unansweredQuestions)) {
             for (const item of profile._unansweredQuestions) {
               const qText = typeof item === 'string' ? item : (item.label || item.id || item.question);
-              if (qText && !unansweredQuestions.some(u => u.question.toLowerCase() === qText.toLowerCase())) {
-                unansweredQuestions.push({
+              if (qText && !candidateUnanswered.some(u => u.question.toLowerCase() === qText.toLowerCase())) {
+                candidateUnanswered.push({
+                  label: qText,
                   question: qText,
                   field_type: item.type || item.controlType || 'unknown',
                   step: item.step || 'Application',
                   options: item.options || [],
+                  is_required: true,
+                  required: true,
                 });
               }
             }
           }
+
+          // Run 5-tier resolution on any candidateUnanswered so standard/profile/EEO/universal
+          // questions (e.g. How did you hear, Terms & Conditions, Disability, Race) are NEVER
+          // falsely stored in unanswered_questions.
+          let unansweredQuestions = [];
+          const resolvedFallbackMap = new Map();
+          if (candidateUnanswered.length > 0) {
+            const verifyRes = await preResolveClientAnswersDetailed({
+              jobUrl,
+              schema: { fields_schema: candidateUnanswered, company, role_title: roleTitle || profile._roleTitle },
+              profile,
+              options: { stage: 'stage1' },
+            }).catch(() => null);
+            if (verifyRes) {
+              unansweredQuestions = Array.isArray(verifyRes.unansweredQuestions) ? verifyRes.unansweredQuestions : [];
+              for (const sa of (verifyRes.structuredAnswers || [])) {
+                if (sa.is_answered && sa.answer) {
+                  resolvedFallbackMap.set(String(sa.question || '').toLowerCase().trim(), sa.answer);
+                }
+              }
+            } else {
+              unansweredQuestions = candidateUnanswered.map(u => ({
+                question: u.question,
+                field_type: u.field_type,
+                step: u.step,
+                options: u.options,
+              }));
+            }
+          }
+
+          const normalizedResolvedFields = (profile._scrapedReviewFields || []).map((f) => {
+            const qText = String(f.question || f.label || '').trim();
+            const existingVal = String(f.answer ?? f.value ?? '').trim();
+            const isPlaceholder = !existingVal || /^(select(\s*one)?|select\.\.\.|choose(\s*one)?|unanswered|please\s*select)$/i.test(existingVal);
+            const fallbackVal = isPlaceholder ? resolvedFallbackMap.get(qText.toLowerCase()) : null;
+            const finalVal = fallbackVal || (isPlaceholder ? '' : existingVal);
+            return {
+              ...f,
+              answer: finalVal,
+              value: finalVal,
+            };
+          });
 
           const unansweredCount = unansweredQuestions.length;
 
@@ -2226,7 +2279,7 @@ export async function executeWorkerTask({
               company,
               roleTitle: roleTitle || profile._roleTitle || 'Workday Application',
               scrapedQuestions: finalScrapedQuestions,
-              resolvedAnswers: profile._scrapedReviewFields || [],
+              resolvedAnswers: normalizedResolvedFields,
               unansweredQuestions,
               unansweredCount,
               screenshotUrl: completionShotUrl,
@@ -2240,7 +2293,7 @@ export async function executeWorkerTask({
             jobUrl,
             company,
             roleTitle: roleTitle || profile._roleTitle || 'Workday Application',
-            resolvedAnswersJson: profile._scrapedReviewFields || [],
+            resolvedAnswersJson: normalizedResolvedFields,
             unansweredQuestions,
             isFullyAnswered: unansweredCount === 0,
             unansweredCount,
@@ -2308,6 +2361,12 @@ export async function executeWorkerTask({
     }
 
     console.error(`   ❌ [${workerId}] Error executing task: ${err.message}`);
+    if (/target crashed|pthread_create|eagain/i.test(String(err?.message || ''))) {
+      try {
+        const { triggerScannerCrashFallback } = await import('./browserLifecycle.mjs');
+        triggerScannerCrashFallback(err.message);
+      } catch {}
+    }
     // Failed job: skipped saving schema to scanned_jobs
     let errShotUrl = null;
     let errStep = profile?._currentStep || 'Runtime Exception';

@@ -1495,12 +1495,13 @@ export async function readFieldState(page, field) {
       if (!root && selector) root = document.querySelector(selector);
       if (!root) return '';
 
-      // Checkbox group
-      if (cType === 'checkbox-group') {
+      // Checkbox / checkbox group (never fall through to input.value === 'on')
+      if (cType === 'checkbox-group' || cType === 'multi-checkbox' || cType === 'checkbox') {
         const cbs = Array.from(root.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
         const checkedLabels = cbs.filter(cb => cb.checked || cb.getAttribute('aria-checked') === 'true').map(cb => {
           const lbl = cb.id ? document.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-          return (lbl?.textContent || cb.getAttribute('aria-label') || cb.value || '').trim();
+          const txt = (lbl?.textContent || cb.getAttribute('aria-label') || '').trim();
+          return txt || 'Yes';
         }).filter(Boolean);
         return checkedLabels.join(', ');
       }

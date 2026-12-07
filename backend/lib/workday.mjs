@@ -189,6 +189,15 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
     }
   }
 
+  // Wait dynamically for post-login form/wizard hydration before checking wizard visibility
+  const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+  await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
+
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
+  }
+
   if (await isWorkdayWizardVisible(page)) {
     console.log('   ✅ Successfully verified on application wizard.');
     return true;
@@ -201,15 +210,17 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
   const isTransientError = /something went wrong|please refresh the page|error code:\s*i\|/i.test(bodyText);
 
   if (isTransientError || (!await isWorkdayWizardVisible(page) && !isOnAuth && !hasModal)) {
-    console.log('   🔄 Wizard not confirmed post-login — refreshing page once to trigger hydration...');
+    console.log('   🔄 Wizard not confirmed post-login — refreshing page once and waiting for full form hydration...');
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-    await page.waitForTimeout(4000);
-    try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+    await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayAlreadyApplied(page)) {
       console.log('   ℹ️ [finishSuccessfulLogin] Post-reload check: Candidate has ALREADY APPLIED to this job.');
       return 'already_applied';
     }
+
+    await clickContinueApplicationIfPresent(page).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 20000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayWizardVisible(page)) {
       console.log('   ✅ Successfully verified on application wizard after reload.');

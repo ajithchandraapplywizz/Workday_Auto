@@ -613,7 +613,7 @@ export function inferAnswerFromResume(label, resumeText, field = {}) {
     if (roles.length >= 2) return String(Math.min(roles.length, 3));
     if (roles.length === 1) return '1';
   }
-  if (/certificat|license/i.test(lower)) {
+  if (/certificat|license/i.test(lower) && !/\b(number|id|code|pin|registration|faa|npi|cpa|dea|rn|lpn|cdl|bar|state)\b/i.test(lower)) {
     const parsedProf = parseResumeProfile(resumeText);
     if (parsedProf?.certifications) return parsedProf.certifications;
   }

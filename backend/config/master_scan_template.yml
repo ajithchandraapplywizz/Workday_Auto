@@ -2,8 +2,8 @@ title: Workday Auto Master Question & Answer Reference Bank
 description: Consolidated, deduplicated form questions, types, and sample
   answers captured by Blueprint Workers
 version: 1.0.0
-last_updated: 2026-12-06T18:34:53.675Z
-total_unique_questions: 538
+last_updated: 2026-12-07T16:54:15.326Z
+total_unique_questions: 541
 questions:
   are you legally authorized to work in the united states:
     question: Are you legally authorized to work in the United States?
@@ -7854,3 +7854,47 @@ questions:
     first_seen_role: Sr Database Developer
     mock_client_id: AWL-32936
     created_at: 2026-12-06T18:34:53.675Z
+  a6e41102-08ea-4074-b8ed-5758638e1a94:
+    question: A6e41102-08ea-4074-b8ed-5758638e1a94
+    field_type: text
+    step: 2
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: hytt
+    first_seen_company: Highway Transport
+    first_seen_role: Application
+    mock_client_id: AWL-48556
+    created_at: 2026-12-07T16:32:32.567Z
+  have you entered all employers for the last 5 years highway transport requires that you list employment history for the last 5 years for any unemployed or self-employed periods over one month show dates and location this can be entered as an employer please ensure that your dates are accurate for employment history with no gaps in employment that are not accounted for information required for background screening is employer name full address phone number start and end date:
+    question: "Have you entered all employers for the last 5 years? Highway
+      Transport requires that you list employment history for the last 5 years.
+      For any unemployed or self-employed periods over one month, show dates and
+      location, this can be entered as an employer. Please ensure that your
+      dates are accurate for employment history with no gaps in employment that
+      are not accounted for. Information required for background screening is:
+      Employer name, full address, phone number, start and end date.*"
+    field_type: multi-checkbox
+    step: Application Questions
+    options:
+      - yes
+      - no
+    sample_answer: no
+    source: manual
+    tenant: hytt
+    first_seen_company: Highway Transport
+    first_seen_role: Senior Data Warehouse and Business Intelligence Engineer
+    mock_client_id: AWL-1568
+    created_at: 2026-12-07T16:40:51.162Z
+  4ef4af99-aaa7-468a-8458-2777709ce812:
+    question: 4ef4af99-aaa7-468a-8458-2777709ce812
+    field_type: text
+    step: 2
+    options: []
+    sample_answer: N/A
+    source: manual
+    tenant: tplink
+    first_seen_company: TP-LINK
+    first_seen_role: Application
+    mock_client_id: AWL-34779
+    created_at: 2026-12-07T16:54:15.326Z

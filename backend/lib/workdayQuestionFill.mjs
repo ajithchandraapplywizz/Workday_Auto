@@ -2258,6 +2258,10 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
   // Only check boxes named by Apply Wizz / LLM. Do not invent Full Time or every shift.
   const targets = desired;
   if (!targets.length) {
+    if (groupOptions.length <= 1 && /^no\b|false|0$/i.test(String(answer || '').trim())) {
+      console.log(`    ✓ Single checkbox "${String(label).slice(0, 50)}" answer is No — keeping unchecked`);
+      return true;
+    }
     console.log(`    ⚠️  No client/LLM picks for checkbox group "${String(label).slice(0, 50)}" — leaving empty`);
     return false;
   }
@@ -3202,7 +3206,7 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
           }
         }
       }
-    } else if (fieldType === 'checkbox-group') {
+    } else if (fieldType === 'checkbox-group' || fieldType === 'multi-checkbox') {
       ok = await fillCheckboxGroupField(page, fieldBox, label, answer, profile);
       if (!ok) {
         const area = fieldBox.locator('textarea, input[type="text"]').first();

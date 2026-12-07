@@ -1690,24 +1690,6 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         'div:has-text("Apply Manually")',
       ];
 
-      const autofillApplySelectors = [
-        '[data-automation-id="autofillWithResume"]',
-        '[data-automation-id="applyWithResume"]',
-        'a[data-automation-id="autofillWithResume"]',
-        'button[data-automation-id="autofillWithResume"]',
-        'button[data-automation-id*="autofill" i]',
-        'a:has-text("Autofill with Resume")',
-        'button:has-text("Autofill with Resume")',
-        'a:has-text("Apply with Resume")',
-        'button:has-text("Apply with Resume")',
-        'a[href*="autofillWithResume"]',
-        'a[href*="applyWithResume"]',
-        'span:has-text("Autofill with Resume")',
-        'div:has-text("Autofill with Resume")',
-        'span:has-text("Apply with Resume")',
-        'div:has-text("Apply with Resume")',
-      ];
-
       let optionClicked = false;
 
       const clickVisibleApplyOption = async (selectors, labelFallback) => {
@@ -1733,22 +1715,13 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         return false;
       };
 
-      const hasVisibleApplyOption = async (selectors) => {
-        for (const sel of selectors) {
-          try {
-            const opt = await page.$(sel);
-            if (opt && await opt.isVisible().catch(() => false)) return true;
-          } catch {}
-        }
-        return false;
-      };
-
       // 2a. If candidate (AWL-ID + email) has already applied to this company, try "Use My Last Application" first
       if (hasPriorApp) {
         console.log(`   Prior application detected for "${clientAwlId || 'candidate'}" at "${company}" — checking for "Use My Last Application"...`);
         for (let attempt = 0; attempt < 5; attempt++) {
           if (await clickVisibleApplyOption(useLastApplicationSelectors, 'Use My Last Application')) {
             optionClicked = true;
+            if (profile) profile._usedLastApplication = true;
             break;
           }
           const curUrl = page.url();
@@ -1760,52 +1733,21 @@ export async function discoverApplicationForm(page, originalUrl, { mode = 'signi
         }
       }
 
-      // 2b. Stage 1 (Scanner): strictly "Apply Manually".
-      //     Stage 3 (Submitter): prefer "Autofill with Resume", else fall back cleanly to "Apply Manually".
+      // 2b. Stage 1 (Scanner) & Stage 3 (Submitter): strictly "Apply Manually" (never "Autofill with Resume").
       if (!optionClicked) {
-        if (isScanMode) {
-          console.log(`   Selecting "Apply Manually (Stage 1 Scanner strict)" for client "${clientAwlId || 'candidate'}"...`);
-          for (let attempt = 0; attempt < 12; attempt++) {
-            if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
-              optionClicked = true;
-              break;
-            }
-            const curUrl = page.url();
-            if (curUrl.includes('/login') || /applyManually|autofillWithResume|applyWithResume|useMyLastApplication/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
-              optionClicked = true;
-              break;
-            }
-            await page.waitForTimeout(500).catch(() => {});
+        const modeLabel = isScanMode ? 'Stage 1 Scanner strict' : 'Stage 3 Submitter strict';
+        console.log(`   Selecting "Apply Manually (${modeLabel})" for client "${clientAwlId || 'candidate'}"...`);
+        for (let attempt = 0; attempt < 12; attempt++) {
+          if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
+            optionClicked = true;
+            break;
           }
-        } else {
-          console.log(`   Selecting "Autofill with Resume" (with fallback to "Apply Manually") for client "${clientAwlId || 'candidate'}"...`);
-          for (let attempt = 0; attempt < 10; attempt++) {
-            if (await clickVisibleApplyOption(autofillApplySelectors, 'Autofill with Resume')) {
-              optionClicked = true;
-              break;
-            }
-            // If the popup is already rendered with "Apply Manually" but no "Autofill with Resume" after a brief hydration check, fall back immediately
-            if (attempt >= 1 && await hasVisibleApplyOption(applyManuallySelectors)) {
-              console.log('   ℹ️ "Autofill with Resume" not offered on this Workday popup — falling back to "Apply Manually"...');
-              if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
-                optionClicked = true;
-                break;
-              }
-            }
-            const curUrl = page.url();
-            if (curUrl.includes('/login') || /applyManually|autofillWithResume|applyWithResume|useMyLastApplication/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
-              optionClicked = true;
-              break;
-            }
-            await page.waitForTimeout(500).catch(() => {});
+          const curUrl = page.url();
+          if (curUrl.includes('/login') || /applyManually|useMyLastApplication/i.test(curUrl) || await isWorkdayWizardVisible(page)) {
+            optionClicked = true;
+            break;
           }
-          // Final else fallback if neither clicked yet
-          if (!optionClicked) {
-            if (await clickVisibleApplyOption(applyManuallySelectors, 'Apply Manually')) {
-              console.log('   ✅ Fallback clicked "Apply Manually" cleanly.');
-              optionClicked = true;
-            }
-          }
+          await page.waitForTimeout(500).catch(() => {});
         }
       }
 

@@ -2830,7 +2830,12 @@ export async function initOnStartup() {
       const submitCtrl = wc?.submit;
 
       // ── 1. GLOBAL / UNIVERSAL STOP SWITCH (Strict Instant Shutdown for All Services) ──
-      const isGlobalStop = Boolean(
+      const isExplicitStartAction = Boolean(
+        bc?.last_action_requested === 'start_scan' ||
+        bc?.last_action_requested === 'start_submit' ||
+        bc?.last_action_requested === 'start_universal'
+      );
+      const isGlobalStop = !isExplicitStartAction && Boolean(
         bc?.stop_requested === true ||
         bc?.universal_stop_requested === true ||
         bc?.last_action_requested === 'stop' ||
@@ -2863,6 +2868,13 @@ export async function initOnStartup() {
             last_action_requested: null,
             current_action: 'Idle (Stopped by user)',
           }).catch(() => { });
+        } else if (bc?.stop_requested === true || bc?.universal_stop_requested === true) {
+          // Clear latched global stop flags once idle so subsequent triggers are never blocked
+          await syncBotControlState({
+            stop_requested: false,
+            universal_stop_requested: false,
+            last_action_requested: null,
+          }).catch(() => { });
         }
         nextDelay = 500;
         return;
@@ -2877,7 +2889,7 @@ export async function initOnStartup() {
 
       // ── 2. SERVICE 1: SCANNER SWITCH (Direct ON / OFF from bot_control) ──
       if (SERVICE_ROLE !== 'submitter') {
-        const isScanExplicitStop = Boolean(
+        const isScanExplicitStop = bc?.last_action_requested !== 'start_scan' && Boolean(
           bc?.stop_requested === true ||
           bc?.scan_stop_requested === true ||
           bc?.universal_stop_requested === true ||
@@ -2948,7 +2960,7 @@ export async function initOnStartup() {
 
       // ── 3. SERVICE 2: SUBMITTER SWITCH (Direct ON / OFF from bot_control) ──
       if (SERVICE_ROLE !== 'scanner') {
-        const isSubmitExplicitStop = Boolean(
+        const isSubmitExplicitStop = bc?.last_action_requested !== 'start_submit' && Boolean(
           bc?.stop_requested === true ||
           bc?.submit_stop_requested === true ||
           bc?.universal_stop_requested === true ||

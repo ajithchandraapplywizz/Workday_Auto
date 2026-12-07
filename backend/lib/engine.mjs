@@ -3394,11 +3394,12 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
   const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
   const keepFillingUntilSubmit = Boolean(confirmSubmit && !dryRun && !isScanSession);
-  const maxSteps = keepFillingUntilSubmit ? Number.MAX_SAFE_INTEGER : (isScanSession ? 18 : 14);
+  const maxSteps = keepFillingUntilSubmit ? 30 : (isScanSession ? 18 : 14);
   const maxNoProgress = (isScanSession ? 10 : 8);
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
+  let repairResetCount = 0;
   const stepStuck = { name: '', count: 0, lastUnfilled: -1 };
 
   while (currentIteration < maxSteps) {
@@ -3795,8 +3796,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
         repaired += domRes?.remediatedCount || 0;
       }
       if (repaired > 0) {
-        console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue`);
-        noProgressCount = 0;
+        if (repairResetCount < 2) {
+          repairResetCount += 1;
+          noProgressCount = 0;
+          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/2)`);
+        } else {
+          noProgressCount += 1;
+          console.log(`  🔧 Repaired ${repaired} field(s) but repair retry cap reached — counting toward noProgress (${noProgressCount}/${maxNoProgress})`);
+        }
         lastFingerprint = fingerprint;
         continue;
       }
@@ -3820,7 +3827,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       stepStuck.lastUnfilled = unfilledAfter;
     }
 
-    if (!keepFillingUntilSubmit && stepStuck.count >= ((stepName === 'My Information' || stepName === 'My Experience') ? 10 : (isScan ? 6 : 5))) {
+    if (stepStuck.count >= ((stepName === 'My Information' || stepName === 'My Experience') ? 10 : (isScan ? 6 : 5))) {
       console.log(`  ⛔ Stuck on "${stepName}" (${stepStuck.count} passes, ${unfilledAfter} required empty) — stop refill loop`);
       break;
     }
@@ -3842,17 +3849,9 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       }
     }
 
-    if (!keepFillingUntilSubmit && noProgressCount >= maxNoProgress) {
+    if (noProgressCount >= maxNoProgress) {
       console.log(`  ⛔ Still on "${stepName}" after ${maxNoProgress} failed advances — stopping this URL (no refill loop)`);
       break;
-    }
-
-    if (keepFillingUntilSubmit && noProgressCount >= maxNoProgress) {
-      console.log(`  🔄 [Stage 3 Keep-Alive] Still on "${stepName}" — keeping browser open and continuing fill until Submit...`);
-      noProgressCount = 0;
-      stepStuck.count = 0;
-      await page.waitForTimeout(1500).catch(() => {});
-      continue;
     }
 
     console.log(`  ℹ️  No progress (${noProgressCount}/${maxNoProgress}) — one more fill + Save and Continue attempt...`);

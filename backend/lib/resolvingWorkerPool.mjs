@@ -466,6 +466,12 @@ export async function runResolvingWorkerPool(options = {}) {
                   sa.is_answered = true;
                   sa.source = 'Tier 1: Profile EEO';
                   sa.tier = 1;
+                } else if (/terms|condition|\bcertify\b|acknowledge|agree|consent|foregoing|privacy|policy|declaration/i.test(qText) && !/first\s*name|last\s*name|full\s*name|signature\s*name|license|certificate|number|pilot|faa|cpa|npi/i.test(qText)) {
+                  const yesOpt = Array.isArray(sa.options) ? sa.options.find(o => /^yes|agree|accept|i\s*agree/i.test(String(o).trim())) : null;
+                  sa.answer = String(yesOpt || 'Yes');
+                  sa.is_answered = true;
+                  sa.source = 'Tier 1: Universal Terms';
+                  sa.tier = 1;
                 } else if (/if yes.*explain/i.test(qText) || /explanation|additional comments|describe/i.test(qText)) {
                   sa.answer = 'N/A';
                   sa.is_answered = true;
@@ -474,23 +480,17 @@ export async function runResolvingWorkerPool(options = {}) {
                 } else if (Array.isArray(sa.options) && sa.options.length > 0) {
                   const yesOpt = sa.options.find(o => /^yes\b/i.test(String(o).trim()));
                   const noOpt = sa.options.find(o => /^no\b/i.test(String(o).trim()));
-                  if (/felon|convict|crime|terminat|fired|conflict|non-?compet|relative|family.*employed/i.test(qText) && noOpt) {
+                  if (/felon|convict|crime|terminat|fired|conflict|non-?compet|relative|family.*employed|debar|sanction/i.test(qText) && noOpt) {
                     sa.answer = String(noOpt);
+                    sa.is_answered = true;
+                    sa.source = 'Tier 5: 5-Tier Policy Fallback';
+                    sa.tier = 5;
                   } else if (/willing|travel|relocat|overtime|weekend|background check|drug (?:screen|test)|18 (?:or older|years of age)/i.test(qText) && yesOpt) {
                     sa.answer = String(yesOpt);
-                  } else if (yesOpt) {
-                    sa.answer = String(yesOpt);
-                  } else {
-                    sa.answer = String(sa.options[0]);
+                    sa.is_answered = true;
+                    sa.source = 'Tier 5: 5-Tier Policy Fallback';
+                    sa.tier = 5;
                   }
-                  sa.is_answered = true;
-                  sa.source = 'Tier 5: 5-Tier Policy Fallback';
-                  sa.tier = 5;
-                } else {
-                  sa.answer = 'N/A';
-                  sa.is_answered = true;
-                  sa.source = 'Tier 5: 5-Tier Text Fallback';
-                  sa.tier = 5;
                 }
               }
             }

@@ -445,20 +445,28 @@ export function lookupCombinedFuzzyAnswer(rawLabel, profile = {}, { options = []
   const norm = normalizeLabel(stripped || rawLabel);
   if (!norm) return null;
 
+  const isSpecificCredentialQuery = /\b(license|certificate|certification|permit|credential|clearance|registration|badge|npi|faa|cpa|dea|ssn|passport|driver)\b/i.test(norm);
+
   // 1. Fuzzy match across indexed Supabase QA memory
   const qaMap = profile._supabaseQa || {};
   let bestScore = 0;
   let bestAnswer = null;
   let bestSource = null;
 
-  for (const [k, ans] of Object.entries(qaMap)) {
-    if (!ans) continue;
-    const kNorm = normalizeLabel(k);
-    const score = Math.max(tokenSetRatio(norm, kNorm), fuzzyScore(norm, kNorm));
-    if (score > bestScore && score >= 0.80) {
-      bestScore = score;
-      bestAnswer = ans;
-      bestSource = 'fuzzy_supabase_qa';
+  if (!isSpecificCredentialQuery) {
+    for (const [k, ans] of Object.entries(qaMap)) {
+      if (!ans) continue;
+      const kNorm = normalizeLabel(k);
+      if (!kNorm || kNorm.length < 6) continue;
+      if (kNorm.split(/\s+/).length <= 2 && norm.length > kNorm.length * 2.5) continue;
+      if (/^(phone|mobile|cell|telephone|number|phone\s*number|mobile\s*number|email|name|address|country)$/i.test(kNorm)) continue;
+      const tsNorm = tokenSetRatio(norm, kNorm) / 100;
+      const score = Math.max(tsNorm, fuzzyScore(norm, kNorm));
+      if (score > bestScore && score >= 0.80) {
+        bestScore = score;
+        bestAnswer = ans;
+        bestSource = 'fuzzy_supabase_qa';
+      }
     }
   }
 
@@ -1029,7 +1037,8 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     // Missing candidate profile facts must return null so they remain flagged for human review.
     const isPersonalOrExp = isPersonalIdentityQuestion(label)
       || /company|job\s*title|employer|school|university|degree|major|field\s*of\s*study|gpa|graduation\s*year|from\s*date|to\s*date|currently\s*work/i.test(label)
-      || /gender|sex|veteran|disability|date\s*of\s*birth|\bdob\b/i.test(label);
+      || /gender|sex|veteran|disability|date\s*of\s*birth|\bdob\b/i.test(label)
+      || /\b(license|certificate|certification|permit|credential|clearance|registration|badge|npi|faa|cpa|dea|rn|lpn|cdl|bar|ssn|passport|driver)\b/i.test(label);
     if (isPersonalOrExp) {
       logResolution(`    🛑 [Candidate Fact Missing] "${label}" cannot be synthesized with fallback. Returning null.`);
       return null;
@@ -1039,7 +1048,7 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     const lower = label.toLowerCase();
 
     // 1. Consent / Agreement / Certification / Acknowledgments
-    if (/agree|accept|certify|acknowledge|consent|terms|statement|declaration|confirm|policy|understand|permission/i.test(lower)) {
+    if (/agree|accept|\bcertify\b|acknowledge|consent|terms|statement|declaration|confirm|policy|understand|permission/i.test(lower)) {
       if (/check/i.test(fieldType)) {
         fallback = 'true';
       } else if (options.length > 0) {
@@ -1066,13 +1075,11 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
       else if (/previously\s*employed|worked\s*for|former\s*employee/i.test(lower)) {
         fallback = options.find((o) => /^no\b/i.test(o)) || options[0];
       }
-      else {
-        // Safe default: Yes if available, else first option
-        fallback = options.find((o) => /^yes\b/i.test(o)) || options[0];
-      }
+      // Do NOT blindly pick Yes or options[0] for unknown out-of-profile dropdowns/radios;
+      // leave fallback = null so it returns { answer: null, requiresReview: true, status: 'needs_answers' }.
     }
-    // 3. Numbers / Years
-    else if (/number|numeric|spin|year|month/i.test(fieldType) || /how\s*many|years\s*of/i.test(lower)) {
+    // 3. Numbers / Years (only for explicit years-of-experience / how-many questions)
+    else if (/how\s*many|years\s*of/i.test(lower)) {
       fallback = '1';
     }
     // 4. Date
@@ -1091,13 +1098,9 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     else if (/check/i.test(fieldType)) {
       fallback = 'true';
     }
-    // 6. Text / Signature
-    else {
-      if (isSignatureOrFullNameQuestion(label)) {
-        fallback = toTitleCase(profile?.personal?.full_name || [profile?.personal?.first_name, profile?.personal?.last_name].filter(Boolean).join(' ') || profile?.name || 'Applicant');
-      } else {
-        fallback = 'Yes';
-      }
+    // 6. Signature (never blindly synthesize 'Yes' for unknown free-text questions)
+    else if (isSignatureOrFullNameQuestion(label)) {
+      fallback = toTitleCase(profile?.personal?.full_name || [profile?.personal?.first_name, profile?.personal?.last_name].filter(Boolean).join(' ') || profile?.name || 'Applicant');
     }
 
     const t5Hit = finish(fallback, 'tier5_safe_fallback');
