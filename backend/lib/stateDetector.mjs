@@ -762,7 +762,7 @@ export async function isWorkdaySubmissionSuccess(page) {
       }
 
       const bodyText = (document.body?.innerText || '').slice(0, 3500);
-      if (/congratulations/i.test(bodyText) && (submittedRegex1.test(bodyText) || submittedRegex2.test(bodyText))) {
+      if (/congratulations/i.test(bodyText) && (submittedRegex1.test(bodyText) || submittedRegex2.test(bodyText) || (submittedRegex3.test(bodyText) && !/already\s*(?:applied|submitted)/i.test(bodyText)))) {
         return true;
       }
       if (submittedRegex2.test(bodyText)) {

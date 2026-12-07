@@ -1645,18 +1645,28 @@ export async function executeWorkerTask({
     // Step F: Record status to Supabase
     const cleanAwl = String(applywizzId || profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
     if (!completionShotUrl) completionShotUrl = profile?._submissionScreenshotUrl || null;
+    const isStage3Submit = Boolean(isDirectSubmission || effectiveConfirmSubmit);
     let detectedStep = null;
     let onReviewPage = String(profile?._currentStep || '').toLowerCase().includes('review');
-    let isSuccessStatus = (
-      status === 'submitted' ||
-      status === 'already_applied' ||
-      status === 'reached-review' ||
-      status === 'reached_review' ||
-      status === 'ready_for_review' ||
-      (status === 'human-required' && onReviewPage) ||
-      onReviewPage
-    );
+    let isSuccessStatus = isStage3Submit
+      ? (status === 'submitted' || status === 'already_applied')
+      : (
+          status === 'submitted' ||
+          status === 'already_applied' ||
+          status === 'reached-review' ||
+          status === 'reached_review' ||
+          status === 'ready_for_review' ||
+          (status === 'human-required' && onReviewPage) ||
+          onReviewPage
+        );
+    let pageVisibleErrors = [];
     try {
+      if (page && !page.isClosed()) {
+        pageVisibleErrors = await page.locator('[data-automation-id="error"], [data-automation-id="errorBanner"], [role="alert"]')
+          .allInnerTexts()
+          .then((arr) => arr.map((t) => String(t || '').replace(/\s+/g, ' ').trim()).filter((t) => t && t.length > 3).slice(0, 3))
+          .catch(() => []);
+      }
       if (!completionShotUrl) {
         let buf = profile?._submissionScreenshotBuffer || null;
         if (!buf && page && !page.isClosed()) {
@@ -1667,15 +1677,17 @@ export async function executeWorkerTask({
           }
           detectedStep = await detectWorkdayStep(page).catch(() => null);
           onReviewPage = String(detectedStep || profile?._currentStep || '').toLowerCase().includes('review');
-          isSuccessStatus = (
-            status === 'submitted' ||
-            status === 'already_applied' ||
-            status === 'reached-review' ||
-            status === 'reached_review' ||
-            status === 'ready_for_review' ||
-            (status === 'human-required' && onReviewPage) ||
-            onReviewPage
-          );
+          isSuccessStatus = isStage3Submit
+            ? (status === 'submitted' || status === 'already_applied')
+            : (
+                status === 'submitted' ||
+                status === 'already_applied' ||
+                status === 'reached-review' ||
+                status === 'reached_review' ||
+                status === 'ready_for_review' ||
+                (status === 'human-required' && onReviewPage) ||
+                onReviewPage
+              );
           if (status !== 'submitted' && status !== 'reached-review' && status !== 'reached_review') {
             await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
             await page.waitForTimeout(500).catch(() => {});
@@ -1704,7 +1716,7 @@ export async function executeWorkerTask({
             bucket = 'submitted-applications';
             filename = `${compPrefix}_${cleanTaskId}_already_applied.jpg`;
             storagePath = filename;
-          } else if (status === 'reached-review' || status === 'reached_review' || status === 'ready_for_review' || isSuccessStatus || onReviewPage) {
+          } else if (!isStage3Submit && (status === 'reached-review' || status === 'reached_review' || status === 'ready_for_review' || isSuccessStatus || onReviewPage)) {
             // Upload full-page Review & Submit blueprint screenshot to submitted-applications bucket for scanned_jobs
             bucket = 'submitted-applications';
             filename = `${compPrefix}_${cleanTaskId}_review_blueprint.jpg`;
@@ -1742,15 +1754,17 @@ export async function executeWorkerTask({
     }
 
     onReviewPage = String(detectedStep || profile?._currentStep || '').toLowerCase().includes('review');
-    isSuccessStatus = (
-      status === 'submitted' ||
-      status === 'already_applied' ||
-      status === 'reached-review' ||
-      status === 'reached_review' ||
-      status === 'ready_for_review' ||
-      (status === 'human-required' && onReviewPage) ||
-      onReviewPage
-    );
+    isSuccessStatus = isStage3Submit
+      ? (status === 'submitted' || status === 'already_applied')
+      : (
+          status === 'submitted' ||
+          status === 'already_applied' ||
+          status === 'reached-review' ||
+          status === 'reached_review' ||
+          status === 'ready_for_review' ||
+          (status === 'human-required' && onReviewPage) ||
+          onReviewPage
+        );
     const isAuthFailure = status === 'auth-failed' || status === 'mailbox_not_connected' || status === 'zoho_not_connected' || /auth|login|zoho|mailbox/i.test(status || '');
     const stoppedBlock = (status === 'already_applied')
       ? 'Already Applied'
@@ -1765,11 +1779,17 @@ export async function executeWorkerTask({
       return { status: 'stopped', error: 'Stopped by user', stoppedAtStep: stoppedBlock };
     }
 
+    const detailedDiagnostic = pageVisibleErrors.length > 0
+      ? pageVisibleErrors.join(' | ').slice(0, 300)
+      : (profile?._lastFailureReason || null);
+
     let fullFailureReason = null;
     if (status === 'already_applied') {
       fullFailureReason = completionShotUrl ? `[screenshot: ${completionShotUrl}]` : null;
     } else if (!isSuccessStatus) {
-      fullFailureReason = `wizard_did_not_reach_review (stopped at ${stoppedBlock}) [step: ${stoppedBlock}]`;
+      fullFailureReason = detailedDiagnostic
+        ? `${status} at ${stoppedBlock}: ${detailedDiagnostic}`
+        : `wizard_did_not_reach_review (stopped at ${stoppedBlock}) [step: ${stoppedBlock}]`;
       if (completionShotUrl) {
         fullFailureReason += ` [screenshot: ${completionShotUrl}]`;
       }
@@ -2326,6 +2346,8 @@ export async function executeWorkerTask({
     console.log(`   ✅ [${workerId}] Finished task for ${applywizzId} with status: "${status}"`);
     return {
       status,
+      error: !isSuccessStatus ? (detailedDiagnostic || fullFailureReason || status) : undefined,
+      failureReason: !isSuccessStatus ? (detailedDiagnostic || fullFailureReason || status) : undefined,
       cacheHit,
       screenshotUrl: completionShotUrl || profile._submissionScreenshotUrl || null,
       reviewScreenshotUrl: completionShotUrl || profile._submissionScreenshotUrl || null,

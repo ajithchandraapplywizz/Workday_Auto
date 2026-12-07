@@ -66,7 +66,7 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
           const r = el.getBoundingClientRect();
           const elCs = window.getComputedStyle(el);
           const elHasBg = elCs.backgroundColor && elCs.backgroundColor !== 'rgba(0, 0, 0, 0)' && elCs.backgroundColor !== 'transparent';
-          if (elHasBg && r.width >= 220 && r.width <= 960 && r.height >= 140 && r.height <= 960) {
+          if (elHasBg && r.width >= 200 && r.width <= 960 && r.height >= 80 && r.height <= 960) {
             const area = r.width * r.height;
             if (area < bestArea) {
               bestArea = area;
@@ -86,7 +86,7 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
             const cr = child.getBoundingClientRect();
             const cs = window.getComputedStyle(child);
             const hasCardBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
-            if (hasCardBg && cr.width >= 220 && cr.width <= 900 && cr.height >= 140 && cr.height <= 900) {
+            if (hasCardBg && cr.width >= 200 && cr.width <= 900 && cr.height >= 80 && cr.height <= 900) {
               const area = cr.width * cr.height;
               if (area < bestArea) {
                 bestArea = area;
@@ -100,7 +100,7 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
             }
           }
           // Fallback to el rect itself if no inner card background matched
-          if (!bestRect && r.width >= 220 && r.width <= 960 && r.height >= 140 && r.height <= 960) {
+          if (!bestRect && r.width >= 200 && r.width <= 960 && r.height >= 80 && r.height <= 960) {
             bestArea = r.width * r.height;
             bestRect = {
               x: Math.max(0, Math.floor(r.left)),

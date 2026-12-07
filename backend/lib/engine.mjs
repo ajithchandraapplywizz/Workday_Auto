@@ -5136,6 +5136,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     const errorUrl = activeProfile?._canonicalJobUrl || activeProfile?._jobUrl || url;
 
     console.error(`\n❌ [${timestamp}] Fill failed on ${errorUrl}: ${err.message}`);
+    if (activeProfile) activeProfile._lastFailureReason = err.message;
     await recordClientApplication(activeProfile || {}, {
       url: errorUrl,
       status: 'failed',
