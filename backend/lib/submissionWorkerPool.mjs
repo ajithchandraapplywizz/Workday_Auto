@@ -615,15 +615,17 @@ export async function claimNextTask(workerId) {
 
   const now = new Date().toISOString();
 
-  // Strictly respect worker count dynamically from env
+  // Strictly respect worker count dynamically from env across services & replicas
   const envWorkerCount = getDynamicSubmitWorkerCount();
-  const totalServices = Number(process.env.TOTAL_SERVICES) || Number(PIPELINE_CONFIG.totalServices) || 2;
-  const maxClusterSubmitLimit = envWorkerCount * totalServices;
+  const totalServices = Number(process.env.TOTAL_SERVICES) || Number(PIPELINE_CONFIG.totalServices) || 3;
+  const replicaMultiplier = Number(process.env.REPLICA_COUNT) || (process.env.RAILWAY_REPLICA_ID ? 2 : 1);
+  const maxClusterSubmitLimit = envWorkerCount * totalServices * replicaMultiplier;
   const maxConcurrent = Math.max(
     maxClusterSubmitLimit,
     Number(process.env.CLUSTER_CONCURRENCY) || 0,
     Number(process.env.GLOBAL_WORKER_COUNT) || 0,
-    Number(process.env.MAX_CONCURRENT_SUBMISSIONS) || 0
+    Number(process.env.MAX_CONCURRENT_SUBMISSIONS) || 0,
+    6
   );
 
   // Cluster Concurrency Guard: Strictly at most maxConcurrent rows can be 'applying' across all services and replicas
@@ -639,6 +641,7 @@ export async function claimNextTask(workerId) {
       const reaped = await reapExpiredLeases(5).catch(() => []);
       const remainingApplying = rawApplyingCount - (reaped?.length || 0);
       if (remainingApplying >= maxConcurrent) {
+        console.log(`⏳ [${workerId}] [CLUSTER GUARD] ${remainingApplying}/${maxConcurrent} rows currently 'applying'. Standing by until a slot frees.`);
         return null;
       }
     }

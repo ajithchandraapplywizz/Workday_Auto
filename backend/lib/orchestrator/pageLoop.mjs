@@ -167,6 +167,10 @@ function pickNext(fields, filledIds, filledNormLabels, adapter, profile, stepNam
 }
 
 function fieldNeedsFill(field, adapter, profile, stepName) {
+  const rawLbl = String(field?.label || '').replace(/\*+/g, '').trim();
+  if (/^(multiselect input container|prompt selection label|items selected|settings selector button|language selector button)$/i.test(rawLbl)) {
+    return false;
+  }
   if (!adapter.shouldFill(field, profile, stepName)) return false;
   const cur = field.currentValue;
   if (cur == null || String(cur).trim() === '') return true;
