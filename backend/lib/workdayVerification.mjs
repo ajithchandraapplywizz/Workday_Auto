@@ -981,6 +981,20 @@ export async function executeWorkdayForgotPassword(page, {
       } catch (shotErr) {
         console.warn('   ⚠️ [WorkdayBot] Note on password-reset-requested screenshot:', shotErr.message);
       }
+
+      // If still stuck on Forgot Password form (React did not submit on first click), retry click once cleanly
+      if (typeof isWorkdayForgotPasswordPage === 'function' && await isWorkdayForgotPasswordPage(page).catch(() => false)) {
+        const retryBtn = await getResetSubmitButton();
+        if (retryBtn) {
+          await fillClientEmail().catch(() => false);
+          await retryBtn.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(2000).catch(() => {});
+        }
+        if (await isWorkdayForgotPasswordPage(page).catch(() => false)) {
+          botLog('   ⚠️  [WorkdayBot] Forgot Password form did not advance after clicking Reset Password.');
+          return { success: false, reason: 'forgot_password_submit_did_not_advance' };
+        }
+      }
     }
 
     requestTime = Date.now();

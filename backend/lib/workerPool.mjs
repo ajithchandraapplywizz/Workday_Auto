@@ -674,6 +674,7 @@ export async function executeWorkerTask({
     const directSubmit = isDirectSubmission && !isScanTask;
     let status;
     let reviewRecoveryPayload = null;
+    let passwordResetPayload = null;
     let scan = null;
     let completionShotUrl = profile?._submissionScreenshotUrl || null;
     if (Array.isArray(task._forcedRequiredSections) && task._forcedRequiredSections.length > 0) {
@@ -1475,6 +1476,10 @@ export async function executeWorkerTask({
         if (status.screenshotUrl) completionShotUrl = status.screenshotUrl;
         if (status.status === 'review_validation_error') {
           reviewRecoveryPayload = status;
+        }
+        if (status.passwordResetPending || status.reason === 'password_reset_pending') {
+          passwordResetPayload = status;
+          profile._currentStep = 'Authentication';
         }
         status = status.status || 'unknown';
       }
@@ -2346,6 +2351,11 @@ export async function executeWorkerTask({
     console.log(`   ✅ [${workerId}] Finished task for ${applywizzId} with status: "${status}"`);
     return {
       status,
+      ...(passwordResetPayload ? {
+        passwordResetPending: true,
+        reason: 'password_reset_pending',
+        requestedAt: passwordResetPayload.requestedAt,
+      } : {}),
       error: !isSuccessStatus ? (detailedDiagnostic || fullFailureReason || status) : undefined,
       failureReason: !isSuccessStatus ? (detailedDiagnostic || fullFailureReason || status) : undefined,
       cacheHit,

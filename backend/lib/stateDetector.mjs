@@ -712,7 +712,19 @@ export async function isWorkdaySubmissionSuccess(page) {
       };
 
       const href = window.location.href || '';
-      if (/\/userHome\b|\/login\b|\/signin\b/i.test(href)) {
+      if (/\/userHome\b|\/login\b|\/signin\b|\/forgotPassword\b|\/resetPassword\b/i.test(href)) {
+        return false;
+      }
+
+      // Hard guard: NEVER report submission success while on a Forgot Password / Reset Password screen
+      const isForgotPasswordVisible = Boolean(
+        Array.from(document.querySelectorAll('h1, h2, h3, [data-automation-id="pageHeader"], legend, button[data-automation-id="resetPasswordButton"], button')).some((el) => {
+          if (!isVisible(el)) return false;
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          return t === 'forgot password' || t === 'reset password' || el.getAttribute('data-automation-id') === 'resetPasswordButton';
+        })
+      ) || /you will receive an email with instructions to reset your password/i.test(document.body?.innerText || '');
+      if (isForgotPasswordVisible) {
         return false;
       }
 
