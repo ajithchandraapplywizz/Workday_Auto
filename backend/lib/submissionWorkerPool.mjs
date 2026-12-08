@@ -67,37 +67,48 @@ export const SUBMISSION_WORKER_IDS = (PIPELINE_CONFIG.submitWorkerIds && PIPELIN
   ? PIPELINE_CONFIG.submitWorkerIds
   : Array.from({ length: envWorkerCount }, (_, i) => `submitting_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`);
 
+let cachedInstanceWorkerIds = null;
+
 /**
  * Dynamically resolves the active worker slots for this container instance.
- * Strictly respects WORKER_COUNT from env.
+ * Memoized per process so a container never flip-flops worker IDs between poll cycles.
  */
 export async function resolveInstanceSubmissionWorkerIds() {
+  if (cachedInstanceWorkerIds && cachedInstanceWorkerIds.length > 0) {
+    return cachedInstanceWorkerIds;
+  }
   if (process.env.SUBMISSION_WORKER_IDS) {
-    return process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    return cachedInstanceWorkerIds;
   }
   if (process.env.SUBMIT_WORKER_IDS) {
-    return process.env.SUBMIT_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMIT_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    return cachedInstanceWorkerIds;
   }
 
   const workerCount = getDynamicSubmitWorkerCount();
   const baseOffset = Number(process.env.WORKER_OFFSET);
   if (!Number.isNaN(baseOffset) && process.env.WORKER_OFFSET !== undefined) {
-    return Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + baseOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + baseOffset}`);
+    return cachedInstanceWorkerIds;
   }
 
   // Automatic deduction from Railway Service Name: Submitting_2 -> offset workerCount (e.g. 2 -> W3, W4)
   const serviceName = process.env.RAILWAY_SERVICE_NAME || process.env.SERVICE_NAME || '';
   if (/2\b|_2\b|-2\b/i.test(serviceName)) {
-    return Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + workerCount}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + workerCount}`);
+    return cachedInstanceWorkerIds;
   }
   if (/1\b|_1\b|-1\b/i.test(serviceName)) {
-    return Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1}`);
+    return cachedInstanceWorkerIds;
   }
 
   const replicaIndex = Number(process.env.RAILWAY_REPLICA_INDEX ?? process.env.REPLICA_INDEX);
   const effectiveOffset = !Number.isNaN(replicaIndex) ? replicaIndex * workerCount : 0;
   if (!Number.isNaN(replicaIndex)) {
-    return Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + effectiveOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + effectiveOffset}`);
+    return cachedInstanceWorkerIds;
   }
 
   // Multi-replica Railway automatic allocation of size workerCount across max cluster workers (2 services * 2 workers = 4 total):
@@ -131,12 +142,14 @@ export async function resolveInstanceSubmissionWorkerIds() {
 
     for (const group of candidateGroups) {
       if (!group.some((id) => activeSet.has(id))) {
-        return group;
+        cachedInstanceWorkerIds = group;
+        return cachedInstanceWorkerIds;
       }
     }
   } catch { }
 
-  return candidateGroups[0] || SUBMISSION_WORKER_IDS;
+  cachedInstanceWorkerIds = candidateGroups[0] || SUBMISSION_WORKER_IDS;
+  return cachedInstanceWorkerIds;
 }
 
 
@@ -621,8 +634,8 @@ export async function claimNextTask(workerId) {
       .eq('status', 'applying');
 
     if (typeof rawApplyingCount === 'number' && rawApplyingCount >= maxConcurrent) {
-      // Proactively reap any stale / expired leases right now (>10m cutoff)
-      const reaped = await reapExpiredLeases(10).catch(() => []);
+      // Proactively reap any stale / expired leases right now (>5m cutoff; healthy workers heartbeat every 30s)
+      const reaped = await reapExpiredLeases(5).catch(() => []);
       const remainingApplying = rawApplyingCount - (reaped?.length || 0);
       if (remainingApplying >= maxConcurrent) {
         return null;
@@ -1208,23 +1221,19 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
           totalTasks: 1,
 
           options: {
-
             headless: Boolean(headless),
-
             confirmSubmit: true,
-
             dryRun: false,
-
             taskId: task.id,
-
             isDirectSubmission: true,
-
             currentAttempt,
-
             maxAttempts: 3,
-
             isFinalAttempt,
-
+            onLog: (step, msg) => {
+              if (/Step \d|Submit|Auth|Error|Blocked|Review/i.test(String(msg || ''))) {
+                console.log(`   [${workerId}] [${task.applywizz_id}] ${msg}`);
+              }
+            },
           },
 
         });
