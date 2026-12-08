@@ -680,6 +680,9 @@ export async function executeWorkerTask({
     if (Array.isArray(task._forcedRequiredSections) && task._forcedRequiredSections.length > 0) {
       profile._forcedRequiredSections = new Set(task._forcedRequiredSections);
     }
+    if (task._workRecoveryCompanyRoleOnly) {
+      profile._workRecoveryCompanyRoleOnly = true;
+    }
     if (Array.isArray(task._reviewValidationErrors) && task._reviewValidationErrors.length > 0) {
       profile._reviewValidationErrors = task._reviewValidationErrors;
     }
@@ -1485,51 +1488,80 @@ export async function executeWorkerTask({
       }
     }
 
-    // Automatic Close & Reopen Recovery when Workday Review Submit rejects an optional-looking field (e.g. "Enter your work experience.")
+    // Stage 3 Review Validation Error handling:
+    // - On Attempt 1: Do NOT force-fill in-place. Capture failure screenshot, record genuine error + [recovery_sections: ...] so Attempt 2 performs targeted recovery.
+    // - On Attempt 2+: Attempt targeted recovery, and if it still fails, capture failure screenshot.
     if (status === 'review_validation_error' && !isScanTask && (directSubmit || effectiveConfirmSubmit)) {
       const reviewErrors = reviewRecoveryPayload?.reviewErrors || [];
       const forcedList = (Array.isArray(reviewRecoveryPayload?.forcedSections) && reviewRecoveryPayload.forcedSections.length > 0)
         ? reviewRecoveryPayload.forcedSections
         : ['work'];
-      console.log(`   🔄 [${workerId}] [REVIEW RECOVERY] Closing application & remembering error field(s): [${forcedList.join(', ')}] (errors: ${JSON.stringify(reviewErrors)}). Re-opening fresh form...`);
-      appLog(10, `Review Submit raised error (${reviewErrors.join('; ') || forcedList.join(', ')}). Keeping browser open and recovering required field(s) in-place...`);
+      const genuineErrText = reviewErrors.join('; ') || 'Review page validation error';
+      const recoveryTag = `[recovery_sections: ${forcedList.join(',')}]`;
 
-      profile._forcedRequiredSections = new Set(forcedList);
-      profile._reviewValidationErrors = reviewErrors;
-      task._forcedRequiredSections = [...forcedList];
-      task._reviewValidationErrors = [...reviewErrors];
-
-      // Keep the existing browser/context/page open (never close mid-submission) and re-run form recovery in-place
-      await page.waitForTimeout(800).catch(() => {});
-
-      const recoveryPlan = {
-        company: company || profile._company || 'Workday',
-        role: roleTitle || profile._roleTitle || 'Workday Application',
-        url: jobUrl,
-        answers: profile._resolvedAnswersMap ? Object.fromEntries(profile._resolvedAnswersMap.entries()) : {},
-      };
-
-      status = await fillForm(jobUrl, recoveryPlan, {
-        browser,
-        context,
-        page,
-        profile,
-        workdayEmail,
-        workdayPassword,
-        mode: 'signin',
-        confirmSubmit: true,
-        dryRun: false,
-        isBatch: true,
-        isScanOnly: false,
-        isClusterBlueprint: false,
-      });
-
-      if (status && typeof status === 'object') {
-        if (status.screenshotUrl) completionShotUrl = status.screenshotUrl;
-        status = status.status || 'unknown';
+      if (!completionShotUrl && page && !page.isClosed()) {
+        try {
+          const buf = await page.screenshot({ type: 'png', fullPage: true, timeout: 8000 })
+            .catch(() => page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null));
+          if (buf) {
+            const cleanAwl = String(applywizzId || '').replace(/["'\\]/g, '').trim().toUpperCase();
+            const cleanTaskId = String(taskId || task.id || Date.now()).replace(/["'\\]/g, '').trim();
+            const shotPath = `${cleanAwl}_${cleanTaskId}_attempt${attemptNum || 1}_failed_${Date.now()}.png`;
+            const uploadedUrl = await uploadStorageScreenshot('failed-applications', shotPath, buf, 'image/png').catch(() => null);
+            if (uploadedUrl) completionShotUrl = uploadedUrl;
+          }
+        } catch {}
       }
-      if (status === 'review_validation_error') {
+
+      if (attemptNum <= 1) {
+        console.log(`   🚨 [${workerId}] [ATTEMPT 1 REVIEW ERROR] Recording genuine error & section(s) [${forcedList.join(', ')}] for Attempt 2 recovery: ${genuineErrText}`);
+        appLog(10, `Attempt 1 Review Submit raised error (${genuineErrText}). Recorded ${recoveryTag} for Attempt 2 targeted recovery.`);
+        fullFailureReason = `${genuineErrText} ${recoveryTag}`;
+        stoppedBlock = 'Review & Submit';
         status = 'failed';
+      } else {
+        console.log(`   🔄 [${workerId}] [REVIEW RECOVERY] Attempt ${attemptNum} re-opening form for error field(s): [${forcedList.join(', ')}] (errors: ${JSON.stringify(reviewErrors)})`);
+        appLog(10, `Review Submit raised error (${genuineErrText}). Keeping browser open and recovering required field(s) in-place...`);
+
+        profile._forcedRequiredSections = new Set(forcedList);
+        if (forcedList.includes('work')) profile._workRecoveryCompanyRoleOnly = true;
+        profile._reviewValidationErrors = reviewErrors;
+        task._forcedRequiredSections = [...forcedList];
+        task._reviewValidationErrors = [...reviewErrors];
+
+        await page.waitForTimeout(800).catch(() => {});
+
+        const recoveryPlan = {
+          company: company || profile._company || 'Workday',
+          role: roleTitle || profile._roleTitle || 'Workday Application',
+          url: jobUrl,
+          answers: profile._resolvedAnswersMap ? Object.fromEntries(profile._resolvedAnswersMap.entries()) : {},
+        };
+
+        status = await fillForm(jobUrl, recoveryPlan, {
+          browser,
+          context,
+          page,
+          profile,
+          workdayEmail,
+          workdayPassword,
+          mode: 'signin',
+          confirmSubmit: true,
+          dryRun: false,
+          isBatch: true,
+          isScanOnly: false,
+          isClusterBlueprint: false,
+        });
+
+        if (status && typeof status === 'object') {
+          if (status.screenshotUrl) completionShotUrl = status.screenshotUrl;
+          status = status.status || 'unknown';
+        }
+        if (status === 'review_validation_error') {
+          fullFailureReason = `${genuineErrText} ${recoveryTag}`;
+          stoppedBlock = 'Review & Submit';
+          status = 'failed';
+        }
       }
     }
 
@@ -2380,11 +2412,14 @@ export async function executeWorkerTask({
       scrapedQuestions: finalScrapedQuestions,
     };
   } catch (err) {
-    const isUserExplicitStop = Boolean(
+    const isStopFlagActive = Boolean(
       isGlobalStopRequested() ||
       ((options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? isSubmitStopRequested() : isScanStopRequested()) ||
-      getWorkerPoolStop(workerId) ||
-      /Target page, context or browser has been closed|browser has been closed|Target closed|aborted: global stop requested|stopped by user|stop requested/i.test(err?.message || '')
+      getWorkerPoolStop(workerId)
+    );
+    const isUserExplicitStop = Boolean(
+      isStopFlagActive ||
+      /aborted:\s*global stop requested|stopped by user|stop requested/i.test(err?.message || '')
     );
 
     if (isUserExplicitStop) {
@@ -2393,7 +2428,7 @@ export async function executeWorkerTask({
     }
 
     console.error(`   ❌ [${workerId}] Error executing task: ${err.message}`);
-    if (/target crashed|pthread_create|eagain/i.test(String(err?.message || ''))) {
+    if (/target crashed|target page, context or browser has been closed|browser has been closed|target closed|pthread_create|eagain/i.test(String(err?.message || ''))) {
       try {
         const { triggerScannerCrashFallback } = await import('./browserLifecycle.mjs');
         triggerScannerCrashFallback(err.message);

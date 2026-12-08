@@ -1167,8 +1167,21 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-        const resetMatch = String(task.error_message || '').match(/\[password_reset_requested:(\d+)\]/);
+        const prevErrMsg = String(task.error_message || '');
+        const resetMatch = prevErrMsg.match(/\[password_reset_requested:(\d+)\]/);
         const passwordResetRequestedAt = resetMatch ? parseInt(resetMatch[1], 10) : null;
+
+        // Parse Attempt 1 recovery sections ONLY on Attempt 2+ (strictly never on Attempt 1)
+        let recoverySections = [];
+        if (currentAttempt >= 2) {
+          const recMatch = prevErrMsg.match(/\[recovery_sections:\s*([^\]]+)\]/i);
+          if (recMatch && recMatch[1]) {
+            recoverySections = recMatch[1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+          } else if (/enter your work experience|work\s*experience/i.test(prevErrMsg)) {
+            recoverySections = ['work'];
+          }
+        }
+        const workRecoveryCompanyRoleOnly = currentAttempt >= 2 && recoverySections.includes('work');
 
         const { executeWorkerTask } = await import('./workerPool.mjs');
 
@@ -1209,6 +1222,10 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
             passwordResetRequestedAt,
 
             isFinalAttempt,
+
+            _forcedRequiredSections: recoverySections,
+
+            _workRecoveryCompanyRoleOnly: workRecoveryCompanyRoleOnly,
 
           },
 

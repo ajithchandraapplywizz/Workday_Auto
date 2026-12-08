@@ -608,9 +608,13 @@ export async function abortScanBrowsers() {
       browserRoles.delete(browser);
     }
   }
-  await Promise.allSettled(closePromises);
+  // Race against 2s timeout so hung Playwright sockets never stall a user stop signal
+  await Promise.race([Promise.allSettled(closePromises), new Promise((r) => setTimeout(r, 2000))]);
   console.log(`✅ [LIFECYCLE] Scanning browser instances closed.`);
-  if (activeBrowsers.size === 0) deepCleanWhenZeroActiveInstances({ force: true });
+  if (activeBrowsers.size === 0) {
+    cleanupOrphanChromeProcesses();
+    deepCleanWhenZeroActiveInstances({ force: true });
+  }
 }
 
 /**

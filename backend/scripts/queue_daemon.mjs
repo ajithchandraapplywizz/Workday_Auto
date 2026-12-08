@@ -1346,6 +1346,11 @@ export async function runScanAndResolveParallel({ force = false } = {}) {
         continue;
       }
 
+      if (isGlobalStopRequested() || isScanStopRequested() || scanStopRequested) {
+        console.log(`🛑 [DAEMON] Scan stop requested before cycle start — exiting scan loop cleanly.`);
+        break;
+      }
+
       await syncBotControlState({
         mode: currentMode,
         stage: currentMode === 'parallel' ? 'parallel' : currentStage,
@@ -2844,10 +2849,16 @@ export async function initOnStartup() {
         bc?.last_action_requested === 'stop_pipeline'
       );
 
+      const bcUpdatedAtMs = bc?.updated_at ? Date.parse(bc.updated_at) : 0;
+      const bcStopAgeMs = Number.isFinite(bcUpdatedAtMs) && bcUpdatedAtMs > 0 ? (Date.now() - bcUpdatedAtMs) : 999999;
+
       if (isGlobalStop) {
-        if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running' || activeSubmittingWorkers.size > 0 || isScanLoopExecuting || isSubmitLoopExecuting) {
+        if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running' || activeSubmittingWorkers.size > 0 || isScanLoopExecuting || isSubmitLoopExecuting || !isGlobalStopRequested()) {
           console.log(`\n🛑 [SWITCH] Global / Universal STOP switch detected in bot_control! Stopping all workers and active browsers instantly...`);
           await stopAutonomousPool();
+        }
+        // Keep stop flags latched for 8s so all multi-replica containers observe the stop signal before clearing
+        if (bcStopAgeMs > 8000 && (bc?.stop_requested === true || bc?.universal_stop_requested === true || bc?.last_action_requested)) {
           if (scanCtrl?.stop_requested) await updateWorkerControl('scan', { stop_requested: false }).catch(() => { });
           if (submitCtrl?.stop_requested) await updateWorkerControl('submit', { stop_requested: false }).catch(() => { });
           await syncBotControlState({
@@ -2867,13 +2878,6 @@ export async function initOnStartup() {
             stop_requested: false,
             last_action_requested: null,
             current_action: 'Idle (Stopped by user)',
-          }).catch(() => { });
-        } else if (bc?.stop_requested === true || bc?.universal_stop_requested === true) {
-          // Clear latched global stop flags once idle so subsequent triggers are never blocked
-          await syncBotControlState({
-            stop_requested: false,
-            universal_stop_requested: false,
-            last_action_requested: null,
           }).catch(() => { });
         }
         nextDelay = 500;
@@ -2917,9 +2921,11 @@ export async function initOnStartup() {
         );
 
         if (isScanExplicitStop || (isScanTurnOff && (Date.now() - lastDirectScanWebhookAt > 3000))) {
-          if (scanStatus === 'running' || isScanLoopExecuting) {
+          if (scanStatus === 'running' || isScanLoopExecuting || (isScanExplicitStop && !isScanStopRequested())) {
             console.log(`\n🛑 [SWITCH (SCANNER)] Turn OFF detected in bot_control! Halting scanner workers & closing browsers instantly...`);
             await stopScanPool();
+          }
+          if (isScanExplicitStop && bcStopAgeMs > 8000) {
             if (scanCtrl?.stop_requested) await updateWorkerControl('scan', { stop_requested: false }).catch(() => { });
             await syncBotControlState({
               scan_status: 'off',
