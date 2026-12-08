@@ -34,7 +34,7 @@ import { executeWorkerTask } from './workerPool.mjs';
 import { httpsJsonWithRetry } from './httpClient.mjs';
 import { updateWorkerStatus } from './supabaseClient.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
-import { isGlobalStopRequested, setGlobalStop, isScanStopRequested } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, setGlobalStop, isScanStopRequested, withReplicaSuffix } from './browserLifecycle.mjs';
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
 
@@ -1720,7 +1720,7 @@ export async function runClusterBatchRunner({
 
   if (freshClustersPreCheck.length === 0 && retryClustersPreCheck.length === 0) {
     console.log(`ℹ️ [CLUSTER] 0 pending unscanned links in batch_job_queue. Scanning workers remaining idle.`);
-    const activeScanIds = PIPELINE_CONFIG.scanWorkerIds || Array.from({ length: Number(workers) || 2 }, (_, i) => `scanning_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`);
+    const activeScanIds = (PIPELINE_CONFIG.scanWorkerIds || Array.from({ length: Number(workers) || 2 }, (_, i) => `scanning_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`)).map((id) => withReplicaSuffix(id));
     for (const workerId of activeScanIds) {
       const workerNum = String(workerId).replace(/\D+/g, '') || '1';
       await updateWorkerStatus(workerId, {
@@ -1770,7 +1770,7 @@ export async function runClusterBatchRunner({
     let clusterIndex = 0;
 
     async function workerLoop(slot) {
-      const workerId = PIPELINE_CONFIG.scanWorkerIds?.[slot - 1] || `scanning_worker_${slot + (Number(process.env.WORKER_OFFSET) || 0)}`;
+      const workerId = withReplicaSuffix(PIPELINE_CONFIG.scanWorkerIds?.[slot - 1] || `scanning_worker_${slot + (Number(process.env.WORKER_OFFSET) || 0)}`);
       while (clusterIndex < clusters.length) {
         if (await isClusterStopRequested()) {
           console.log(`🛑 [Worker ${slot}] Stop flag active! Halting cluster loop.`);
@@ -2016,7 +2016,7 @@ export async function runClusterBatchRunner({
   // If no clusters ran at all across both phases
   if (clusterResults.length === 0) {
     console.log(`ℹ️ [CLUSTER] 0 active tasks were processed in batch_job_queue. Workers remaining idle.`);
-    const activeScanIds = PIPELINE_CONFIG.scanWorkerIds || Array.from({ length: Number(workers) || 2 }, (_, i) => `scanning_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`);
+    const activeScanIds = (PIPELINE_CONFIG.scanWorkerIds || Array.from({ length: Number(workers) || 2 }, (_, i) => `scanning_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`)).map((id) => withReplicaSuffix(id));
     for (const workerId of activeScanIds) {
       const workerNum = String(workerId).replace(/\D+/g, '') || '1';
       await updateWorkerStatus(workerId, {

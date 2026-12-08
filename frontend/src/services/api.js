@@ -3036,10 +3036,7 @@ export async function stopAutonomousBot() {
       console.warn('Note on updating bot_control stop state:', bcErr?.message);
     }
 
-    // 4. Mark scanning & resolving worker rows strictly to idle in Supabase worker_status
-    const { scan } = getEnvWorkerCounts();
-    const scanningWorkerIds = Array.from({ length: scan }, (_, i) => `scanning_worker_${i + 1}`);
-    const resolvingWorkerIds = ['resolving_worker_1', 'resolving_worker_2', 'resolving_worker_3', 'resolving_worker_4'];
+    // 4. Mark scanning & resolving worker rows strictly to idle in Supabase worker_status (supports replica-suffixed worker IDs)
     await supabase
       .from('worker_status')
       .update({
@@ -3048,7 +3045,7 @@ export async function stopAutonomousBot() {
         stage: 'idle',
         updated_at: now,
       })
-      .in('worker_id', [...scanningWorkerIds, ...resolvingWorkerIds]);
+      .or('worker_id.ilike.scanning_worker_%,worker_id.ilike.resolving_worker_%');
 
     // 5. Roll back any actively processing tasks back to pending on stop
     try {
@@ -3207,9 +3204,7 @@ export async function stopSubmissionStage() {
     console.warn('Supabase stop error:', err);
   }
 
-  // Set submitting workers strictly to idle in worker_status dynamically
-  const { submit: submitCount } = getEnvWorkerCounts();
-  const submittingWorkerIds = Array.from({ length: submitCount }, (_, i) => `submitting_worker_${i + 1}`);
+  // Set submitting workers strictly to idle in worker_status dynamically (supports replica-suffixed worker IDs)
   try {
     await supabase
       .from('worker_status')
@@ -3219,7 +3214,7 @@ export async function stopSubmissionStage() {
         stage: 'idle',
         updated_at: now,
       })
-      .in('worker_id', submittingWorkerIds);
+      .ilike('worker_id', 'submitting_worker_%');
   } catch (wErr) {
     console.warn('Note on resetting submitting workers:', wErr?.message);
   }

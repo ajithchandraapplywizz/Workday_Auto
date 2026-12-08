@@ -2,8 +2,8 @@ title: Workday Auto Master Question & Answer Reference Bank
 description: Consolidated, deduplicated form questions, types, and sample
   answers captured by Blueprint Workers
 version: 1.0.0
-last_updated: 2026-12-07T16:54:15.326Z
-total_unique_questions: 541
+last_updated: 2026-12-08T20:39:18.050Z
+total_unique_questions: 542
 questions:
   are you legally authorized to work in the united states:
     question: Are you legally authorized to work in the United States?
@@ -7898,3 +7898,15 @@ questions:
     first_seen_role: Application
     mock_client_id: AWL-34779
     created_at: 2026-12-07T16:54:15.326Z
+  please account for all periods of unemployment longer than 3 months:
+    question: "Please account for all periods of unemployment longer than 3 months:"
+    field_type: text
+    step: 2
+    options: []
+    sample_answer: NA
+    source: manual
+    tenant: global
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-TEST-NA
+    created_at: 2026-12-08T20:39:18.050Z

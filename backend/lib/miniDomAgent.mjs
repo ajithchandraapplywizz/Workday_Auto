@@ -807,7 +807,10 @@ ${evidence}`;
       }
     }
     if (field.controlType === 'text' || field.controlType === 'textarea') {
-      return { answer: 'N/A', source: 'tier5_worst_case_na', confidence: 0.7 };
+      if (/\b(?:type|enter|write)\s+["']?none["']?/i.test(label)) {
+        return { answer: 'None', source: 'tier5_worst_case_none', confidence: 0.75 };
+      }
+      return { answer: 'NA', source: 'tier5_worst_case_na', confidence: 0.75 };
     }
   }
 

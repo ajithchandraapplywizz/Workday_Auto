@@ -4,6 +4,25 @@ import { EventEmitter } from 'node:events';
 export const browserLifecycleEvents = new EventEmitter();
 browserLifecycleEvents.setMaxListeners(0);
 
+/**
+ * Returns a short, deterministic per-container replica suffix when running on
+ * multi-replica Railway (RAILWAY_REPLICA_ID), preventing worker_id collisions.
+ * Returns '' in single-instance / local environments.
+ */
+export function getReplicaSuffix(replicaId = process.env.RAILWAY_REPLICA_ID || process.env.REPLICA_ID || '') {
+  const clean = String(replicaId || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (!clean) return '';
+  return `_r${clean.slice(0, 6)}`;
+}
+
+export function withReplicaSuffix(workerId, replicaId) {
+  const base = String(workerId || '').trim();
+  if (!base) return base;
+  const suffix = getReplicaSuffix(replicaId);
+  if (!suffix || base.endsWith(suffix)) return base;
+  return `${base}${suffix}`;
+}
+
 const activeSlotWaiters = new Set();
 
 /**

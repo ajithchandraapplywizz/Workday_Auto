@@ -21,7 +21,7 @@ import { canExecuteWorkers } from '../config/envConfig.mjs';
 
 import { createClient } from '@supabase/supabase-js';
 
-import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested } from './browserLifecycle.mjs';
+import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested, withReplicaSuffix } from './browserLifecycle.mjs';
 
 
 
@@ -63,9 +63,10 @@ function getDynamicSubmitWorkerCount() {
 
 const envWorkerCount = getDynamicSubmitWorkerCount();
 
-export const SUBMISSION_WORKER_IDS = (PIPELINE_CONFIG.submitWorkerIds && PIPELINE_CONFIG.submitWorkerIds.length > 0)
+export const SUBMISSION_WORKER_IDS = ((PIPELINE_CONFIG.submitWorkerIds && PIPELINE_CONFIG.submitWorkerIds.length > 0)
   ? PIPELINE_CONFIG.submitWorkerIds
-  : Array.from({ length: envWorkerCount }, (_, i) => `submitting_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`);
+  : Array.from({ length: envWorkerCount }, (_, i) => `submitting_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`)
+).map((id) => withReplicaSuffix(id));
 
 let cachedInstanceWorkerIds = null;
 
@@ -78,36 +79,36 @@ export async function resolveInstanceSubmissionWorkerIds() {
     return cachedInstanceWorkerIds;
   }
   if (process.env.SUBMISSION_WORKER_IDS) {
-    cachedInstanceWorkerIds = process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => withReplicaSuffix(s.trim())).filter(Boolean);
     return cachedInstanceWorkerIds;
   }
   if (process.env.SUBMIT_WORKER_IDS) {
-    cachedInstanceWorkerIds = process.env.SUBMIT_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMIT_WORKER_IDS.split(',').map((s) => withReplicaSuffix(s.trim())).filter(Boolean);
     return cachedInstanceWorkerIds;
   }
 
   const workerCount = getDynamicSubmitWorkerCount();
   const baseOffset = Number(process.env.WORKER_OFFSET);
   if (!Number.isNaN(baseOffset) && process.env.WORKER_OFFSET !== undefined) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + baseOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + baseOffset}`));
     return cachedInstanceWorkerIds;
   }
 
   // Automatic deduction from Railway Service Name: Submitting_2 -> offset workerCount (e.g. 2 -> W3, W4)
   const serviceName = process.env.RAILWAY_SERVICE_NAME || process.env.SERVICE_NAME || '';
   if (/2\b|_2\b|-2\b/i.test(serviceName)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + workerCount}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + workerCount}`));
     return cachedInstanceWorkerIds;
   }
   if (/1\b|_1\b|-1\b/i.test(serviceName)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1}`));
     return cachedInstanceWorkerIds;
   }
 
   const replicaIndex = Number(process.env.RAILWAY_REPLICA_INDEX ?? process.env.REPLICA_INDEX);
   const effectiveOffset = !Number.isNaN(replicaIndex) ? replicaIndex * workerCount : 0;
   if (!Number.isNaN(replicaIndex)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + effectiveOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + effectiveOffset}`));
     return cachedInstanceWorkerIds;
   }
 

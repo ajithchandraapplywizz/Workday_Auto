@@ -320,7 +320,7 @@ export function acceptClientValue(label, value, { options = [], fieldType = '', 
   if (/^city$|^address--city$|\bcity\b/i.test(normLabel) && !/citizenship|capacity/i.test(normLabel)) {
     if (!isValidCityName(text)) return null;
   }
-  if (/^state$|^address--countryregion$|\bstate\b/i.test(normLabel) && !/statement|status/i.test(normLabel)) {
+  if (/^(?:state|address--countryregion|state\s*\/?\s*province|mailing\s*state|residential\s*state)$/i.test(normLabel)) {
     if (!isValidStateName(text)) return null;
   }
   return sanitizeExperienceAnswer(label, text, profile, { options, fieldType }) || text;
@@ -836,7 +836,12 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
   // ─── Safe Legal & Compliance Fallbacks (when not answered in Tier 0-5) ─────────
   const sensitive = lookupSensitiveSafeAnswer(label);
   if (sensitive) {
-    const hit = finish(sensitive, 'sensitive_safe');
+    const adjustedSensitive = (
+      options.length === 0 &&
+      /text|textarea|input|string/i.test(fieldType) &&
+      /\b(?:type|enter|write)\s+["']?none["']?/i.test(label)
+    ) ? 'None' : sensitive;
+    const hit = finish(adjustedSensitive, 'sensitive_safe');
     if (hit) {
       trace({
         stage: 'sensitive_safe',
@@ -852,8 +857,9 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     }
   }
 
-  // Only mandatory/required questions proceed to LLM unless forceLlm is set
-  if (!required && opts.forceLlm !== true && !domainQuestion && !availabilityTiming) {
+  // Only mandatory/required questions proceed to LLM unless forceLlm or scan mode is set
+  const isScanPlaceholderMode = Boolean(opts.isScanOnly || profile?._isScanOnly || opts.dryRun);
+  if (!required && !isScanPlaceholderMode && opts.forceLlm !== true && !domainQuestion && !availabilityTiming) {
     return null;
   }
 
@@ -990,7 +996,7 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
 
   // Rule A (Scanning fills anything and records everything):
   if (opts.isScanOnly || profile?._isScanOnly || opts.dryRun) {
-    let placeholder = 'N/A';
+    let placeholder = 'NA';
     if (/number|numeric|spin/i.test(fieldType)) {
       placeholder = '1';
     } else if (/date/i.test(fieldType)) {
@@ -998,7 +1004,13 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     } else if (/check/i.test(fieldType)) {
       placeholder = 'true';
     } else if (options.length > 0) {
-      placeholder = options.find((o) => /^yes\b/i.test(o)) || options[0];
+      if (/\b(licensed|license|certification|registered\s+nurse|insurance\s+agent)\b/i.test(label)) {
+        placeholder = options.find((o) => /^(no|none|n\/?a|not\s*applicable)\b/i.test(o)) || options.find((o) => /^other\b/i.test(o)) || options[0];
+      } else {
+        placeholder = options.find((o) => /^yes\b/i.test(o)) || options[0];
+      }
+    } else if (/\b(?:type|enter|write)\s+["']?none["']?/i.test(label)) {
+      placeholder = 'None';
     } else {
       const pFact = profileFactForLabel(label, profile);
       if (pFact) placeholder = String(pFact);
@@ -1035,10 +1047,12 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     // STRICT DATA ISOLATION GUARD: Candidate personal identity, contact, work experience,
     // and education facts MUST NEVER be answered by generic fallbacks or synthesized as 'Yes'.
     // Missing candidate profile facts must return null so they remain flagged for human review.
+    const isFreeTextControl = !options.length && (!fieldType || /text|textarea|input|string/i.test(fieldType));
     const isPersonalOrExp = isPersonalIdentityQuestion(label)
       || /company|job\s*title|employer|school|university|degree|major|field\s*of\s*study|gpa|graduation\s*year|from\s*date|to\s*date|currently\s*work/i.test(label)
       || /gender|sex|veteran|disability|date\s*of\s*birth|\bdob\b/i.test(label)
-      || /\b(license|certificate|certification|permit|credential|clearance|registration|badge|npi|faa|cpa|dea|rn|lpn|cdl|bar|ssn|passport|driver)\b/i.test(label);
+      || /\b(ssn|passport|driver)\b/i.test(label)
+      || (!isFreeTextControl && /\b(license|certificate|certification|permit|credential|clearance|registration|badge|npi|faa|cpa|dea|rn|lpn|cdl|bar)\b/i.test(label));
     if (isPersonalOrExp) {
       logResolution(`    🛑 [Candidate Fact Missing] "${label}" cannot be synthesized with fallback. Returning null.`);
       return null;
@@ -1101,6 +1115,14 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
     // 6. Signature (never blindly synthesize 'Yes' for unknown free-text questions)
     else if (isSignatureOrFullNameQuestion(label)) {
       fallback = toTitleCase(profile?.personal?.full_name || [profile?.personal?.first_name, profile?.personal?.last_name].filter(Boolean).join(' ') || profile?.name || 'Applicant');
+    }
+    // 7. Out-of-bounds free-text / textarea fallback -> 'None' (if explicitly requested) or strictly 'NA'
+    else if (options.length === 0 && (!fieldType || /text|textarea|input|string/i.test(fieldType))) {
+      if (/\b(?:type|enter|write)\s+["']?none["']?/i.test(label)) {
+        fallback = 'None';
+      } else {
+        fallback = 'NA';
+      }
     }
 
     const t5Hit = finish(fallback, 'tier5_safe_fallback');
