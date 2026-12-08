@@ -3024,8 +3024,7 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
     console.log('🚀 Clicking final "Submit" button...');
     profile?._onLog?.(5, 'Step 5: CA submission triggered! Bot clicking final "Submit" button on Workday...');
     await clickSubmitButton(page, { allowSubmit: true });
-    await waitForDomSettled(page);
-    try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+    await page.waitForTimeout(800).catch(() => {});
   }
 
   // Dynamic wait up to 25 seconds for Workday confirmation screen or URL redirect
@@ -3043,8 +3042,8 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
       const href = window.location.href || '';
       const title = document.title || '';
 
-      // Hard guard: /userHome or any visible Login/Auth/Create Account screen is NEVER a confirmation of submission!
-      if (/\/userHome\b|\/login\b|\/signin\b/i.test(href)) {
+      // Hard guard: /userHome or /login or /signin or Forgot Password is NEVER a confirmation of submission!
+      if (/\/userHome\b|\/login\b|\/signin\b|\/forgotPassword\b|\/resetPassword\b/i.test(href)) {
         return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
       }
 
@@ -3053,15 +3052,6 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
         const s = window.getComputedStyle(el);
         return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && (el.offsetParent !== null || el.getClientRects().length > 0);
       };
-      const isAuthVisible = Array.from(document.querySelectorAll(
-        'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
-        'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
-        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
-        'button[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"]'
-      )).some(el => isVisible(el));
-      if (isAuthVisible) {
-        return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
-      }
 
       // Query all popup, alert, banner, dialog, toast, and status elements across the page
       const popupEls = Array.from(document.querySelectorAll(
@@ -3075,10 +3065,25 @@ async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dry
       const popupText = popupEls.map(el => (el.innerText || el.textContent || '')).join(' ');
       const combinedText = `${bodyText}\n${popupText}\n${title}`;
 
-      const isSuccess =
-        /thank\s*you\s*(?:for\s*(?:taking\s*the\s*time\s*to\s*submit|applying|submitting\s*your\s*application)|very\s*much\s*for\s*applying)|application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:submitted|received)|(?:successfully\s*submitted|submission\s*complete|talent\s*acquisition\s*team\s*will\s*review)/i.test(combinedText) ||
-        /\/submitted|\/thankyou|\/application-submitted/i.test(href) ||
+      const hasExplicitCongrats =
+        (/congratulations/i.test(combinedText) && /(?:application\s*(?:has\s*(?:successfully\s*)?been|is|was)?\s*(?:successfully\s*)?(?:submitted|received)|thank\s*you\s*(?:very\s*much\s*)?for\s*applying)/i.test(combinedText)) ||
         !!document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]');
+
+      const isAuthVisible = Array.from(document.querySelectorAll(
+        'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
+        'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"], ' +
+        'button[data-automation-id="resetPasswordButton"]'
+      )).some(el => isVisible(el));
+      if (isAuthVisible && !hasExplicitCongrats) {
+        return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
+      }
+
+      const isSuccess =
+        hasExplicitCongrats ||
+        /thank\s*you\s*(?:for\s*(?:taking\s*the\s*time\s*to\s*submit|applying|submitting\s*your\s*application)|very\s*much\s*for\s*applying)|application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:submitted|received)|(?:successfully\s*submitted|submission\s*complete|talent\s*acquisition\s*team\s*will\s*review)/i.test(combinedText) ||
+        /\/submitted|\/thankyou|\/application-submitted/i.test(href);
 
       const isApplied =
         /already\s*(?:applied|submitted)|application\s*(?:has\s*already\s*been|already|was\s*already)\s*submitted|you(?:'ve|\s+have)?\s*already\s*applied|duplicate\s*application|previously\s*applied|already\s*exists|already\s*submitted\s*an\s*application|application\s*previously\s*submitted/i.test(combinedText) ||
