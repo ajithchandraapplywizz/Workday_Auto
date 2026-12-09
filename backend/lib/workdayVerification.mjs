@@ -7,9 +7,61 @@
 
 import { extractWorkdayCompanyName, isInNavOrHeader, isWorkdayWizardVisible } from './discovery.mjs';
 import { pollZohoWorkdayAuth, getZohoUser, listZohoUsers, isZohoMailboxConnected, extractWorkdayTenant } from './zohoMailClient.mjs';
+import { actionGuard, PROTECTED_ACTIONS, doubleVerifyDomCondition, resolveTenantId, verifyPlaywrightTargetReady } from './actionGuard.mjs';
 
 /** Global in-memory registry tracking recent password reset requests (valid for 2 hours) */
 export const PASSWORD_RESET_TRACKER = new Map();
+
+/**
+ * Strict double DOM verification for Workday "verification link has been sent" banner/text.
+ */
+export async function isVerificationEmailSentBannerVisible(page) {
+  const res = await doubleVerifyDomCondition(page, async (p) => {
+    if (!p || typeof p.evaluate !== 'function') return false;
+    return p.evaluate(() => {
+      const alertSelectors = '[role="alert"], [data-automation-id*="error" i], [data-automation-id*="message" i], .wd-popup';
+      const alertText = Array.from(document.querySelectorAll(alertSelectors))
+        .map((el) => (el.textContent || '').toLowerCase())
+        .join(' ');
+      const bodyText = (document.body?.innerText || '').toLowerCase();
+      const combined = `${alertText} ${bodyText}`;
+      return (
+        combined.includes('verification link has been sent') ||
+        combined.includes('we have sent you a verification') ||
+        combined.includes('we have sent a verification') ||
+        combined.includes("we've sent a verification") ||
+        combined.includes('sent you a verification email') ||
+        combined.includes('verification email has been sent') ||
+        combined.includes('an email has been sent')
+      );
+    });
+  });
+  return res.confirmed;
+}
+
+/**
+ * Strict double DOM verification for Workday "password reset instructions sent" banner/text.
+ */
+export async function isPasswordResetSentBannerVisible(page) {
+  const res = await doubleVerifyDomCondition(page, async (p) => {
+    if (!p || typeof p.evaluate !== 'function') return false;
+    return p.evaluate(() => {
+      const alertSelectors = '[role="alert"], [data-automation-id*="error" i], [data-automation-id*="message" i], .wd-popup';
+      const alertText = Array.from(document.querySelectorAll(alertSelectors))
+        .map((el) => (el.textContent || '').toLowerCase())
+        .join(' ');
+      const bodyText = (document.body?.innerText || '').toLowerCase();
+      const combined = `${alertText} ${bodyText}`;
+      return (
+        combined.includes('email with instructions to reset your password') ||
+        combined.includes('instructions to reset your password') ||
+        combined.includes('reset link has been sent') ||
+        combined.includes('check your email for instructions')
+      );
+    });
+  });
+  return res.confirmed;
+}
 
 function botLog(...args) {
   if (process.env.VERBOSE_LOGS === 'true') {
@@ -605,7 +657,13 @@ export async function resolveWorkdayVerification(page, {
     };
   }
 
-  // Active Trigger: If Workday displays "Resend Account Verification", click it to dispatch a fresh verification email!
+  const effectiveJobUrl = jobUrl || (page && typeof page.url === 'function' ? page.url() : '');
+  const effectiveCompany = company || (page && typeof page.url === 'function' ? extractWorkdayCompanyName(page.url()) : '');
+  const resolvedTenant = extractWorkdayTenant(effectiveJobUrl) || resolveTenantId(effectiveJobUrl || effectiveCompany);
+
+  // Active Trigger (Guarded by ActionGuard + Strict Double DOM Verification):
+  // Only click "Resend Account Verification" if Workday hasn't already confirmed the email was sent
+  // AND ActionGuard grants an atomic claim for this tenant+account.
   if (page && typeof page.locator === 'function') {
     const resendBtn = page.locator([
       'button:has-text("Resend Account Verification")',
@@ -618,19 +676,49 @@ export async function resolveWorkdayVerification(page, {
       'a:has-text("Resend code")',
       '[data-automation-id*="resend" i]',
     ].join(', ')).first();
-    if (await resendBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-      botLog('   📩 [WorkdayBot] "Resend Account Verification" detected — clicking to dispatch fresh verification email...');
-      await resendBtn.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2500);
-      startTime = Date.now();
+    const targetReady = await verifyPlaywrightTargetReady(resendBtn);
+    if (targetReady.ready) {
+      const guardRes = await actionGuard.guardAction({
+        tenantId: resolvedTenant,
+        clientId: cleanAwlId || null,
+        accountId: cleanEmail,
+        actionType: PROTECTED_ACTIONS.RESEND_VERIFICATION,
+        actionScope: resolvedTenant || 'verification',
+        preCheck: async () => {
+          const alreadySent = await isVerificationEmailSentBannerVisible(page);
+          return { alreadySatisfied: alreadySent, reason: alreadySent ? 'verification_banner_already_visible' : null };
+        },
+        reconcile: async () => {
+          const alreadySent = await isVerificationEmailSentBannerVisible(page);
+          return alreadySent
+            ? { outcome: 'completed', metadata: { reconciledFromDom: true } }
+            : { outcome: 'unknown', reason: 'unconfirmed_resend_state' };
+        },
+        execute: async () => {
+          botLog('   📩 [WorkdayBot] ActionGuard claimed resend_verification — clicking "Resend Account Verification" once...');
+          await resendBtn.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(2500);
+          const sentConfirmed = await isVerificationEmailSentBannerVisible(page);
+          return {
+            success: true,
+            outcome: sentConfirmed ? 'completed' : 'unknown',
+            metadata: { sentBannerConfirmed: sentConfirmed },
+          };
+        },
+      });
+      if (guardRes.executed && guardRes.success) {
+        startTime = Date.now();
+      } else if (guardRes.skipped) {
+        botLog(`   🛡️ [ActionGuard] Skipped Resend Verification click (${guardRes.reason}) — polling Zoho Mail directly.`);
+      }
     }
   }
 
-  const effectiveJobUrl = jobUrl || (page && typeof page.url === 'function' ? page.url() : '');
   const cutoff = startTime ? (Number(startTime) - 15000) : (Date.now() - 300000);
-  const effectiveCompany = company || (page && typeof page.url === 'function' ? extractWorkdayCompanyName(page.url()) : '');
+  const effectivePollTimeoutMs = timeoutMs < 25000 ? timeoutMs : Math.max(timeoutMs || 120000, 120000);
+  const pollEveryMs = timeoutMs < 25000 ? 3000 : 30000;
 
-  botLog(`   📧 [WorkdayBot] Polling Zoho Mail Reader for candidate ${email}${effectiveCompany ? ` (${effectiveCompany})` : ''}...`);
+  botLog(`   📧 [WorkdayBot] Polling Zoho Mail Reader for candidate ${email}${effectiveCompany ? ` (${effectiveCompany})` : ''} (every ${Math.round(pollEveryMs / 1000)}s for ${Math.round(effectivePollTimeoutMs / 1000)}s)...`);
 
   const pollRes = await pollZohoWorkdayAuth({
     email,
@@ -638,8 +726,8 @@ export async function resolveWorkdayVerification(page, {
     jobUrl: effectiveJobUrl,
     cutoffTime: cutoff,
     triggerTime: startTime || cutoff,
-    timeoutMs,
-    pollIntervalMs: 1000,
+    timeoutMs: effectivePollTimeoutMs,
+    pollIntervalMs: pollEveryMs,
   });
 
   if (pollRes?.found) {
@@ -782,8 +870,14 @@ export async function resolveWorkdayVerification(page, {
     };
   }
 
-  console.log(`   ℹ️  [WorkdayBot] Verification email not received for ${email} within timeout (${pollRes?.reason || 'timeout'}).`);
-  return { success: false, reason: pollRes?.reason || 'timeout' };
+  console.log(`   ℹ️  [WorkdayBot] Verification email not received for ${email} within ${Math.round(effectivePollTimeoutMs / 1000)}s (${pollRes?.reason || 'timeout'}). Releasing browser for delayed pickup.`);
+  return {
+    success: false,
+    reason: 'verification_pending',
+    status: 'ready_for_review',
+    verificationPending: true,
+    requestedAt: startTime || Date.now(),
+  };
 }
 
 /**
@@ -918,11 +1012,12 @@ export async function executeWorkdayForgotPassword(page, {
   };
 
   const cleanAwlId = String(applywizzId || '').replace(/[^a-zA-Z0-9_-]/g, '').trim().toUpperCase();
+  const cleanEmailForGuard = String(email || '').trim().toLowerCase();
   const effectiveCompany = company || (page && typeof page.url === 'function' ? extractWorkdayCompanyName(page.url()) : '');
-  const tenant = extractWorkdayTenant(jobUrl || (page && typeof page.url === 'function' ? page.url() : ''));
+  const tenant = extractWorkdayTenant(jobUrl || (page && typeof page.url === 'function' ? page.url() : '')) || resolveTenantId(jobUrl || effectiveCompany);
   const trackerKey = `${cleanAwlId || email}:${tenant || effectiveCompany}`;
 
-  // Check if reset was already requested within the active 2-hour window
+  // Check if reset was already requested within the active 2-hour window (local + distributed ActionGuard)
   const existingReset = PASSWORD_RESET_TRACKER.get(trackerKey);
   const isAlreadyRequested = existingReset && (Date.now() - existingReset.requestedAt < 2 * 60 * 60 * 1000);
   let requestTime = isAlreadyRequested ? existingReset.requestedAt : Date.now();
@@ -931,59 +1026,100 @@ export async function executeWorkdayForgotPassword(page, {
   if (isAlreadyRequested) {
     console.log(`   ℹ️ [WorkdayBot] Password reset was ALREADY requested at ${new Date(requestTime).toLocaleTimeString()} (within 2h validity window). Skipping re-click to avoid token invalidation.`);
   } else {
-    botLog(`   📩 [WorkdayBot] Submitting client email for password reset instructions (strictly single click)...`);
+    const forgotGuardRes = await actionGuard.guardAction({
+      tenantId: tenant,
+      clientId: cleanAwlId || null,
+      accountId: cleanEmailForGuard,
+      actionType: PROTECTED_ACTIONS.FORGOT_PASSWORD,
+      actionScope: 'reset_request',
+      preCheck: async () => {
+        const alreadySent = await isPasswordResetSentBannerVisible(page);
+        return { alreadySatisfied: alreadySent, reason: alreadySent ? 'reset_banner_already_visible' : null };
+      },
+      reconcile: async () => {
+        const alreadySent = await isPasswordResetSentBannerVisible(page);
+        return alreadySent
+          ? { outcome: 'completed', metadata: { reconciledFromDom: true } }
+          : { outcome: 'unknown', reason: 'unconfirmed_reset_state' };
+      },
+      execute: async () => {
+        botLog(`   📩 [WorkdayBot] ActionGuard claimed forgot_password — submitting client email for password reset instructions (strictly single click)...`);
 
-    const emailFilled = await fillClientEmail();
-    if (!emailFilled) {
-      console.log('   ⚠️  [WorkdayBot] Could not locate email input on Forgot Password form.');
+        const emailFilled = await fillClientEmail();
+        if (!emailFilled) {
+          console.log('   ⚠️  [WorkdayBot] Could not locate email input on Forgot Password form.');
+          return { success: false, outcome: 'failed', reason: 'email_input_not_found' };
+        }
+
+        const submitBtn = await getResetSubmitButton();
+        if (!submitBtn || !(await submitBtn.isVisible().catch(() => false))) {
+          if (typeof isWorkdayPasswordResetSetPage === 'function' && await isWorkdayPasswordResetSetPage(page)) {
+            return { success: true, outcome: 'completed', metadata: { alreadyOnSetPage: true } };
+          }
+          console.log('   ⚠️  [WorkdayBot] Could not locate "Reset Password" submit button.');
+          return { success: false, outcome: 'failed', reason: 'submit_button_not_found' };
+        }
+
+        if (typeof submitBtn.scrollIntoViewIfNeeded === 'function') {
+          await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
+        }
+        if (typeof submitBtn.click === 'function') {
+          await submitBtn.click({ force: true }).catch(() => {
+            if (typeof submitBtn.evaluate === 'function') return submitBtn.evaluate(el => el.click());
+          });
+        }
+        if (page.keyboard && typeof page.keyboard.press === 'function') {
+          await page.keyboard.press('Enter').catch(() => {});
+        }
+        if (typeof page.waitForTimeout === 'function') {
+          await page.waitForTimeout(1500).catch(() => {});
+        }
+        try {
+          await Promise.race([
+            page.waitForLoadState('networkidle', { timeout: 4000 }),
+            page.waitForSelector(':has-text("email with instructions"), :has-text("check your email"), :has-text("instructions")', { timeout: 3000 })
+          ]);
+        } catch {}
+
+        // Verify whether Workday rejected reset or confirmed reset email sent
+        const domCheck = await page.evaluate(() => {
+          const txt = (document.body?.innerText || '').toLowerCase();
+          return {
+            adminError: txt.includes('failed to initiate password reset'),
+            sentConfirmed: txt.includes('email with instructions') || txt.includes('check your email') || txt.includes('instructions to reset'),
+          };
+        }).catch(() => ({ adminError: false, sentConfirmed: false }));
+
+        // MANDATORY SCREENSHOT: Immediately after clicking "Reset Password" once
+        try {
+          const { takeScreenshot } = await import('./reporter.mjs');
+          resetProofShotUrl = await takeScreenshot(page, 'password-reset-requested', {
+            applywizzId: cleanAwlId,
+            taskId,
+            company: effectiveCompany,
+          });
+          botLog(`   📸 [WorkdayBot] Mandatory proof screenshot captured post-reset request: ${resetProofShotUrl || 'Supabase Storage'}`);
+        } catch (shotErr) {
+          console.warn('   ⚠️ [WorkdayBot] Note on password-reset-requested screenshot:', shotErr.message);
+        }
+
+        if (domCheck.adminError) {
+          return { success: false, outcome: 'failed', reason: 'workday_failed_to_initiate_password_reset' };
+        }
+        return {
+          success: true,
+          outcome: domCheck.sentConfirmed ? 'completed' : 'unknown',
+          metadata: { sentConfirmed: domCheck.sentConfirmed },
+        };
+      },
+    });
+
+    if (forgotGuardRes.skipped) {
+      botLog(`   🛡️ [ActionGuard] Skipped Forgot Password click (${forgotGuardRes.reason}) — polling Zoho Mail directly.`);
+    } else if (forgotGuardRes.executed && !forgotGuardRes.success && forgotGuardRes.reason === 'email_input_not_found') {
       return { success: false, reason: 'email_input_not_found' };
-    }
-
-    const submitBtn = await getResetSubmitButton();
-    if (!submitBtn || !(await submitBtn.isVisible().catch(() => false))) {
-      if (typeof isWorkdayPasswordResetSetPage === 'function' && await isWorkdayPasswordResetSetPage(page)) {
-        // Page already navigated to reset password set page
-      } else {
-        console.log('   ⚠️  [WorkdayBot] Could not locate "Reset Password" submit button.');
-        return { success: false, reason: 'submit_button_not_found' };
-      }
-    } else {
-      if (typeof submitBtn.scrollIntoViewIfNeeded === 'function') {
-        await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
-      }
-      if (typeof submitBtn.click === 'function') {
-        await submitBtn.click({ force: true }).catch(() => {
-          if (typeof submitBtn.evaluate === 'function') return submitBtn.evaluate(el => el.click());
-        });
-      }
-      if (page.keyboard && typeof page.keyboard.press === 'function') {
-        await page.keyboard.press('Enter').catch(() => {});
-      }
-      if (typeof page.waitForTimeout === 'function') {
-        await page.waitForTimeout(1500).catch(() => {});
-      }
-      try {
-        await Promise.race([
-          page.waitForLoadState('networkidle', { timeout: 4000 }),
-          page.waitForSelector(':has-text("email with instructions"), :has-text("check your email"), :has-text("instructions")', { timeout: 3000 })
-        ]);
-      } catch {}
-
-      // MANDATORY SCREENSHOT: Immediately after clicking "Reset Password" once
-      try {
-        const { takeScreenshot } = await import('./reporter.mjs');
-        resetProofShotUrl = await takeScreenshot(page, 'password-reset-requested', {
-          applywizzId: cleanAwlId,
-          taskId,
-          company: effectiveCompany,
-        });
-        botLog(`   📸 [WorkdayBot] Mandatory proof screenshot captured post-reset request: ${resetProofShotUrl || 'Supabase Storage'}`);
-      } catch (shotErr) {
-        console.warn('   ⚠️ [WorkdayBot] Note on password-reset-requested screenshot:', shotErr.message);
-      }
-
-      // Strictly click "Reset Password" ONE time only — Workday keeps the same "Forgot Password"
-      // text/URL after submitting, so never re-click or abort before polling Zoho Mail.
+    } else if (forgotGuardRes.executed && !forgotGuardRes.success && forgotGuardRes.reason === 'submit_button_not_found') {
+      return { success: false, reason: 'submit_button_not_found' };
     }
 
     requestTime = Date.now();
@@ -1000,11 +1136,11 @@ export async function executeWorkdayForgotPassword(page, {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const effectivePassword = password || process.env.WORKDAY_PASSWORD || 'Applywizz@2026789';
 
-  const hitTimeoutMs = Math.max(timeoutMs || 90000, 75000);
+  const hitTimeoutMs = Math.max(timeoutMs || 120000, 120000);
   const lookbackCutoff = isAlreadyRequested ? (requestTime - 300000) : (Date.now() - 600000);
-  botLog(`   ⏳ [WorkdayBot] Polling Zoho Mail Reader immediately for password reset link for ${cleanEmail} (cutoff: ${new Date(lookbackCutoff).toLocaleTimeString()}, timeout: ${Math.round(hitTimeoutMs / 1000)}s)...`);
+  botLog(`   ⏳ [WorkdayBot] Polling Zoho Mail Reader every 30s for password reset link for ${cleanEmail} (cutoff: ${new Date(lookbackCutoff).toLocaleTimeString()}, timeout: ${Math.round(hitTimeoutMs / 1000)}s)...`);
 
-  // DIRECT POLLING: Poll Zoho Mail Reader immediately for password reset email link
+  // DIRECT POLLING: Poll Zoho Mail Reader every 30s for 2 minutes for password reset email link
   const pollRes = await pollZohoWorkdayAuth({
     email: cleanEmail,
     company: effectiveCompany,
@@ -1012,7 +1148,7 @@ export async function executeWorkdayForgotPassword(page, {
     cutoffTime: lookbackCutoff,
     triggerTime: lookbackCutoff,
     timeoutMs: hitTimeoutMs,
-    pollIntervalMs: 1200,
+    pollIntervalMs: 30000,
     isReset: true,
   }).catch((err) => {
     console.warn(`   ⚠️  [WorkdayBot] Error polling Zoho for password reset: ${err.message}`);
@@ -1197,8 +1333,9 @@ export async function checkAndResumeDelayedPasswordReset(page, {
     company: effectiveCompany,
     jobUrl,
     triggerTime: triggerTime - 15000,
-    timeoutMs: 12000,
-    pollIntervalMs: 2000,
+    timeoutMs: 15000,
+    pollIntervalMs: 3000,
+    isReset: true,
   }).catch(() => null);
 
   if (pollRes?.found && pollRes?.verificationLink) {

@@ -673,10 +673,18 @@ export async function claimNextTask(workerId) {
       console.warn(`[${workerId}] candQuery error: ${candErr.message}`);
     }
 
+    const isAuthCooldownActive = (errMsg = '') => {
+      const m = String(errMsg || '').match(/\[(?:verification_pending|password_reset_requested):(\d+)\]/);
+      if (!m) return false;
+      const ts = Number(m[1]);
+      return Number.isFinite(ts) && (Date.now() - ts < 2 * 60 * 1000);
+    };
+
     // In JavaScript: filter strictly for 0th attempt tasks (error_message null or not containing [Attempt)
     let candidates = (allRawCandidates || []).filter((r) => {
       const err = r.error_message || '';
       if (err.includes('Resource Cooldown') || err.includes('Host process limit')) return false;
+      if (isAuthCooldownActive(err)) return false;
       return !err || !err.includes('[Attempt') || err.includes('Stopped by user');
     });
 
@@ -702,7 +710,7 @@ export async function claimNextTask(workerId) {
         .order('updated_at', { ascending: true })
         .limit(10);
       if (r1Err) console.warn(`[${workerId}] retryQuery1 error: ${r1Err.message}`);
-      candidates = retryCandidates || [];
+      candidates = (retryCandidates || []).filter((r) => !isAuthCooldownActive(r.error_message));
     }
 
     // 3. Only after all Attempt 1 retries have finished processing, claim deferred Attempt 2 retries
@@ -723,7 +731,7 @@ export async function claimNextTask(workerId) {
         .order('updated_at', { ascending: true })
         .limit(10);
       if (r2Err) console.warn(`[${workerId}] retryQuery2 error: ${r2Err.message}`);
-      candidates = retryCandidates2 || [];
+      candidates = (retryCandidates2 || []).filter((r) => !isAuthCooldownActive(r.error_message));
     }
 
     // 4. Fallback for any unsubmitted ready_for_review applications (e.g. tasks reset to ready_for_review)
@@ -1532,6 +1540,34 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
           },
         });
         return { status: 'stopped', reason: 'Stopped by user' };
+      }
+
+      // VERIFICATION PENDING (2-minute browser release & free-worker pickup):
+      const isVerificationPending = Boolean(
+        result?.verificationPending ||
+        result?.reason === 'verification_pending' ||
+        /verification_pending/i.test(rawErrMsg)
+      );
+
+      if (isVerificationPending) {
+        const verMsg = result?.error || `[Attempt 1/3] Halted at "Authentication": [verification_pending:${result?.requestedAt || Date.now()}] Verification email requested — awaiting 2-minute cooldown for free-worker pickup`;
+        const verShot = result?.screenshotUrl || finalShotUrl;
+        console.log(`⏳ [STAGE 3: SUBMITTER] [${workerId}] Verification pending for ${task.applywizz_id} — closing browser & preserving in ready_for_review for 2-min pickup.`);
+        await updateJobDistributionWithCheck({
+          distributionId: task.distribution_id || task.id,
+          applywizzId: task.applywizz_id,
+          jobUrl: task.job_url,
+          workerId,
+          patch: {
+            status: 'ready_for_review',
+            worker_id: null,
+            worker_leased_at: null,
+            error_message: verShot ? `${verMsg} [diagnostic_screenshot: ${verShot}]` : verMsg,
+            application_submitted_screenshot_url: verShot || undefined,
+            updated_at: now,
+          },
+        });
+        return { status: 'ready_for_review', reason: 'verification_pending' };
       }
 
       // PASSWORD RESET PENDING: Protect against attempt burn while waiting for Zoho Mail delivery

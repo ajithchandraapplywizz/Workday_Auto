@@ -276,7 +276,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       email,
       password: effectivePassword,
       company,
-      timeoutMs: 55000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -311,7 +311,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       password: effectivePassword,
       company,
       startTime: page._lastRegistrationTime || (Date.now() - 60000),
-      timeoutMs: profile?._isScanOnly ? 15000 : 50000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -333,13 +333,19 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       }
     }
 
-    // If verification email did not arrive or failed -> failover to Forgot Password!
+    // STRICT RESUMPTION GUARD: Do NOT fail over an unverified account into Forgot Password!
+    // Release the browser so a free worker can pick up the verification link after the 2-minute cooldown.
+    if (verified?.verificationPending || verified?.reason === 'verification_pending' || verified?.status === 'ready_for_review') {
+      return verified;
+    }
+
+    // Only if verification itself returned a non-pending hard error -> failover to Forgot Password
     console.log('   🔑 Verification email not received or timed out — failing over to Forgot Password recovery via Zoho Mail...');
     const forgotResult = await executeWorkdayForgotPassword(page, {
       email,
       password: effectivePassword,
       company,
-      timeoutMs: profile?._isScanOnly ? 15000 : 55000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -392,7 +398,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       password: effectivePassword,
       company,
       startTime: Date.now() - 60000,
-      timeoutMs: profile?._isScanOnly ? 15000 : 50000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -1196,7 +1202,7 @@ export async function authenticateWorkdayForm(page, { email, password, mode = 's
           email,
           password: effectivePassword,
           company,
-          timeoutMs: 55000,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
           applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
           jobUrl: page.url(),
           distributionId: profile?._distributionId || '',
@@ -1230,7 +1236,7 @@ export async function authenticateWorkdayForm(page, { email, password, mode = 's
           email,
           password: effectivePassword,
           company,
-          timeoutMs: 55000,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
           applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
           jobUrl: page.url(),
           distributionId: profile?._distributionId || '',

@@ -326,9 +326,9 @@ export async function getVerificationLink({
   triggerTime = null,
   senderIncludes = '',
   subjectIncludes = ['verify', 'confirm', 'activate', 'workday', 'welcome', 'reset', 'password'],
-  limit = 10,
+  limit = 50,
   intervalMs = 1500,
-  timeoutMs = 90000,
+  timeoutMs = 120000,
   isReset = false,
 } = {}) {
   const enc = encodeURIComponent(email);
@@ -471,7 +471,12 @@ export function extractWorkdayAuthDetails(html = '', text = '', subject = '', op
     const cleanUrl = sanitizeWorkdayUrl(rawUrl);
     if (!cleanUrl) continue;
     if (isNoise(cleanUrl)) continue;
-    if (!cleanUrl.toLowerCase().includes('myworkday') && !cleanUrl.toLowerCase().includes('workday')) continue;
+    if (!cleanUrl.toLowerCase().includes('myworkday') && !cleanUrl.toLowerCase().includes('workday')) {
+      // Allow wrapped/redirect links when the URL itself carries clear auth/reset/token markers
+      if (!/activate|verification|verify|passwordreset|resetpassword|forgotpassword|password_reset|password-reset|token=/i.test(cleanUrl)) {
+        continue;
+      }
+    }
 
     const lower = cleanUrl.toLowerCase();
     let score = 0;
@@ -505,7 +510,17 @@ export function extractWorkdayAuthDetails(html = '', text = '', subject = '', op
       } else {
         const linkTenant = extractWorkdayTenant(cleanUrl);
         if (linkTenant && linkTenant !== tenant && !/^wd[0-9]+$/i.test(linkTenant)) {
-          score -= 400; // Penalize link from different company tenant
+          // Only penalize if it does not share the same Workday host prefix (e.g., relx.wd3.myworkdayjobs.com/RiskSolutions vs /relx)
+          const hostMatch = (() => {
+            try {
+              return options.jobUrl && new URL(cleanUrl).hostname === new URL(options.jobUrl).hostname;
+            } catch {
+              return false;
+            }
+          })();
+          if (!hostMatch) {
+            score -= 400; // Penalize link from different company tenant
+          }
         }
       }
     } else if (company) {
@@ -625,7 +640,7 @@ export async function pollZohoWorkdayAuth({
   const deadline = Date.now() + Math.min(timeoutMs, 60000);
   while (Date.now() < deadline) {
     try {
-      const inboxData = await getZohoInbox(cleanEmail, { limit: 10, start: 1 });
+      const inboxData = await getZohoInbox(cleanEmail, { limit: 50, start: 1 });
       if (inboxData?.messages) {
         const accountId = inboxData.accountId;
         for (const msg of inboxData.messages) {
