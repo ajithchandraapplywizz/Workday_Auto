@@ -295,6 +295,16 @@ export function acceptClientValue(label, value, { options = [], fieldType = '', 
   if (!text) return null;
   // Stored YAML / fuzzy Apply Wizz "No" must never win on 16+/18+ working-age questions.
   if (isMinimumAgeQuestion(label) && extractYesNoAnswer(text) === 'No') return null;
+  // Never allow "No, I do not agree..." to win on confidentiality / terms / agreement questions.
+  if (/\b(agree|accept|acknowledge|consent|confidentiality\s*statement|terms\s*(?:and|&)\s*conditions)\b/i.test(label) && /\bdo\s+not\s+agree\b|^no\b/i.test(text)) {
+    return null;
+  }
+  // Never allow EEO / demographic tokens (Male, Female, Asian, etc.) to leak into non-EEO free-text/textarea fields.
+  const isDemographicLeak = /^(male|female|non-?binary|asian|white|black|hispanic|latino|veteran|i am not a protected veteran|prefer not to disclose|decline to self-identify)$/i.test(text);
+  const isEeoQuestionLabel = /\b(gender|sex|race|ethnic|hispanic|latino|veteran|disability|self-identify|eeo)\b/i.test(label);
+  if (isDemographicLeak && !isEeoQuestionLabel && (!options.length || /text|textarea/i.test(fieldType))) {
+    return null;
+  }
   if (isYearsQuantityQuestion(label) && isInvalidYearsAnswer(text)) return null;
   if (isYesNoQuestionLabel(label) && !/checkbox-group|text|input|textarea/i.test(fieldType)) {
     const yn = extractYesNoAnswer(text);

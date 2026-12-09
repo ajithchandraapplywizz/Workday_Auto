@@ -790,7 +790,7 @@ export async function resolveWorkdayVerification(page, {
  * Automatically triggers the Workday Forgot Password workflow:
  * 1. Locates and clicks "Forgot your password?" on the Sign In form
  * 2. Enters candidate's email into the reset form (avoiding honeypot 'beecatcher')
- * 3. Hits "Reset Password" submit button (strictly up to 2 times)
+ * 3. Hits "Reset Password" submit button (strictly ONE time only)
  * 4. Polls Zoho Mail API for the verification/reset link (45s per hit)
  * 5. If Zoho is not connected, closes browser and returns status 'zoho_not_connected' (reason: 'zoho mail not connected')
  * 6. If reset link does not arrive after 2 hits, closes browser and marks status 'failed' with error_message 'link timed out'
@@ -982,19 +982,8 @@ export async function executeWorkdayForgotPassword(page, {
         console.warn('   ⚠️ [WorkdayBot] Note on password-reset-requested screenshot:', shotErr.message);
       }
 
-      // If still stuck on Forgot Password form (React did not submit on first click), retry click once cleanly
-      if (typeof isWorkdayForgotPasswordPage === 'function' && await isWorkdayForgotPasswordPage(page).catch(() => false)) {
-        const retryBtn = await getResetSubmitButton();
-        if (retryBtn) {
-          await fillClientEmail().catch(() => false);
-          await retryBtn.click({ force: true }).catch(() => {});
-          await page.waitForTimeout(2000).catch(() => {});
-        }
-        if (await isWorkdayForgotPasswordPage(page).catch(() => false)) {
-          botLog('   ⚠️  [WorkdayBot] Forgot Password form did not advance after clicking Reset Password.');
-          return { success: false, reason: 'forgot_password_submit_did_not_advance' };
-        }
-      }
+      // Strictly click "Reset Password" ONE time only — Workday keeps the same "Forgot Password"
+      // text/URL after submitting, so never re-click or abort before polling Zoho Mail.
     }
 
     requestTime = Date.now();
