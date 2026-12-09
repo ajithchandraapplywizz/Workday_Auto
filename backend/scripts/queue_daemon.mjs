@@ -2982,8 +2982,11 @@ export async function initOnStartup() {
           (bc?.trigger_requested && (bc?.stage === 'submitting' || bc?.stage === 'parallel')) ||
           (submitCtrl && (submitCtrl.enabled === true || submitCtrl.status === 'running') && !submitCtrl.stop_requested)
         );
-        // Only an explicit user stop signal (not a passive 'off' from another container/replica) halts an active submitter
-        const isSubmitTurnOff = isSubmitExplicitStop;
+        // Respect both explicit stop signals AND sustained 'off' state in bot_control (matches Scanner behavior)
+        const isSubmitTurnOff = isSubmitExplicitStop || (
+          !hasExplicitSubmitStart &&
+          Boolean(bc?.submit_status === 'off' || bc?.submit_enabled === false)
+        );
 
         const isSubmitTurnOn = !isSubmitTurnOff && Boolean(
           hasExplicitSubmitStart ||
@@ -2991,10 +2994,13 @@ export async function initOnStartup() {
           bc?.submit_enabled === true
         );
 
-        if (isSubmitTurnOff) {
-          if (submitStatus === 'running' || isSubmitLoopExecuting || activeSubmittingWorkers.size > 0) {
+        if (isSubmitExplicitStop || (isSubmitTurnOff && (Date.now() - lastDirectSubmitWebhookAt > 3000))) {
+          if (submitStatus === 'running' || isSubmitLoopExecuting || activeSubmittingWorkers.size > 0 || (isSubmitExplicitStop && !isSubmitStopRequested())) {
             console.log(`\n🛑 [SWITCH (SUBMITTER)] Turn OFF detected in bot_control! Halting submitter workers & closing browsers instantly...`);
             await stopSubmitPool();
+          }
+          // Hold explicit stop flags latched for 8s so all multi-replica containers observe STOP before clearing
+          if (isSubmitExplicitStop && bcStopAgeMs > 8000) {
             if (submitCtrl?.stop_requested) await updateWorkerControl('submit', { stop_requested: false }).catch(() => { });
             await syncBotControlState({
               submit_status: 'off',
@@ -3042,17 +3048,31 @@ export async function initOnStartup() {
       }
 
       // Heartbeat: keep bot_control active & role status synced while scanning or submitting
-      if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running') {
-        const hbPatch = { is_running: true, stage: currentStage };
-        if (SERVICE_ROLE === 'submitter' || SERVICE_ROLE === 'all') {
-          hbPatch.submit_status = submitStatus;
-          hbPatch.submit_enabled = submitStatus === 'running';
+      // NEVER overwrite bot_control back to 'running' if an operator stop/off signal is present!
+      const hasAnyStopInBc = Boolean(
+        bc?.stop_requested ||
+        bc?.scan_stop_requested ||
+        bc?.submit_stop_requested ||
+        bc?.universal_stop_requested ||
+        String(bc?.last_action_requested || '').startsWith('stop')
+      );
+      if (!hasAnyStopInBc && (isPoolRunning || scanStatus === 'running' || submitStatus === 'running')) {
+        const hbPatch = {};
+        if ((SERVICE_ROLE === 'submitter' || SERVICE_ROLE === 'all') && submitStatus === 'running' && bc?.submit_status !== 'off' && bc?.submit_enabled !== false) {
+          hbPatch.submit_status = 'running';
+          hbPatch.submit_enabled = true;
+          hbPatch.is_running = true;
+          hbPatch.stage = currentStage;
         }
-        if (SERVICE_ROLE === 'scanner' || SERVICE_ROLE === 'all') {
-          hbPatch.scan_status = scanStatus;
-          hbPatch.scan_enabled = scanStatus === 'running';
+        if ((SERVICE_ROLE === 'scanner' || SERVICE_ROLE === 'all') && scanStatus === 'running' && bc?.scan_status !== 'off' && bc?.scan_enabled !== false) {
+          hbPatch.scan_status = 'running';
+          hbPatch.scan_enabled = true;
+          hbPatch.is_running = true;
+          hbPatch.stage = currentStage;
         }
-        await syncBotControlState(hbPatch).catch(() => { });
+        if (Object.keys(hbPatch).length > 0) {
+          await syncBotControlState(hbPatch).catch(() => { });
+        }
       }
 
       // ── Resilient Fallback Bridge via worker_status table ──

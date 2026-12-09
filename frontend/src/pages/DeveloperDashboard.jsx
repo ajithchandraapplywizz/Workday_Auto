@@ -151,19 +151,31 @@ export default function DeveloperDashboard() {
     syncStatusRef.current = syncStatus;
   }, [syncStatus]);
 
-  // Dynamic data loading function with visibility awareness
+  const loadSeqRef = useRef(0);
+  const realtimeDebounceRef = useRef(null);
+
+  // Dynamic data loading function with visibility awareness & stale-response protection
   const loadDynamicData = useCallback(async (silent = false) => {
     // Guard: never poll if user is on another browser tab or window is minimized
     if (silent && typeof document !== 'undefined' && document.hidden) return;
+    const seq = ++loadSeqRef.current;
+    const todayStr = getTodayDateStr();
+    const effectiveDate = (!date || date !== todayStr) ? todayStr : date;
+    if (setDate && effectiveDate !== date && timeframe === 'day') {
+      setDate(todayStr, false);
+    }
     if (!silent) setLoading(true);
     try {
       const [kpiRes, workerRes, appsRes, queueRes, daemonRes] = await Promise.all([
-        fetchDynamicKPIMetrics({ dateStr: date, timeframe }),
+        fetchDynamicKPIMetrics({ dateStr: effectiveDate, timeframe }),
         fetchWorkerStatuses(),
-        fetchApplicationsDynamic({ dateStr: date, timeframe, limit: 300 }),
+        fetchApplicationsDynamic({ dateStr: effectiveDate, timeframe, limit: 300 }),
         fetchBatchQueue(),
         fetchBotDaemonStatus(),
       ]);
+
+      // Ignore stale responses superseded by a newer loadDynamicData invocation
+      if (seq !== loadSeqRef.current) return;
 
       if (daemonRes?.success) {
         setBotStatus(daemonRes);
@@ -205,7 +217,7 @@ export default function DeveloperDashboard() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [date, timeframe]);
+  }, [date, timeframe, setDate]);
 
   const loadDynamicDataRef = useRef(loadDynamicData);
   useEffect(() => {
@@ -251,7 +263,32 @@ export default function DeveloperDashboard() {
         { event: '*', schema: 'public', table: 'job_distributions' },
         () => {
           if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
-          loadDynamicDataRef.current?.(true);
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'worker_status' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'batch_job_queue' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
         }
       )
       ?.subscribe((status) => {
@@ -296,6 +333,7 @@ export default function DeveloperDashboard() {
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleWindowFocusOrVisible);
       }
+      if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
       if (channel && supabase?.removeChannel) {
         supabase.removeChannel(channel).catch(() => {});
       }
@@ -472,8 +510,8 @@ export default function DeveloperDashboard() {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
-    // Intelligent polling rate: 10s during active pipeline execution, 30s when idle (saving 95%+ API requests)
-    const intervalMs = isAnyPipelineActive ? 10000 : 30000;
+    // Responsive polling fallback: 4s during active pipeline execution, 10s when idle
+    const intervalMs = isAnyPipelineActive ? 4000 : 10000;
     const pollInterval = setInterval(() => {
       if (isMounted) loadDynamicData(true);
     }, intervalMs);
