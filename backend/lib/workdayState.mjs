@@ -139,15 +139,29 @@ export function stateValueMatches(actual, expected) {
 async function selectStateOptionFromOpenListbox(page, state, optionRegex) {
   await page.waitForSelector('[role="option"], [data-automation-id="promptOption"]', { timeout: 2500 }).catch(() => {});
   const opt = page.locator('[role="option"], [data-automation-id="promptOption"]').filter({ hasText: optionRegex }).first();
-  if (await opt.isVisible({ timeout: 1000 }).catch(() => false)) {
+  if (await opt.count().catch(() => 0) > 0) {
     await opt.scrollIntoViewIfNeeded().catch(() => {});
-    await opt.click({ force: true });
-    return true;
+    if (await opt.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await opt.click({ force: true });
+      return true;
+    }
   }
-  // Scroll listbox or type to filter if state is further down the list (e.g. Texas, Colorado)
+  // Scroll listbox in steps for virtualized Workday state lists
+  const listbox = page.locator('[role="listbox"]').last();
+  if (await listbox.isVisible({ timeout: 500 }).catch(() => false)) {
+    for (let step = 0; step < 8; step++) {
+      await listbox.evaluate((el) => { el.scrollTop += 260; }).catch(() => {});
+      await page.waitForTimeout(150).catch(() => {});
+      if (await opt.isVisible({ timeout: 400 }).catch(() => false)) {
+        await opt.click({ force: true });
+        return true;
+      }
+    }
+  }
+  // Fallback: type to filter if searchable
   await page.keyboard.type(state, { delay: 35 }).catch(() => {});
   await page.waitForTimeout(350).catch(() => {});
-  if (await opt.isVisible({ timeout: 1200 }).catch(() => false)) {
+  if (await opt.isVisible({ timeout: 1000 }).catch(() => false)) {
     await opt.scrollIntoViewIfNeeded().catch(() => {});
     await opt.click({ force: true });
     return true;
@@ -174,12 +188,14 @@ export async function fillStateFromDom(page, profile = {}) {
     const escaped = state.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const optionRegex = new RegExp(`^${escaped}$|\\b${escaped}\\b`, 'i');
 
+    let picked = false;
     const combobox = page.getByRole('combobox', { name: /state|province/i }).first();
     if (await combobox.isVisible({ timeout: 800 }).catch(() => false)) {
       await combobox.click({ force: true });
-      await selectStateOptionFromOpenListbox(page, state, optionRegex);
-      await page.waitForTimeout(400);
-    } else {
+      picked = await selectStateOptionFromOpenListbox(page, state, optionRegex);
+      await page.waitForTimeout(300);
+    }
+    if (!picked) {
       const input = page.getByLabel(/^state|province|state \/ province$/i).first();
       if (await input.isVisible({ timeout: 800 }).catch(() => false)) {
         const tagName = await input.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
@@ -188,27 +204,30 @@ export async function fillStateFromDom(page, profile = {}) {
           await input.fill(state);
           await input.press('Enter').catch(() => {});
           await input.press('Tab').catch(() => {});
+          picked = true;
         } else {
           await input.click({ force: true });
-          await selectStateOptionFromOpenListbox(page, state, optionRegex);
+          picked = await selectStateOptionFromOpenListbox(page, state, optionRegex);
         }
-      } else {
-        // data-automation fallbacks
-        const locators = [
-          page.locator('[data-automation-id="addressSection_countryRegion"]'),
-          page.locator('[data-automation-id="address--countryRegion"]'),
-          page.locator('#address--countryRegion'),
-          page.locator('button[data-automation-id*="countryRegion" i]').first(),
-          page.locator('button[id*="countryRegion" i]').first(),
-          page.locator('[data-automation-id*="countryRegion" i]').first(),
-          page.locator('[data-automation-id*="formField"]').filter({ hasText: /^state/i }).locator('button, [role="button"], [role="combobox"]').first(),
-        ];
-        for (const loc of locators) {
-          if (!(await loc.isVisible({ timeout: 500 }).catch(() => false))) continue;
-          await loc.click({ force: true });
-          await selectStateOptionFromOpenListbox(page, state, optionRegex);
-          break;
-        }
+      }
+    }
+    if (!picked) {
+      // data-automation fallbacks
+      const locators = [
+        page.locator('button[aria-label*="State" i]').first(),
+        page.locator('[data-automation-id="addressSection_countryRegion"]'),
+        page.locator('[data-automation-id="address--countryRegion"]'),
+        page.locator('#address--countryRegion'),
+        page.locator('button[data-automation-id*="countryRegion" i]').first(),
+        page.locator('button[id*="countryRegion" i]').first(),
+        page.locator('[data-automation-id*="countryRegion" i]').first(),
+        page.locator('[data-automation-id*="formField"]').filter({ hasText: /^state/i }).locator('button, [role="button"], [role="combobox"]').first(),
+      ];
+      for (const loc of locators) {
+        if (!(await loc.isVisible({ timeout: 500 }).catch(() => false))) continue;
+        await loc.click({ force: true });
+        picked = await selectStateOptionFromOpenListbox(page, state, optionRegex);
+        if (picked) break;
       }
     }
   } catch (err) {

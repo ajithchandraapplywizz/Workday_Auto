@@ -873,6 +873,14 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
     print10SubmissionMilestoneReport,
     getRemainingReadyForReviewCount,
   } = await import('../lib/submissionWorkerPool.mjs');
+  const {
+    WorkerCircuitBreaker,
+    WorkerRateLimiter,
+    FailureStatsTracker,
+  } = await import('../lib/reliabilityGuards.mjs');
+  const circuitBreaker = new WorkerCircuitBreaker();
+  const rateLimiter = new WorkerRateLimiter();
+  const failureStats = new FailureStatsTracker();
 
   if (!isStreaming) {
     const readyCount = await getRemainingReadyForReviewCount().catch(() => 0);
@@ -989,6 +997,19 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             continue;
           }
 
+          if (circuitBreaker.isTripped(workerId)) {
+            console.error(`🛑 [CIRCUIT BREAKER] [${workerId}] Worker is tripped/stopped. Exiting loop until manually restarted.`);
+            break;
+          }
+
+          const rateCheck = rateLimiter.canProceed(workerId);
+          if (!rateCheck.allowed) {
+            const waitSec = Math.ceil(rateCheck.waitMs / 1000);
+            console.log(`⏱️ [RATE LIMITER] [${workerId}] Hourly cap reached (${rateCheck.countInLastHour}/${rateLimiter.maxPerHour}). Waiting ${Math.min(waitSec, 30)}s before re-checking...`);
+            await new Promise((r) => setTimeout(r, Math.min(rateCheck.waitMs, 30000)));
+            continue;
+          }
+
         const claimedTask = await claimNextTask(workerId);
         if (!claimedTask) {
           activeSubmittingWorkers.delete(workerId);
@@ -1072,6 +1093,9 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             workerId,
             headless: HEADLESS,
           });
+          if (!res?.skippedBrowser) {
+            rateLimiter.recordAttempt(workerId);
+          }
 
           const isSubmittedOrApplied = res?.status === 'submitted' || res?.status === 'completed' || res?.status === 'already_applied';
           const shotUrl = isSubmittedOrApplied
@@ -1079,6 +1103,25 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             : (res?.screenshotUrl || res?.failureScreenshotUrl || null);
           const errDetail = res?.error || res?.reason || res?.failureReason || '';
           console.log(`📋 [${SERVICE_NAME}] [${workerId}] [SUBMITTER DISPATCH] AWL-ID: ${claimedTask.applywizz_id} | Status: ${res?.status || 'done'}${errDetail ? ` | Reason: ${errDetail}` : ''} | Company: ${claimedTask.company || 'Workday'} | Screenshot: ${shotUrl || 'None'}`);
+
+          if (isSubmittedOrApplied || res?.status === 'job_expired') {
+            circuitBreaker.recordSuccess(workerId);
+          } else {
+            const failStep = res?.stoppedAtStep || res?.failedAtStep || 'Unknown';
+            failureStats.record(failStep, errDetail || 'Submission error');
+            const cb = circuitBreaker.recordFailure(workerId, errDetail || 'Submission error');
+            if (cb.tripped) {
+              const top3 = failureStats.getTopCauses(3).map((c) => `${c.cause} (${c.count})`).join(' | ');
+              console.error(`🛑 [CIRCUIT BREAKER TRIPPED] [${workerId}] Stopped after ${cb.consecutiveFailures}/${cb.maxConsecutiveFailures} consecutive failures. Top failure causes: ${top3 || cb.lastReason}`);
+              await updateWorkerStatus(workerId, {
+                state: 'stopped',
+                stage: 'submitting',
+                current_application_id: null,
+                error_message: `Circuit breaker tripped (${cb.consecutiveFailures} consecutive failures): ${cb.lastReason}`,
+              }).catch(() => {});
+              break;
+            }
+          }
           if (res?.skippedBrowser) {
             console.log(`⚡ [${SERVICE_NAME}] [${workerId}] Pre-check: Already applied to this job! Skipped browser launch & saved compute.`);
           }
@@ -1128,9 +1171,10 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
           continue;
         }
 
-        // ⚡ IMMEDIATE PICKUP: Immediately pick next job in queue right after previous filling & screenshot!
-        console.log(`⚡ [${workerId}] Completed application & saved proof screenshot. Immediately picking next application...`);
-        await new Promise((r) => setTimeout(r, 20));
+        // Sane volume pacing delay (15-30s randomized) unless pre-check fast-path skipped browser
+        const pacingDelayMs = res?.skippedBrowser ? 200 : rateLimiter.getNextDelayMs();
+        console.log(`⏱️ [${workerId}] Completed task. Pacing ${Math.round(pacingDelayMs / 1000)}s before next application...`);
+        await new Promise((r) => setTimeout(r, pacingDelayMs));
       } catch (outerLoopErr) {
         console.error(`⚠️ [${workerId}] Top-level worker loop error (auto-recovering in 3s):`, outerLoopErr?.message || outerLoopErr);
         await new Promise((r) => setTimeout(r, 3000));

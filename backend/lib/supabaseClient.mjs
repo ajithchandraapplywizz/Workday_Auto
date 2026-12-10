@@ -228,11 +228,16 @@ export async function loadSupabaseAnswers(applywizzId) {
       query: `?applywizz_id=eq.${encode(cleanId)}&select=question_raw,question_normalized,answer,answer_source,confidence_score,field_type,options&order=updated_at.desc`,
     }).catch(() => []),
     request('qa_bank', {
-      query: `?applywizz_id=eq.${encode(cleanId)}&select=question,question_normalized,answer,source,field_type&order=updated_at.desc`,
-    }).catch(() => []),
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=question,label,question_normalized,answer,source,field_type&order=updated_at.desc`,
+    }).catch(() =>
+      request('qa_bank', {
+        query: `?applywizz_id=eq.${encode(cleanId)}&select=question,question_normalized,answer,source,field_type&order=updated_at.desc`,
+      }).catch(() => [])
+    ),
   ]);
   const qaBankMapped = (qaBankRes || []).map((r) => ({
-    question_raw: r.question,
+    question_raw: r.label || r.question,
+    label: r.label || r.question,
     question_normalized: r.question_normalized,
     answer: r.answer,
     answer_source: r.source || 'qa_bank',
@@ -4125,25 +4130,67 @@ export async function persistNewResolvedAnswer({
   const ansStr = String(answer).trim();
   const norm = normalizeLabel(qStr);
 
-  // 1. Upsert into qa_bank strictly for this candidate
+  // 1. Upsert into qa_bank strictly for this client (client-specific tenant key)
+  const qaPayload = {
+    applywizz_id: cleanId,
+    tenant: `client:${cleanId}`,
+    question: qStr,
+    label: qStr,
+    question_normalized: norm,
+    normalized_question: norm,
+    answer: ansStr,
+    field_type: fieldType,
+    source: ['supabase', 'api', 'resume', 'llm', 'manual'].includes(source) ? source : 'llm',
+    updated_at: new Date().toISOString(),
+  };
   try {
     await request('qa_bank', {
       method: 'POST',
-      query: '?on_conflict=applywizz_id,question_normalized',
+      query: '?on_conflict=tenant,normalized_question',
       prefer: 'resolution=merge-duplicates,return=minimal',
-      body: {
-        applywizz_id: cleanId,
-        question: qStr,
-        question_normalized: norm,
-        answer: ansStr,
-        field_type: fieldType,
-        source: ['supabase', 'api', 'resume', 'llm', 'manual'].includes(source) ? source : 'llm',
-        updated_at: new Date().toISOString(),
-      },
+      body: qaPayload,
     });
-    console.log(`    🏦 [qa_bank] Persisted Q&A for ${cleanId}: "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+    console.log(`    🏦 [qa_bank] Persisted client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
   } catch (qaErr) {
-    console.warn(`    ⚠️ [qa_bank] Note: ${qaErr?.message?.slice(0, 100)}`);
+    const errStr = String(qaErr?.message || '');
+    if (errStr.includes('409') || errStr.includes('23505')) {
+      try {
+        const { label: _omit, ...patchBody } = qaPayload;
+        await request('qa_bank', {
+          method: 'PATCH',
+          query: `?applywizz_id=eq.${encode(cleanId)}&question_normalized=eq.${encode(norm)}`,
+          prefer: 'return=minimal',
+          body: errStr.includes('label') ? patchBody : qaPayload,
+        });
+        console.log(`    🏦 [qa_bank] Updated client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+      } catch (patchErr) {
+        console.warn(`    ⚠️ [qa_bank] Note: ${patchErr?.message?.slice(0, 100)}`);
+      }
+    } else if (errStr.includes('42703') || errStr.includes('label')) {
+      const { label: _omit, ...fallbackPayload } = qaPayload;
+      try {
+        await request('qa_bank', {
+          method: 'POST',
+          query: '?on_conflict=tenant,normalized_question',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: fallbackPayload,
+        });
+        console.log(`    🏦 [qa_bank] Persisted client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+      } catch (retryErr) {
+        if (String(retryErr?.message || '').includes('409') || String(retryErr?.message || '').includes('23505')) {
+          await request('qa_bank', {
+            method: 'PATCH',
+            query: `?applywizz_id=eq.${encode(cleanId)}&question_normalized=eq.${encode(norm)}`,
+            prefer: 'return=minimal',
+            body: fallbackPayload,
+          }).catch(() => {});
+        } else {
+          console.warn(`    ⚠️ [qa_bank] Note: ${retryErr?.message?.slice(0, 100)}`);
+        }
+      }
+    } else {
+      console.warn(`    ⚠️ [qa_bank] Note: ${errStr.slice(0, 100)}`);
+    }
   }
 
   // 2. Also upsert into client_questions

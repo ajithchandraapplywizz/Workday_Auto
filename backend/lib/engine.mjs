@@ -33,6 +33,7 @@ import { handleWorkday, isWorkdayLogin } from './workday.mjs';
 import { handlePostSubmitCandidateHomeAuth } from './postSubmitAuth.mjs';
 import { loadProfile, mapLabelToProfileValue, resolveField, safeAskHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
 import { peekClientAnswer } from './clientAnswer.mjs';
+import { applyFailFastTimeouts, FAIL_FAST_TIMEOUT_MS } from './reliabilityGuards.mjs';
 import { actionGuard, PROTECTED_ACTIONS, resolveJobScope, resolveTenantId } from './actionGuard.mjs';
 import { getResumePathForApply, findExistingResumeFile } from './resumeParser.mjs';
 import { buildDocumentFileName } from './fileNameUtils.mjs';
@@ -1916,11 +1917,12 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
   inPageLog('  🎯 [Field 5c] Resolving State dropdown (mandatory — DOM verify)...');
   try {
-    const stateControl = page.locator('[data-automation-id="addressSection_countryRegion"], #address--countryRegion, button[aria-label*="State" i]').first();
+    const stateControl = page.locator('button[aria-label*="State" i], [data-automation-id="addressSection_countryRegion"], #address--countryRegion').first();
     const curStateText = await stateControl.isVisible({ timeout: 600 }).catch(() => false)
       ? ((await stateControl.innerText().catch(() => '')) || (await stateControl.inputValue().catch(() => '')) || '').trim()
       : '';
-    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText));
+    const looksLikeCountry = /^(united states( of america)?|usa|canada|india|united kingdom|uk)$/i.test(curStateText);
+    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText) && !looksLikeCountry);
     const stateHasError = stateAlreadyFilled
       ? await stateControl.evaluate((el) => {
           const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
@@ -3430,8 +3432,8 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
   const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
   const keepFillingUntilSubmit = Boolean(confirmSubmit && !dryRun && !isScanSession);
-  const maxSteps = keepFillingUntilSubmit ? 30 : (isScanSession ? 18 : 14);
-  const maxNoProgress = (isScanSession ? 10 : 8);
+  const maxSteps = keepFillingUntilSubmit ? 20 : (isScanSession ? 12 : 10);
+  const maxNoProgress = (isScanSession ? 4 : 3);
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
@@ -3832,10 +3834,10 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
         repaired += domRes?.remediatedCount || 0;
       }
       if (repaired > 0) {
-        if (repairResetCount < 2) {
+        if (repairResetCount < 1) {
           repairResetCount += 1;
           noProgressCount = 0;
-          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/2)`);
+          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/1)`);
         } else {
           noProgressCount += 1;
           console.log(`  🔧 Repaired ${repaired} field(s) but repair retry cap reached — counting toward noProgress (${noProgressCount}/${maxNoProgress})`);
@@ -4656,6 +4658,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   }));
   const page = existingPage || await context.newPage();
+  applyFailFastTimeouts(page, FAIL_FAST_TIMEOUT_MS);
 
   const fieldResults = []; // for learner
   let activeProfile = profileIn;
@@ -4663,7 +4666,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
   try {
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: FAIL_FAST_TIMEOUT_MS });
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
       } catch {}

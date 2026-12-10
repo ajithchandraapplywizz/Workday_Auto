@@ -198,9 +198,11 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
     return 'already_applied';
   }
 
-  if (await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Successfully verified on application wizard.');
-    return true;
+  if (await isWorkdayWizardVisible(page) || await waitForWorkdayFormRender(page, { timeoutMs: 5000, triggerHydration: false }).catch(() => false)) {
+    if (await isWorkdayWizardVisible(page)) {
+      console.log('   ✅ Successfully verified on application wizard.');
+      return true;
+    }
   }
 
   // 2. Final recovery attempt: reload only if genuine transient error or blank page (never destroy active login modal)
@@ -211,8 +213,8 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
 
   if (isTransientError || (!await isWorkdayWizardVisible(page) && !isOnAuth && !hasModal)) {
     console.log('   🔄 Wizard not confirmed post-login — refreshing page once and waiting for full form hydration...');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-    await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 15000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayAlreadyApplied(page)) {
       console.log('   ℹ️ [finishSuccessfulLogin] Post-reload check: Candidate has ALREADY APPLIED to this job.');

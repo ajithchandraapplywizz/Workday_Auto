@@ -547,7 +547,9 @@ export async function answerPageQuestions(fields = [], profile = {}, opts = {}) 
           tenant: profile?._tenant || 'global',
           isSubmission,
         });
-        if (qaHit) {
+        const isReferralQ = /how did you hear|referral source/i.test(field.label || '');
+        const isPoisonBooleanForReferral = isReferralQ && /^(yes|no)$/i.test(String(qaHit || '').trim());
+        if (qaHit && !isPoisonBooleanForReferral) {
           console.log(`  🏦 [Tier 4: QA Bank Match] "${field.label.slice(0, 50)}" ← "${qaHit}"`);
           record = finish(field, intent, qaHit, 'qa_bank', REASON.EXPLICIT_PROFILE_MATCH, 0.94);
           hasResolvedAnswer = true;

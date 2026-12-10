@@ -248,13 +248,15 @@ export async function runPageOrchestrator({
 
   let cyclesWithoutFill = 0;
   outer: for (let cycle = 0; cycle < maxCycles; cycle++) {
-    await adapter.waitStable(page);
-    const scan = await adapter.scan(page, { pageNumber, stepName: step });
-    fields = dedupeFields(scan.fields || []);
-    if (profile?._fillOptionalFields !== true && adapter.name === 'workday') {
-      fields = fields.filter((f) => f.required === true || isMandatoryField(f.label, f, step));
+    if (cycle > 0) {
+      await adapter.waitStable(page);
+      const scan = await adapter.scan(page, { pageNumber, stepName: step });
+      fields = dedupeFields(scan.fields || []);
+      if (profile?._fillOptionalFields !== true && adapter.name === 'workday') {
+        fields = fields.filter((f) => f.required === true || isMandatoryField(f.label, f, step));
+      }
+      logOrchestrator('rescan', { step, fields: fields.length, cycle });
     }
-    logOrchestrator('rescan', { step, fields: fields.length, cycle });
 
     if (cycle > 0 && fields.length > prevFieldCount + 4) {
       stallCycles += 1;
