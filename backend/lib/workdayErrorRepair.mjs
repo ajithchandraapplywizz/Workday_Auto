@@ -471,6 +471,7 @@ async function fillMarkedField(page, descriptor, answer) {
         await spins.nth(0).fill(String(Number(month))).catch(() => {});
         await spins.nth(1).fill(String(Number(day))).catch(() => {});
         await spins.nth(2).fill(String(year)).catch(() => {});
+        await spins.nth(2).press('Enter').catch(() => {});
         await spins.nth(2).press('Tab').catch(() => {});
         return true;
       } else {
@@ -478,6 +479,7 @@ async function fillMarkedField(page, descriptor, answer) {
         const year = m[2] && m[2].length === 4 ? m[2] : (m[1].length === 4 ? m[1] : '2025');
         await spins.nth(0).fill(String(Number(month))).catch(() => {});
         await spins.nth(1).fill(String(year)).catch(() => {});
+        await spins.nth(1).press('Enter').catch(() => {});
         await spins.nth(1).press('Tab').catch(() => {});
         return true;
       }

@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   FAIL_FAST_TIMEOUT_MS,
+  DYNAMIC_LOAD_TIMEOUT_MS,
   MAX_LINK_ATTEMPTS,
   applyFailFastTimeouts,
   classifyWorkdayError,
@@ -11,7 +12,7 @@ import {
 } from '../lib/reliabilityGuards.mjs';
 
 describe('reliabilityGuards', () => {
-  it('sets 15s fail-fast default and navigation timeouts', () => {
+  it('sets 15s action timeout and 60s dynamic navigation timeout', () => {
     let defaultT = 0;
     let navT = 0;
     const mockPage = {
@@ -20,9 +21,10 @@ describe('reliabilityGuards', () => {
     };
     applyFailFastTimeouts(mockPage);
     assert.equal(FAIL_FAST_TIMEOUT_MS, 15000);
+    assert.equal(DYNAMIC_LOAD_TIMEOUT_MS, 60000);
     assert.equal(MAX_LINK_ATTEMPTS, 2);
     assert.equal(defaultT, 15000);
-    assert.equal(navT, 15000);
+    assert.equal(navT, 60000);
   });
 
   it('classifies transient vs non-transient Workday errors accurately', () => {

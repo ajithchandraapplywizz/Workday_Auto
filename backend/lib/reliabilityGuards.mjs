@@ -8,6 +8,8 @@
  */
 
 export const FAIL_FAST_TIMEOUT_MS = Number(process.env.PLAYWRIGHT_ACTION_TIMEOUT_MS || 15000);
+export const DYNAMIC_LOAD_TIMEOUT_MS = Number(process.env.PLAYWRIGHT_LOAD_TIMEOUT_MS || 60000);
+export const MAX_PAGE_STUCK_MS = Number(process.env.MAX_PAGE_STUCK_MS || 180000);
 export const MAX_LINK_ATTEMPTS = 2;
 export const DEFAULT_CIRCUIT_BREAKER_LIMIT = Number(process.env.CIRCUIT_BREAKER_MAX_FAILURES || 5);
 export const DEFAULT_MAX_APPS_PER_HOUR = Number(process.env.MAX_APPS_PER_HOUR || 20);
@@ -15,21 +17,74 @@ export const DEFAULT_MIN_DELAY_MS = Number(process.env.MIN_SUBMISSION_DELAY_MS |
 export const DEFAULT_MAX_DELAY_MS = Number(process.env.MAX_SUBMISSION_DELAY_MS || 30000);
 
 /**
- * Enforce fail-fast timeouts (default 15s) on a Playwright Page instance.
+ * Enforce dynamic timeouts on a Playwright Page instance:
+ * - Individual clicks/fills: 15s (fail fast on missing element)
+ * - Page loads/redirects: 60s dynamic (exits immediately when DOM appears)
  * @param {import('playwright').Page} page
- * @param {number} [timeoutMs]
+ * @param {number} [actionTimeoutMs]
+ * @param {number} [navTimeoutMs]
  */
-export function applyFailFastTimeouts(page, timeoutMs = FAIL_FAST_TIMEOUT_MS) {
-  if (!page || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+export function applyFailFastTimeouts(
+  page,
+  actionTimeoutMs = FAIL_FAST_TIMEOUT_MS,
+  navTimeoutMs = DYNAMIC_LOAD_TIMEOUT_MS
+) {
+  if (!page) return;
   try {
-    if (typeof page.setDefaultTimeout === 'function') {
-      page.setDefaultTimeout(timeoutMs);
+    if (typeof page.setDefaultTimeout === 'function' && Number.isFinite(actionTimeoutMs) && actionTimeoutMs > 0) {
+      page.setDefaultTimeout(actionTimeoutMs);
     }
-    if (typeof page.setDefaultNavigationTimeout === 'function') {
-      page.setDefaultNavigationTimeout(timeoutMs);
+    if (typeof page.setDefaultNavigationTimeout === 'function' && Number.isFinite(navTimeoutMs) && navTimeoutMs > 0) {
+      page.setDefaultNavigationTimeout(navTimeoutMs);
     }
   } catch {
     // Ignore if page is already closed
+  }
+}
+
+/**
+ * Inspect the live DOM on failure to capture the true wizard step name and
+ * actual Workday validation/error banners (never a stale info/upload log).
+ *
+ * @param {import('playwright').Page} page
+ * @param {string} [fallbackStep]
+ * @returns {Promise<{ step: string, errors: string[], reason: string }>}
+ */
+export async function extractLiveFailureContext(page, fallbackStep = 'Unknown') {
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+    return { step: fallbackStep || 'Unknown', errors: [], reason: '' };
+  }
+  try {
+    const domInfo = await page.evaluate(() => {
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const activeStep =
+        norm(document.querySelector('[data-automation-id*="progressBar" i] [aria-current="step"], [aria-current="step"]')?.textContent) ||
+        norm(document.querySelector('h2[data-automation-id*="header" i], h2[data-automation-id*="stepTitle" i]')?.textContent) ||
+        '';
+      const errNodes = Array.from(
+        document.querySelectorAll('[data-automation-id="error"], [data-automation-id*="errorMessage" i], [role="alert"]')
+      );
+      const errors = [];
+      const seen = new Set();
+      for (const el of errNodes) {
+        if (!el || el.offsetParent === null) continue;
+        const txt = norm(el.textContent);
+        if (!txt || /successfully uploaded/i.test(txt)) continue;
+        if (!seen.has(txt)) {
+          seen.add(txt);
+          errors.push(txt.slice(0, 180));
+        }
+        if (errors.length >= 4) break;
+      }
+      return { activeStep, errors };
+    }).catch(() => ({ activeStep: '', errors: [] }));
+
+    const step = (fallbackStep && fallbackStep !== 'Unknown') ? fallbackStep : (domInfo.activeStep || 'Unknown');
+    const errors = domInfo.errors || [];
+    const reason = errors.length > 0 ? errors.join(' | ') : '';
+    return { step, errors, reason };
+  } catch {
+    return { step: fallbackStep || 'Unknown', errors: [], reason: '' };
   }
 }
 
@@ -48,7 +103,7 @@ const TRANSIENT_PATTERNS = [
   /net::err_|navigation failed|frame was detached|execution context was destroyed/i,
   /target closed|target page, context or browser has been closed|browser has been closed/i,
   /\b(429|500|502|503|504)\b|rate limit|too many requests/i,
-  /resource_cooldown|eagain|pthread_create|loading spinner|page\.waitfor/i,
+  /resource_cooldown|eagain|pthread_create|loading spinner|page\.waitfor|stuck on .* for > 3 minutes/i,
 ];
 
 /**

@@ -3940,6 +3940,12 @@ export async function ensureSelfIdentifyComplete(page, profile) {
         setInputVal(singleInput, fullDate);
       }
     }, { monthVal, dayVal, yearVal, fullDate: today }).catch(() => {});
+    const dateCommitTarget = page.locator('input[data-automation-id*="dateSectionYear" i], input[role="spinbutton"], input[type="date"]').last();
+    if (await dateCommitTarget.isVisible({ timeout: 400 }).catch(() => false)) {
+      await dateCommitTarget.focus().catch(() => {});
+      await dateCommitTarget.press('Enter').catch(() => {});
+      await dateCommitTarget.press('Tab').catch(() => {});
+    }
   }
 
   if (missing.includes('Disability')) {
@@ -4050,8 +4056,14 @@ export async function handleSelfIdentifyStep(page, profile) {
   }, { monthVal, dayVal, yearVal, fullDate: today }).catch(() => false);
 
   if (domDateSet) {
+    const dateCommitTarget = page.locator('input[data-automation-id*="dateSectionYear" i], input[role="spinbutton"], input[type="date"]').last();
+    if (await dateCommitTarget.isVisible({ timeout: 400 }).catch(() => false)) {
+      await dateCommitTarget.focus().catch(() => {});
+      await dateCommitTarget.press('Enter').catch(() => {});
+      await dateCommitTarget.press('Tab').catch(() => {});
+    }
     dateOk = true;
-    console.log(`    ✅ [date] Date ← "${today}" (atomic DOM fill)`);
+    console.log(`    ✅ [date] Date ← "${today}" (atomic DOM fill + Enter commit)`);
     recordField(profile, 'Date', today);
     filled++;
   } else {
@@ -4063,6 +4075,7 @@ export async function handleSelfIdentifyStep(page, profile) {
         await spinLocators.nth(0).fill(monthVal).catch(() => {});
         await spinLocators.nth(1).fill(dayVal).catch(() => {});
         await spinLocators.nth(2).fill(yearVal).catch(() => {});
+        await spinLocators.nth(2).press('Enter').catch(() => {});
         await spinLocators.nth(2).press('Tab').catch(() => {});
         dateOk = true;
         console.log(`    ✅ [date] Date ← "${today}" (native spinbuttons)`);

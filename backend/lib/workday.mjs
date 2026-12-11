@@ -213,8 +213,8 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
 
   if (isTransientError || (!await isWorkdayWizardVisible(page) && !isOnAuth && !hasModal)) {
     console.log('   🔄 Wizard not confirmed post-login — refreshing page once and waiting for full form hydration...');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-    await waitForWorkdayFormRender(page, { timeoutMs: 15000, triggerHydration: false }).catch(() => false);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayAlreadyApplied(page)) {
       console.log('   ℹ️ [finishSuccessfulLogin] Post-reload check: Candidate has ALREADY APPLIED to this job.');

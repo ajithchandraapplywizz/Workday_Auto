@@ -1512,8 +1512,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
       } catch {}
 
     } else {
-      const rawErrMsg = result?.error || result?.reason || result?.failureReason || `Submission ended with status: ${result?.status || 'failed'}`;
+      const rawErrCandidate = result?.error || result?.reason || result?.failureReason || `Submission ended with status: ${result?.status || 'failed'}`;
       let failedStep = result?.stoppedAtStep || result?.stoppedBlock || result?.step || 'Unknown Step';
+      const rawErrMsg = /successfully uploaded/i.test(rawErrCandidate)
+        ? (result?.liveError || `Validation/advance blocked on "${failedStep}"`)
+        : rawErrCandidate;
       if (/auth|login|zoho|mailbox|sign[- ]?in|verification/i.test(rawErrMsg) || result?.status === 'auth-failed' || result?.status === 'zoho_not_connected' || result?.isZohoNotConnected) {
         failedStep = 'Authentication';
       }

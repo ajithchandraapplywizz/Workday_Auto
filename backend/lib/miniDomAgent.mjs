@@ -852,6 +852,7 @@ export async function commitScopedRemediation(page, field, answer) {
         for (let idx = 0; idx < 3; idx++) {
           await spins[idx].click({ force: true }).catch(() => {});
           await spins[idx].fill(vals[idx]).catch(() => page.keyboard.type(vals[idx], { delay: 15 }).catch(() => {}));
+          if (idx === 2) await spins[idx].press('Enter').catch(() => {});
           await spins[idx].press('Tab').catch(() => {});
         }
         return true;
@@ -864,6 +865,7 @@ export async function commitScopedRemediation(page, field, answer) {
         await spins[0].press('Tab').catch(() => {});
         await spins[1].click({ force: true }).catch(() => {});
         await spins[1].fill(yyyy).catch(() => page.keyboard.type(yyyy, { delay: 15 }).catch(() => {}));
+        await spins[1].press('Enter').catch(() => {});
         await spins[1].press('Tab').catch(() => {});
         return true;
       }

@@ -33,7 +33,13 @@ import { handleWorkday, isWorkdayLogin } from './workday.mjs';
 import { handlePostSubmitCandidateHomeAuth } from './postSubmitAuth.mjs';
 import { loadProfile, mapLabelToProfileValue, resolveField, safeAskHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
 import { peekClientAnswer } from './clientAnswer.mjs';
-import { applyFailFastTimeouts, FAIL_FAST_TIMEOUT_MS } from './reliabilityGuards.mjs';
+import {
+  applyFailFastTimeouts,
+  FAIL_FAST_TIMEOUT_MS,
+  DYNAMIC_LOAD_TIMEOUT_MS,
+  MAX_PAGE_STUCK_MS,
+  extractLiveFailureContext,
+} from './reliabilityGuards.mjs';
 import { actionGuard, PROTECTED_ACTIONS, resolveJobScope, resolveTenantId } from './actionGuard.mjs';
 import { getResumePathForApply, findExistingResumeFile } from './resumeParser.mjs';
 import { buildDocumentFileName } from './fileNameUtils.mjs';
@@ -3439,6 +3445,8 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   let noProgressCount = 0;
   let repairResetCount = 0;
   const stepStuck = { name: '', count: 0, lastUnfilled: -1 };
+  let lastTrackedStep = '';
+  let pageEnteredAt = Date.now();
 
   while (currentIteration < maxSteps) {
     if (page.isClosed() || (page.context()?.browser() && !page.context().browser().isConnected())) {
@@ -3467,6 +3475,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     const refreshed = await refreshWorkdayPageOnce(page);
     let stepName = await detectWorkdayStep(page);
+    if (stepName && stepName !== 'Unknown' && stepName !== lastTrackedStep) {
+      lastTrackedStep = stepName;
+      pageEnteredAt = Date.now();
+    } else if (Date.now() - pageEnteredAt > MAX_PAGE_STUCK_MS) {
+      console.log(`  ⏱️ [PER-PAGE 3M GUARD] "${stepName || lastTrackedStep || 'Current Page'}" stuck > ${Math.round(MAX_PAGE_STUCK_MS / 1000)}s without advancing — aborting cleanly.`);
+      profile._perPageStuckTimeout = true;
+      break;
+    }
 
     if (stepName === 'Unknown' || page.url().toLowerCase().includes('autofillwithresume') || page.url().toLowerCase().includes('applywithresume')) {
       const handledResumeGateway = await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
@@ -3968,7 +3984,17 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       }
     }
   }
-  const haltShot = await takeScreenshot(page, `failed-at-${stoppedTitle.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`, profile).catch(() => null);
+  const liveCtx = await extractLiveFailureContext(page, stoppedTitle).catch(() => ({ step: stoppedTitle, errors: [], reason: '' }));
+  const finalStepLabel = (liveCtx.step && liveCtx.step !== 'Unknown') ? liveCtx.step : stoppedTitle;
+  const liveReason = liveCtx.reason
+    ? `${liveCtx.reason} (step: ${finalStepLabel})`
+    : (profile._perPageStuckTimeout
+      ? `Stuck on "${finalStepLabel}" for > 3 minutes without advancing`
+      : `wizard_did_not_reach_review (stopped at ${finalStepLabel}) [step: ${finalStepLabel}]`);
+  profile._currentStep = finalStepLabel;
+  profile._lastError = liveReason;
+
+  const haltShot = await takeScreenshot(page, `failed-at-${finalStepLabel.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`, profile).catch(() => null);
   if (haltShot) {
     profile._submissionScreenshotUrl = haltShot;
   }
@@ -3976,7 +4002,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     url: profile._canonicalJobUrl || plan?.url || page.url(),
     company: profile._company || plan?.company || '',
     status: 'failed',
-    failureReason: `wizard_did_not_reach_review (stopped at ${stoppedTitle}) [step: ${stoppedTitle}]`,
+    failureReason: liveReason,
   }).catch(() => {});
   return 'incomplete';
 }
@@ -4658,7 +4684,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   }));
   const page = existingPage || await context.newPage();
-  applyFailFastTimeouts(page, FAIL_FAST_TIMEOUT_MS);
+  applyFailFastTimeouts(page, FAIL_FAST_TIMEOUT_MS, DYNAMIC_LOAD_TIMEOUT_MS);
 
   const fieldResults = []; // for learner
   let activeProfile = profileIn;
@@ -4666,7 +4692,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
   try {
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: FAIL_FAST_TIMEOUT_MS });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: DYNAMIC_LOAD_TIMEOUT_MS });
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
       } catch {}
