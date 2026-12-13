@@ -21,6 +21,8 @@ import {
   isSupabaseConfigured,
   loadSupabaseClientSnapshot,
   upsertSupabaseAnswer,
+  hasClientWorkdayAccount,
+  recordClientWorkdayAccount,
 } from '../lib/supabaseClient.mjs';
 import {
   hydrateProfileFromApplyWizz,
@@ -204,6 +206,15 @@ export function createDefaultSupabaseResolverDeps() {
       }
       return { found: false, code: null, reason: 'otp_unavailable' };
     },
+
+    async checkWorkdayAccount({ awlId, company, tenant = '', email = '' }) {
+      return hasClientWorkdayAccount(awlId, company, email, tenant);
+    },
+
+    async recordWorkdayAccount({ awlId, company, tenant = '', email = '', status = 'signed_in' }) {
+      const saved = await recordClientWorkdayAccount(awlId, company, { email, tenant, status });
+      return { saved };
+    },
   };
 }
 
@@ -334,6 +345,41 @@ export function createSupabaseMcpApp(options) {
       timeoutMs,
     });
     res.json({ contractVersion: 1, ...result });
+  });
+
+  app.post('/coordinator/check_workday_account', async (req, res) => {
+    if (!requireCoordinatorAuth(req, res)) return;
+    const { runId, company = '', tenant = '', email = '' } = req.body || {};
+    const run = runsById.get(runId);
+    const awlId = run?.awlId || '';
+    const effectiveEmail = email || run?.profile?.personal?.email || '';
+    const fn = deps.checkWorkdayAccount || (async () => ({ hasAccount: false, account: null }));
+    const result = await fn({ awlId, company, tenant, email: effectiveEmail });
+    res.json({
+      contractVersion: 1,
+      hasAccount: Boolean(result?.hasAccount),
+      account: result?.account || null,
+    });
+  });
+
+  app.post('/coordinator/record_workday_account', async (req, res) => {
+    if (!requireCoordinatorAuth(req, res)) return;
+    const { runId, company = '', tenant = '', email = '', status = 'signed_in' } = req.body || {};
+    const run = runsById.get(runId);
+    const awlId = run?.awlId || '';
+    const effectiveEmail = email || run?.profile?.personal?.email || '';
+    const fn = deps.recordWorkdayAccount || (async () => ({ saved: false }));
+    const result = await fn({
+      awlId,
+      company,
+      tenant,
+      email: effectiveEmail,
+      status: status === 'account_created' ? 'account_created' : 'signed_in',
+    });
+    res.json({
+      contractVersion: 1,
+      saved: Boolean(result?.saved),
+    });
   });
 
   app.get('/resources/resume/:runId', async (req, res) => {
