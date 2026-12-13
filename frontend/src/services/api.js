@@ -1080,11 +1080,72 @@ export async function fetchApplicationsDynamic({
       endMs = new Date(bounds.endIso).getTime();
     }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error('Error fetching applications from job_distributions:', error);
+    let rawApps = [];
+    if (bounds && !isToday) {
+      // Past calendar date: paginate through all rows so older dates are never truncated by limit (200/300).
+      // When no explicit status filter is requested, restrict to submitted/completed rows.
+      const pageSize = 1000;
+      let from = 0;
+      let hasMorePages = true;
+      while (hasMorePages) {
+        let pageQuery = supabase
+          .from('job_distributions')
+          .select('*')
+          .order('updated_at', { ascending: false })
+          .range(from, from + pageSize - 1);
+
+        if (status && status !== 'All') {
+          const s = status.toLowerCase();
+          if (s === 'applying' || s === 'in_progress' || s === 'in_flight') {
+            pageQuery = pageQuery.in('status', ['in_progress', 'started', 'applying', 'in_flight']);
+          } else if (s === 'queued' || s === 'ready_for_review' || s === 'ready_to_review') {
+            pageQuery = pageQuery.in('status', ['ready_for_review', 'ready_to_review']).eq('is_fully_answered', true);
+          } else if (s === 'needs_answers') {
+            pageQuery = pageQuery.or('status.eq.needs_answers,is_fully_answered.eq.false');
+          } else if (s === 'submitted' || s === 'completed') {
+            pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+          } else if (s === 'already_applied') {
+            pageQuery = pageQuery.eq('status', 'already_applied');
+          } else {
+            pageQuery = pageQuery.eq('status', s);
+          }
+        } else {
+          pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+        }
+
+        if (errorCategory && errorCategory !== 'All') {
+          pageQuery = pageQuery.ilike('error_category', `${errorCategory}%`);
+        }
+        if (managerId && managerId !== 'All') {
+          pageQuery = pageQuery.eq('manager_id', managerId);
+        }
+        if (caEmail && caEmail !== 'All') {
+          pageQuery = pageQuery.or(`ca_id.eq.${caEmail},ca_email.eq.${caEmail}`);
+        }
+        if (applywizzId) {
+          pageQuery = pageQuery.eq('applywizz_id', applywizzId);
+        }
+
+        const { data: pageData, error: pageError } = await pageQuery;
+        if (pageError) {
+          console.error('Error fetching applications from job_distributions:', pageError);
+          break;
+        }
+        if (!pageData || pageData.length === 0) break;
+        rawApps.push(...pageData);
+        if (pageData.length < pageSize) {
+          hasMorePages = false;
+        } else {
+          from += pageSize;
+        }
+      }
+    } else {
+      const { data, error } = await query;
+      if (error) {
+        console.error('Error fetching applications from job_distributions:', error);
+      }
+      rawApps = data || [];
     }
-    const rawApps = data || [];
 
     // Fetch active URLs strictly from most recent batch in batch_job_queue to avoid older links
     const activeBatchUrls = await getActiveRecentBatchJobUrls().catch(() => []);
@@ -1162,10 +1223,16 @@ export async function fetchApplicationsDynamic({
     // Pending ready_for_review / queued applications must always be visible regardless of 24h age
     // so the dashboard list matches the true Supabase ready_for_review queue.
 
-    // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable
+    // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable on today
     if (bounds) {
       list = list.filter((item) => {
         const effTs = getApplicationEffectiveTimestamp(item);
+        if (!isToday) {
+          if (status && status !== 'All') {
+            return effTs >= startMs && effTs <= endMs;
+          }
+          return item.status === 'submitted' && effTs >= startMs && effTs <= endMs;
+        }
         if (item.status === 'submitted' || item.status === 'completed' || item.status === 'already_applied' || item.status === 'failed') {
           return effTs >= startMs && effTs <= endMs;
         }
@@ -2954,14 +3021,11 @@ export async function triggerAutonomousBot() {
       }
     }
 
-    // 5. Webhook call strictly to Scanner/Main services (never submitter-only URLs)
-    const backendUrls = getBackendBaseUrls();
-    const scanUrls = backendUrls.filter((u) => !/submitting/i.test(u) && !u.includes(':3002'));
-    const targetScanBases = scanUrls.length > 0 ? scanUrls : backendUrls;
-    const scanEndpoints = [];
-    for (const b of new Set(targetScanBases)) {
-      scanEndpoints.push(`${b}/api/bot/start`, `${b}/api/bot/trigger`);
-    }
+    // 5. Webhook call strictly to Scanner services (1 endpoint per service, never cross-trigger Submitter or Front-end origin)
+    const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+    const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
+    const scanUrls = backendUrls.filter((u) => /scanner[-_]?resolver/i.test(u) || u.includes(':3001'));
+    const scanEndpoints = Array.from(new Set(scanUrls)).map((b) => `${b}/api/bot/start`);
     await Promise.allSettled(
       scanEndpoints.map((ep) =>
         fetch(ep, {
@@ -3134,19 +3198,14 @@ export async function triggerSubmissionStage() {
     console.warn('Supabase bot_control error:', err);
   }
 
-  const backendUrls = getBackendBaseUrls();
+  const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+  const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
   const isLocal = isLocalEnvironment();
 
-  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002', 'http://localhost:3001'] : [])];
-  const submitUrls = baseList.filter((u) => !/scannerresolver/i.test(u) && !u.includes(':3001'));
-  const targetSubmitBases = submitUrls.length > 0 ? submitUrls : baseList;
-  const endpoints = [];
-  for (const b of new Set(targetSubmitBases)) {
-    endpoints.push(
-      `${b}/api/bot/submit/start`,
-      `${b}/api/bot/submit`
-    );
-  }
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002'] : [])];
+  // Strictly target Submitter services only (1 endpoint per service, never cross-trigger Scanner or Front-end origin)
+  const submitUrls = baseList.filter((u) => /submitting/i.test(u) || u.includes(':3002'));
+  const endpoints = Array.from(new Set(submitUrls)).map((b) => `${b}/api/bot/submit/start`);
 
   let anyApiSuccess = false;
   await Promise.allSettled(

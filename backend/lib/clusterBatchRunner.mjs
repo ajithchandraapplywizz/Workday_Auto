@@ -38,7 +38,22 @@ import { isGlobalStopRequested, setGlobalStop, isScanStopRequested, withReplicaS
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
 
+export const MAX_SCAN_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
+
 export const getServiceName = () => process.env.RAILWAY_SERVICE_NAME || (process.env.SERVICE_ROLE === 'scanner' ? ((Number(process.env.WORKER_OFFSET) || 0) > 0 ? 'Scanner_Resolver_2' : 'Scanner_Resolver_1') : ((Number(process.env.WORKER_OFFSET) || 0) > 0 ? 'Submitting_2' : 'Submitting_1'));
+
+/**
+ * Format a clear, structured failure reason preserving the exact step/page,
+ * field-level error message, and root cause detail.
+ */
+export function formatDetailedScanFailureReason(step, reason) {
+  const cleanStep = String(step || 'Unknown Step').replace(/\s+/g, ' ').trim();
+  const cleanReason = String(reason || 'Scan stopped before reaching Review').replace(/\s+/g, ' ').trim();
+  if (/stopped at|halted at/i.test(cleanReason) && cleanReason.toLowerCase().includes(cleanStep.toLowerCase())) {
+    return cleanReason.slice(0, 1000);
+  }
+  return `Stopped at "${cleanStep}" | Error/Reason: ${cleanReason}`.slice(0, 1000);
+}
 
 export function getCleanSupabaseEnv() {
   let rawUrl = String(process.env.SUPABASE_URL || '').trim();
@@ -302,6 +317,8 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     if (completedScannedUrls.has(canonicalKey)) continue;
 
     const rowAttempts = Number(row.attempt_count) || 0;
+    // Dynamically skip rows that have already exhausted MAX_SCAN_ATTEMPTS (reconciled to 'failed' by syncQueueWithScannedAndFailedJobs)
+    if (rowAttempts >= MAX_SCAN_ATTEMPTS) continue;
 
     if (!clusterMap.has(canonicalKey)) {
       const parsed = parseUrlDetails(rawUrl, tenant);
@@ -368,8 +385,8 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     // Phase 1: Only 0th-attempt links (never failed)
     filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) === 0);
   } else if (attemptPhase === 'retry') {
-    // Phase 2: Only retry links (failed >= 1 time, but under max attempts 5)
-    filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) > 0 && (c.attemptCount || 0) < 5);
+    // Phase 2: Only retry links (failed >= 1 time, but strictly under MAX_SCAN_ATTEMPTS)
+    filteredClusters = filteredClusters.filter((c) => (c.attemptCount || 0) > 0 && (c.attemptCount || 0) < MAX_SCAN_ATTEMPTS);
   }
 
   // Strict sorting:
@@ -867,12 +884,15 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
         expired: true,
       };
     } else {
-      // Non-expired failure: Check retry policy (MAX_ATTEMPTS = 5)
-      const MAX_ATTEMPTS = 5;
-      if (currentAttempts < MAX_ATTEMPTS - 1) {
-        const nextAttempt = currentAttempts + 1;
-        // Attempt 1 or 2 failed -> Re-queue without writing to failed_jobs
-        console.log(`🔁 [scan] ${company} | ${jobUrl} — attempt ${nextAttempt}/${MAX_ATTEMPTS} failed at "${leadFailStep}": ${leadFailReason}. Screenshot: ${leadProofShot || 'None'}. This link will get retry attempt ${nextAttempt + 1}/${MAX_ATTEMPTS}.`);
+      // Non-expired failure: Strict retry policy (MAX_SCAN_ATTEMPTS = 5)
+      const MAX_ATTEMPTS = MAX_SCAN_ATTEMPTS;
+      const nextAttempt = currentAttempts + 1;
+      const detailedFailReason = formatDetailedScanFailureReason(leadFailStep, leadFailReason);
+      const effectiveShot = leadProofShot || leadTask.screenshot_path || null;
+
+      if (nextAttempt < MAX_ATTEMPTS) {
+        // Attempts 1..(MAX_ATTEMPTS - 1) failed -> Re-queue to 'pending' WITH reason & screenshot saved
+        console.log(`🔁 [scan] ${company} | ${jobUrl} — attempt ${nextAttempt}/${MAX_ATTEMPTS} failed: ${detailedFailReason}. Screenshot: ${effectiveShot || 'None'}. This link will get retry attempt ${nextAttempt + 1}/${MAX_ATTEMPTS}.`);
         try {
           const urlsToRetry = Array.from(new Set([
             ...allTasks.map((t) => t.job_url || t.rawJobUrl).filter(Boolean),
@@ -883,19 +903,28 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
             const retryPatch = {
               status: 'pending',
               attempt_count: nextAttempt,
+              reason: detailedFailReason,
               worker_id: null,
               locked_at: null,
               updated_at: new Date().toISOString(),
             };
-            if (leadProofShot) {
-              retryPatch.screenshot_path = leadProofShot;
+            if (effectiveShot) {
+              retryPatch.screenshot_path = effectiveShot;
             }
             await queueDbRequest('batch_job_queue', {
               method: 'PATCH',
               query: `?job_url=eq.${encodeURIComponent(u)}`,
               prefer: 'return=minimal',
               body: retryPatch,
-            }).catch(() => {});
+            }).catch(async () => {
+              const { reason: _drop, ...fallbackPatch } = retryPatch;
+              await queueDbRequest('batch_job_queue', {
+                method: 'PATCH',
+                query: `?job_url=eq.${encodeURIComponent(u)}`,
+                prefer: 'return=minimal',
+                body: fallbackPatch,
+              }).catch(() => {});
+            });
           }
         } catch (rqErr) {
           console.warn(`⚠️ [${workerId}] Failed to update attempt_count for retry: ${rqErr.message}`);
@@ -907,7 +936,7 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
           company,
           role,
           applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
-          screenshotUrl: leadProofShot,
+          screenshotUrl: effectiveShot,
           succeeded: 0,
           failed: 0,
           total: allSiblingAwlIds.length,
@@ -915,73 +944,112 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
           retrying: true,
         };
       } else {
-        // Attempt 3 failed -> Upsert into failed_jobs ONLY if it never reached Review
-        const reachedReview = Boolean(
-          String(leadFailStep).toLowerCase().includes('review') ||
-          String(leadFailReason).toLowerCase().includes('review')
-        );
-        if (!reachedReview) {
-          const failReason = String(leadFailReason || `Scan failed after ${MAX_ATTEMPTS}/${MAX_ATTEMPTS} attempts`).slice(0, 500);
-          console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: failed (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}) | Reason: ${failReason} | Screenshot: ${leadProofShot || 'None'}`);
-          const { recordFailedJob } = await import('./supabaseClient.mjs');
-          await recordFailedJob({
-            applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
-            clientIds: allSiblingAwlIds,
-            failedClientCount: allSiblingAwlIds.length,
-            jobId: leadTask.job_id || cluster.reqId || null,
-            jobUrl,
-            company,
-            roleTitle: role,
-            failureReason: failReason,
-            failedAtStep: leadFailStep || 'Form Wizard',
-            screenshotPath: leadProofShot,
-          }).catch((e) => console.error(`❌ [${workerId}] failed_jobs write error:`, e.message || e));
-
-          if (allTaskIds.length > 0) {
-            for (const tId of allTaskIds) {
-              const failBody = {
-                status: 'failed',
-                attempt_count: MAX_ATTEMPTS,
-                screenshot_path: leadProofShot || null,
-                reason: failReason,
-                worker_id: null,
-                locked_at: null,
-                updated_at: new Date().toISOString(),
-              };
-              await queueDbRequest('batch_job_queue', {
-                method: 'PATCH',
-                query: `?id=eq.${encodeURIComponent(tId)}`,
-                prefer: 'return=minimal',
-                body: failBody,
-              }).catch(async () => {
-                const { reason: _drop, ...fallbackBody } = failBody;
-                await queueDbRequest('batch_job_queue', {
-                  method: 'PATCH',
-                  query: `?id=eq.${encodeURIComponent(tId)}`,
-                  prefer: 'return=minimal',
-                  body: fallbackBody,
-                }).catch(() => {});
-              });
+        // Attempt MAX_ATTEMPTS (5th attempt) or higher reached -> STRICTLY mark as 'failed'
+        // Guarantee screenshot is captured from live browser context if somehow missing (in-memory only -> failed-applications bucket)
+        let finalProofShot = effectiveShot;
+        if (!finalProofShot) {
+          try {
+            const { getWorkerContext } = await import('./browserLifecycle.mjs');
+            const ctx = getWorkerContext(workerId);
+            if (ctx?.page && !ctx.page.isClosed()) {
+              const buf = await ctx.page.screenshot({ type: 'png', fullPage: true, timeout: 10000 })
+                .catch(() => ctx.page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null));
+              if (buf) {
+                const { uploadStorageScreenshot } = await import('./supabaseClient.mjs');
+                const cleanId = String(allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID).replace(/["'[\]\\]/g, '').trim().toUpperCase();
+                const cleanCompany = String(company || 'workday').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+                const shotFilename = `${cleanId}_${cleanCompany}_attempt${nextAttempt}_failed_${Date.now()}.png`;
+                finalProofShot = await uploadStorageScreenshot('failed-applications', shotFilename, buf, 'image/png').catch(() => null);
+                if (finalProofShot) {
+                  console.log(`📸 [${workerId}] Mandatory Attempt ${nextAttempt}/${MAX_ATTEMPTS} failure screenshot uploaded: ${shotFilename}`);
+                }
+              }
             }
-            console.log(`   ✓ Marked batch_job_queue status as 'failed' with reason & proof screenshot (${MAX_ATTEMPTS}/${MAX_ATTEMPTS} attempts exhausted).`);
-          }
-        } else {
-          console.log(`ℹ️ [${workerId}] Link reached Review step ("${leadFailStep}"). Marking batch_job_queue as scanned.`);
-          for (const tId of allTaskIds) {
-            await queueDbRequest('batch_job_queue', {
-              method: 'PATCH',
-              query: `?id=eq.${encodeURIComponent(tId)}`,
-              prefer: 'return=minimal',
-              body: {
-                status: 'scanned',
-                screenshot_path: leadProofShot || null,
-                worker_id: null,
-                locked_at: null,
-                updated_at: new Date().toISOString(),
-              },
-            }).catch(() => {});
+          } catch (shotErr) {
+            console.warn(`⚠️ [${workerId}] Mandatory Attempt ${nextAttempt}/${MAX_ATTEMPTS} screenshot fallback error: ${shotErr.message}`);
           }
         }
+        if (!finalProofShot) {
+          console.warn(`⚠️ [${workerId}] [MANDATORY SCREENSHOT MISSING] No screenshot buffer available after Attempt ${nextAttempt}/${MAX_ATTEMPTS} for ${jobUrl}`);
+        }
+
+        const exhaustedAttemptCount = Math.max(nextAttempt, MAX_ATTEMPTS);
+        const failReason = `${detailedFailReason} (${exhaustedAttemptCount}/${MAX_ATTEMPTS} attempts exhausted)`.slice(0, 1000);
+        console.log(`[SCANNER] [${workerId}] [${allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID}] Company: ${company} | Status: failed (${exhaustedAttemptCount}/${MAX_ATTEMPTS}) | Reason: ${failReason} | Screenshot: ${finalProofShot || 'None'}`);
+
+        const { recordFailedJob } = await import('./supabaseClient.mjs');
+        await recordFailedJob({
+          applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+          clientIds: allSiblingAwlIds,
+          failedClientCount: allSiblingAwlIds.length,
+          jobId: leadTask.job_id || cluster.reqId || null,
+          jobUrl,
+          company,
+          roleTitle: role,
+          failureReason: failReason,
+          failedAtStep: leadFailStep || 'Form Wizard',
+          screenshotPath: finalProofShot,
+        }).catch((e) => console.error(`❌ [${workerId}] failed_jobs write error:`, e.message || e));
+
+        // Mark ALL rows for this cluster/URL as 'failed' so none remain stuck in 'pending'
+        const urlsToFail = Array.from(new Set([
+          ...allTasks.map((t) => t.job_url || t.rawJobUrl).filter(Boolean),
+          jobUrl,
+          ...(cluster.rawUrls || []),
+        ]));
+        for (const u of urlsToFail) {
+          const failBody = {
+            status: 'failed',
+            attempt_count: exhaustedAttemptCount,
+            screenshot_path: finalProofShot || null,
+            reason: failReason,
+            worker_id: null,
+            locked_at: null,
+            updated_at: new Date().toISOString(),
+          };
+          await queueDbRequest('batch_job_queue', {
+            method: 'PATCH',
+            query: `?job_url=eq.${encodeURIComponent(u)}&status=neq.scanned&status=neq.already_scanned&status=neq.submitted`,
+            prefer: 'return=minimal',
+            body: failBody,
+          }).catch(async () => {
+            const { reason: _drop, ...fallbackBody } = failBody;
+            await queueDbRequest('batch_job_queue', {
+              method: 'PATCH',
+              query: `?job_url=eq.${encodeURIComponent(u)}&status=neq.scanned&status=neq.already_scanned&status=neq.submitted`,
+              prefer: 'return=minimal',
+              body: fallbackBody,
+            }).catch(() => {});
+          });
+        }
+        if (allTaskIds.length > 0 && !allTaskIds.some((id) => String(id).includes(':::'))) {
+          for (const tId of allTaskIds) {
+            const failBody = {
+              status: 'failed',
+              attempt_count: exhaustedAttemptCount,
+              screenshot_path: finalProofShot || null,
+              reason: failReason,
+              worker_id: null,
+              locked_at: null,
+              updated_at: new Date().toISOString(),
+            };
+            await queueDbRequest('batch_job_queue', {
+              method: 'PATCH',
+              query: `?id=eq.${encodeURIComponent(tId)}&status=neq.scanned&status=neq.already_scanned&status=neq.submitted`,
+              prefer: 'return=minimal',
+              body: failBody,
+            }).catch(async () => {
+              const { reason: _drop, ...fallbackBody } = failBody;
+              await queueDbRequest('batch_job_queue', {
+                method: 'PATCH',
+                query: `?id=eq.${encodeURIComponent(tId)}&status=neq.scanned&status=neq.already_scanned&status=neq.submitted`,
+                prefer: 'return=minimal',
+                body: fallbackBody,
+              }).catch(() => {});
+            });
+          }
+        }
+        console.log(`   ✓ Marked batch_job_queue status as 'failed' with detailed reason & proof screenshot (${exhaustedAttemptCount}/${MAX_ATTEMPTS} attempts exhausted).`);
 
         return {
           workerId,
@@ -989,12 +1057,13 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
           company,
           role,
           applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
-          screenshotUrl: leadProofShot,
+          screenshotUrl: finalProofShot,
           succeeded: 0,
           failed: allSiblingAwlIds.length,
           total: allSiblingAwlIds.length,
           scrapedQaCount: 0,
           expired: false,
+          failureReason: failReason,
         };
       }
     }
@@ -1991,10 +2060,10 @@ export async function runClusterBatchRunner({
   }
 
   // ── PHASE 2: Post-Pass Retries (Shared Across Free Workers) ──
-  // Process any links that failed on previous attempts (attempt_count > 0 && attempt_count < 3)
+  // Process any links that failed on previous attempts (attempt_count > 0 && attempt_count < MAX_SCAN_ATTEMPTS)
   if (!await isClusterStopRequested()) {
     let retryPass = 1;
-    const MAX_RETRY_PASSES = 2; // Up to 2 passes to cover Attempt 2 and Attempt 3
+    const MAX_RETRY_PASSES = Math.max(1, MAX_SCAN_ATTEMPTS - 1); // Up to 4 passes to cover Attempts 2, 3, 4, and 5
 
     while (retryPass <= MAX_RETRY_PASSES) {
       if (await isClusterStopRequested()) break;

@@ -3867,6 +3867,106 @@ async function fillSelfIdentifyDisability(page, profile) {
  * Fill all Self Identify fields in order: Language → Name → Date → Disability.
  * @returns {Promise<boolean>}
  */
+/**
+ * Real human-like keyboard fill + Enter commit for Workday CC-305 Date field.
+ * Workday's 3-part spinbutton ignores raw JS `.value` writes; typing into each
+ * segment and pressing Enter on Year commits the value into Workday's internal state.
+ */
+async function fillAndCommitSelfIdentifyDate(page, todayMMDDYYYY) {
+  const match = String(todayMMDDYYYY || '').match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!match) return false;
+  const [, mm, dd, yyyy] = match;
+
+  const findVisible = async (selectors) => {
+    for (const sel of selectors) {
+      const loc = page.locator(sel).first();
+      if (await loc.isVisible({ timeout: 300 }).catch(() => false)) return loc;
+    }
+    return null;
+  };
+
+  let mLoc = await findVisible([
+    'input[data-automation-id*="dateSectionMonth" i]',
+    'input[data-automation-id*="Month-input" i]',
+    'input[aria-label*="month" i]',
+  ]);
+  let dLoc = await findVisible([
+    'input[data-automation-id*="dateSectionDay" i]',
+    'input[data-automation-id*="Day-input" i]',
+    'input[aria-label*="day" i]',
+  ]);
+  let yLoc = await findVisible([
+    'input[data-automation-id*="dateSectionYear" i]',
+    'input[data-automation-id*="Year-input" i]',
+    'input[aria-label*="year" i]',
+  ]);
+
+  if (!mLoc || !dLoc || !yLoc) {
+    const spins = page.locator('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])');
+    if ((await spins.count().catch(() => 0)) >= 3) {
+      mLoc = spins.nth(0);
+      dLoc = spins.nth(1);
+      yLoc = spins.nth(2);
+    }
+  }
+
+  const isDateCommitted = async () => {
+    const st = await readSelfIdentifyFieldStatus(page).catch(() => ({}));
+    return Boolean(st?.date && !/^m+\/d+\/y+$/i.test(String(st.date).trim()));
+  };
+
+  const typeSegment = async (loc, digits, commitWithEnter = false) => {
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+    await loc.click({ force: true }).catch(() => {});
+    await loc.press('Control+a').catch(() => {});
+    await loc.press('Backspace').catch(() => {});
+    await loc.pressSequentially(digits, { delay: 30 }).catch(async () => {
+      await loc.fill(digits).catch(() => {});
+    });
+    if (commitWithEnter) {
+      await loc.press('Enter').catch(() => {});
+      await page.waitForTimeout(150).catch(() => {});
+    }
+    await loc.press('Tab').catch(() => {});
+  };
+
+  if (mLoc && dLoc && yLoc) {
+    await typeSegment(mLoc, mm, false);
+    await typeSegment(dLoc, dd, false);
+    await typeSegment(yLoc, yyyy, true);
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    if (await isDateCommitted()) return true;
+
+    // One targeted retry pressing Enter on the active year segment
+    await yLoc.click({ force: true }).catch(() => {});
+    await yLoc.press('Control+a').catch(() => {});
+    await yLoc.pressSequentially(yyyy, { delay: 30 }).catch(() => {});
+    await yLoc.press('Enter').catch(() => {});
+    await page.waitForTimeout(150).catch(() => {});
+    await yLoc.press('Tab').catch(() => {});
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    return await isDateCommitted();
+  }
+
+  const singleDate = await findVisible([
+    'input[type="date"]',
+    '[data-automation-id*="dateSection"] input[type="text"]',
+    'input[aria-label*="date" i]',
+  ]);
+  if (singleDate) {
+    await singleDate.scrollIntoViewIfNeeded().catch(() => {});
+    await singleDate.click({ force: true }).catch(() => {});
+    await singleDate.fill(todayMMDDYYYY).catch(() => {});
+    await singleDate.press('Enter').catch(() => {});
+    await page.waitForTimeout(150).catch(() => {});
+    await singleDate.press('Tab').catch(() => {});
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    return await isDateCommitted();
+  }
+
+  return false;
+}
+
 export async function ensureSelfIdentifyComplete(page, profile) {
   console.log('  📋 Self Identify (OFCCP CC-305) — single structured pass...');
   await waitForDomSettled(page, { timeout: 600 });
@@ -3899,53 +3999,10 @@ export async function ensureSelfIdentifyComplete(page, profile) {
   }
 
   if (missing.includes('Date')) {
-    const [, mm, dd, yyyy] = today.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
-    const monthVal = String(Number(mm));
-    const dayVal = String(Number(dd));
-    const yearVal = yyyy;
-
-    await page.evaluate(({ monthVal, dayVal, yearVal, fullDate }) => {
-      function setInputVal(el, val) {
-        if (!el) return false;
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-        if (setter) {
-          setter.call(el, val);
-        } else {
-          el.value = val;
-        }
-        el.setAttribute('aria-valuenow', String(val));
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
-        return true;
-      }
-      const mInput = document.querySelector('input[data-automation-id*="dateSectionMonth" i], input[data-automation-id*="Month-input" i], input[aria-label*="month" i]');
-      const dInput = document.querySelector('input[data-automation-id*="dateSectionDay" i], input[data-automation-id*="Day-input" i], input[aria-label*="day" i]');
-      const yInput = document.querySelector('input[data-automation-id*="dateSectionYear" i], input[data-automation-id*="Year-input" i], input[aria-label*="year" i]');
-      if (mInput && dInput && yInput) {
-        setInputVal(mInput, monthVal);
-        setInputVal(dInput, dayVal);
-        setInputVal(yInput, yearVal);
-        return;
-      }
-      const spinInputs = Array.from(document.querySelectorAll('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])'));
-      if (spinInputs.length >= 3) {
-        setInputVal(spinInputs[0], monthVal);
-        setInputVal(spinInputs[1], dayVal);
-        setInputVal(spinInputs[2], yearVal);
-        return;
-      }
-      const singleInput = document.querySelector('input[type="date"], [data-automation-id*="dateSection"] input[type="text"]');
-      if (singleInput) {
-        setInputVal(singleInput, fullDate);
-      }
-    }, { monthVal, dayVal, yearVal, fullDate: today }).catch(() => {});
-    const dateCommitTarget = page.locator('input[data-automation-id*="dateSectionYear" i], input[role="spinbutton"], input[type="date"]').last();
-    if (await dateCommitTarget.isVisible({ timeout: 400 }).catch(() => false)) {
-      await dateCommitTarget.focus().catch(() => {});
-      await dateCommitTarget.press('Enter').catch(() => {});
-      await dateCommitTarget.press('Tab').catch(() => {});
-    }
+    const committed = await fillAndCommitSelfIdentifyDate(page, today);
+    console.log(committed
+      ? `    ✅ [date] Self Identify repair committed Date ← "${today}" (keyboard + Enter verified)`
+      : `    ⚠️ [date] Self Identify repair could not verify Date ← "${today}" in DOM`);
   }
 
   if (missing.includes('Disability')) {
@@ -4004,99 +4061,14 @@ export async function handleSelfIdentifyStep(page, profile) {
     }
   }
 
-  // 3. Date: Robust atomic fill handling both 3-part date inputs and single date inputs
-  let dateOk = false;
-  const [, mm, dd, yyyy] = today.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
-  const monthVal = String(Number(mm));
-  const dayVal = String(Number(dd));
-  const yearVal = yyyy;
-
-  // Direct atomic DOM injection first (fastest, zero-scroll, sets React state & events)
-  const domDateSet = await page.evaluate(({ monthVal, dayVal, yearVal, fullDate }) => {
-    function setInputVal(el, val) {
-      if (!el) return false;
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      if (setter) {
-        setter.call(el, val);
-      } else {
-        el.value = val;
-      }
-      el.setAttribute('aria-valuenow', String(val));
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      el.dispatchEvent(new Event('blur', { bubbles: true }));
-      return true;
-    }
-
-    const mInput = document.querySelector('input[data-automation-id*="dateSectionMonth" i], input[data-automation-id*="Month-input" i], input[aria-label*="month" i]');
-    const dInput = document.querySelector('input[data-automation-id*="dateSectionDay" i], input[data-automation-id*="Day-input" i], input[aria-label*="day" i]');
-    const yInput = document.querySelector('input[data-automation-id*="dateSectionYear" i], input[data-automation-id*="Year-input" i], input[aria-label*="year" i]');
-    if (mInput && dInput && yInput) {
-      setInputVal(mInput, monthVal);
-      setInputVal(dInput, dayVal);
-      setInputVal(yInput, yearVal);
-      return true;
-    }
-
-    const spinInputs = Array.from(document.querySelectorAll('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])'));
-    if (spinInputs.length >= 3) {
-      setInputVal(spinInputs[0], monthVal);
-      setInputVal(spinInputs[1], dayVal);
-      setInputVal(spinInputs[2], yearVal);
-      return true;
-    }
-
-    const singleInput = document.querySelector('input[type="date"], [data-automation-id*="dateSection"] input[type="text"]');
-    if (singleInput) {
-      setInputVal(singleInput, fullDate);
-      return true;
-    }
-
-    return false;
-  }, { monthVal, dayVal, yearVal, fullDate: today }).catch(() => false);
-
-  if (domDateSet) {
-    const dateCommitTarget = page.locator('input[data-automation-id*="dateSectionYear" i], input[role="spinbutton"], input[type="date"]').last();
-    if (await dateCommitTarget.isVisible({ timeout: 400 }).catch(() => false)) {
-      await dateCommitTarget.focus().catch(() => {});
-      await dateCommitTarget.press('Enter').catch(() => {});
-      await dateCommitTarget.press('Tab').catch(() => {});
-    }
-    dateOk = true;
-    console.log(`    ✅ [date] Date ← "${today}" (atomic DOM fill + Enter commit)`);
+  // 3. Date: Real human keyboard typing + Enter commit (and DOM verification)
+  let dateOk = await fillAndCommitSelfIdentifyDate(page, today);
+  if (dateOk) {
+    console.log(`    ✅ [date] Date ← "${today}" (keyboard + Enter verified)`);
     recordField(profile, 'Date', today);
     filled++;
   } else {
-    // Native Playwright locators fallback if DOM evaluation did not find inputs
-    const spinLocators = page.locator('input[role="spinbutton"], input[data-automation-id*="dateSectionMonth" i], input[data-automation-id*="dateSectionDay" i], input[data-automation-id*="dateSectionYear" i]');
-    const spinCount = await spinLocators.count().catch(() => 0);
-    if (spinCount >= 3) {
-      try {
-        await spinLocators.nth(0).fill(monthVal).catch(() => {});
-        await spinLocators.nth(1).fill(dayVal).catch(() => {});
-        await spinLocators.nth(2).fill(yearVal).catch(() => {});
-        await spinLocators.nth(2).press('Enter').catch(() => {});
-        await spinLocators.nth(2).press('Tab').catch(() => {});
-        dateOk = true;
-        console.log(`    ✅ [date] Date ← "${today}" (native spinbuttons)`);
-        recordField(profile, 'Date', today);
-        filled++;
-      } catch (dateErr) {
-        console.warn(`    ⚠️ [date] Native spinbutton fill note: ${dateErr?.message || dateErr}`);
-      }
-    }
-
-    if (!dateOk) {
-      const singleDate = page.locator('input[type="date"], input[aria-label*="date" i]').first();
-      if (await singleDate.isVisible({ timeout: 500 }).catch(() => false)) {
-        await singleDate.fill(today).catch(() => {});
-        await singleDate.press('Tab').catch(() => {});
-        dateOk = true;
-        console.log(`    ✅ [date] Date ← "${today}" (single date input)`);
-        recordField(profile, 'Date', today);
-        filled++;
-      }
-    }
+    console.warn(`    ⚠️ [date] Date ← "${today}" not yet verified via keyboard — falling back`);
   }
 
   // Fallback to DOM injection if native locators were not visible

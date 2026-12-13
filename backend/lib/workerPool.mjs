@@ -1817,16 +1817,19 @@ export async function executeWorkerTask({
     }
 
     const detailedDiagnostic = pageVisibleErrors.length > 0
-      ? pageVisibleErrors.join(' | ').slice(0, 300)
+      ? pageVisibleErrors.join(' | ').slice(0, 500)
       : (profile?._lastFailureReason || null);
 
     let fullFailureReason = null;
     if (status === 'already_applied') {
       fullFailureReason = completionShotUrl ? `[screenshot: ${completionShotUrl}]` : null;
     } else if (!isSuccessStatus) {
-      fullFailureReason = detailedDiagnostic
-        ? `${status} at ${stoppedBlock}: ${detailedDiagnostic}`
-        : `wizard_did_not_reach_review (stopped at ${stoppedBlock}) [step: ${stoppedBlock}]`;
+      const combinedReason = (pageVisibleErrors.length > 0 && profile?._lastFailureReason && !pageVisibleErrors.join(' ').includes(profile._lastFailureReason.slice(0, 30)))
+        ? `${pageVisibleErrors.join(' | ')} (Cause: ${profile._lastFailureReason})`.slice(0, 700)
+        : detailedDiagnostic;
+      fullFailureReason = combinedReason
+        ? `Stopped at "${stoppedBlock}" | Error/Reason: ${combinedReason}`
+        : `Stopped at "${stoppedBlock}" | Error/Reason: wizard_did_not_reach_review`;
       if (completionShotUrl) {
         fullFailureReason += ` [screenshot: ${completionShotUrl}]`;
       }
@@ -1856,7 +1859,7 @@ export async function executeWorkerTask({
       TASK_ATTEMPTS.set(taskKey, attemptNum);
     }
 
-    const MAX_ATTEMPTS = 10;
+    const MAX_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
     const isMiddleStepFailure = !isSuccessStatus && !isExpired;
     const shouldRetryMiddleStep = isMiddleStepFailure && attemptNum < MAX_ATTEMPTS;
 

@@ -708,11 +708,27 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
         || profile?.personal?.mobile_number
         || profile?._dbClient?.mobile_number
         || profile?._dbClient?.phone
+        || profile?._applyWizzClientContext?.additional_information?.primary_phone
+        || profile?._applyWizzClientContext?.client?.callable_phone
+        || profile?._applyWizzClientContext?.client?.phone
         || ''
       ).trim();
-      const cleanDigits = phoneVal.replace(/\D/g, '').slice(-10);
+      const rawDigits = phoneVal.replace(/\D/g, '');
+      // Strip leading US country code '1' only when 11 digits start with 1
+      const cleanDigits = (rawDigits.length === 11 && rawDigits.startsWith('1'))
+        ? rawDigits.slice(1)
+        : rawDigits.slice(-10);
+      const isLengthError = /length|valid\s*format|does\s*not\s*match\s*valid\s*numbers/i.test(text);
       if (!cleanDigits || cleanDigits.length < 7 || cleanDigits === '5102662606') {
         return false;
+      }
+      if (isLengthError && cleanDigits.length !== 10) {
+        const codeBtnText = await page.locator('button[data-automation-id*="countryPhoneCode" i], button[aria-label*="country phone code" i]').first().textContent({ timeout: 400 }).catch(() => '');
+        const isUsRegion = !codeBtnText || /\+1\b|united\s*states|canada/i.test(codeBtnText);
+        if (isUsRegion) {
+          console.log(`    ⚠️ [Phone Repair] Invalid US/CA phone length (${cleanDigits.length} digits) — stopping repeated re-fill.`);
+          return false;
+        }
       }
       try {
         const phoneInput = page.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]')

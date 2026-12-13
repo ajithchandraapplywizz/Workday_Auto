@@ -160,10 +160,7 @@ export default function DeveloperDashboard() {
     if (silent && typeof document !== 'undefined' && document.hidden) return;
     const seq = ++loadSeqRef.current;
     const todayStr = getTodayDateStr();
-    const effectiveDate = (!date || date !== todayStr) ? todayStr : date;
-    if (setDate && effectiveDate !== date && timeframe === 'day') {
-      setDate(todayStr, false);
-    }
+    const effectiveDate = date || todayStr;
     if (!silent) setLoading(true);
     try {
       const [kpiRes, workerRes, appsRes, queueRes, daemonRes] = await Promise.all([
@@ -217,7 +214,7 @@ export default function DeveloperDashboard() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [date, timeframe, setDate]);
+  }, [date, timeframe]);
 
   const loadDynamicDataRef = useRef(loadDynamicData);
   useEffect(() => {
@@ -822,7 +819,7 @@ export default function DeveloperDashboard() {
           stage: prev.isSubmitting ? 'parallel' : 'scanning',
         },
       }));
-      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'scanning'));
+      setActiveBatchView('scanning');
       const res = await triggerAutonomousBot();
       if (res.success) {
         setTriggerToast({
@@ -969,7 +966,7 @@ export default function DeveloperDashboard() {
           stage: prev.isScanning ? 'parallel' : 'submitting',
         },
       }));
-      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'submitting'));
+      setActiveBatchView('submitting');
       const res = await triggerSubmissionStage();
       if (res.success) {
         setTriggerToast({
