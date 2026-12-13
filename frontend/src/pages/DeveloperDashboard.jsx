@@ -152,13 +152,17 @@ export default function DeveloperDashboard() {
   }, [syncStatus]);
 
   const loadSeqRef = useRef(0);
+  const inFlightLoadRef = useRef(false);
   const realtimeDebounceRef = useRef(null);
 
   // Dynamic data loading function with visibility awareness & stale-response protection
   const loadDynamicData = useCallback(async (silent = false) => {
     // Guard: never poll if user is on another browser tab or window is minimized
     if (silent && typeof document !== 'undefined' && document.hidden) return;
+    // Guard: never let background polling / realtime events cancel an in-flight load (prevents KPIs staying stuck at 0)
+    if (silent && inFlightLoadRef.current) return;
     const seq = ++loadSeqRef.current;
+    inFlightLoadRef.current = true;
     const todayStr = getTodayDateStr();
     const effectiveDate = date || todayStr;
     if (!silent) setLoading(true);
@@ -212,6 +216,9 @@ export default function DeveloperDashboard() {
     } catch (err) {
       console.error('Error loading developer dynamic data:', err);
     } finally {
+      if (seq === loadSeqRef.current) {
+        inFlightLoadRef.current = false;
+      }
       if (!silent) setLoading(false);
     }
   }, [date, timeframe]);

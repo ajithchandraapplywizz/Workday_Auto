@@ -1537,8 +1537,8 @@ export function getBackendBaseUrls() {
         add('http://localhost:3002');
       }
     } else {
-      // In production HTTPS, use same-origin relative API to avoid Mixed Content browser blocks
-      add(window.location.origin);
+      // Do NOT add window.location.origin in production HTTPS: the Front-end container has no backend daemon,
+      // so polling /api/bot/status on it spams Vite proxy ECONNREFUSED (HTTP 503).
     }
   }
   if (typeof import.meta !== 'undefined' && import.meta.env) {
