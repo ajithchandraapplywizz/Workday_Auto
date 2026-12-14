@@ -754,6 +754,38 @@ export async function runClusterWorker(workerId, cluster, options = {}) {
     leadFailReason = result?.failureReason || result?.error || result?.reason || result?.status || 'Scan stopped before review';
     leadFailStep = result?.stoppedAtStep || 'Form Wizard';
 
+    const isHostResourceError = Boolean(
+      result?.status === 'resource_cooldown' ||
+      result?.isHostResourceError ||
+      /HOST_RESOURCE_EXHAUSTION|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|fork:\s*Resource temporarily unavailable|ENOMEM|EACCES/i.test(String(leadFailReason || ''))
+    );
+
+    if (isHostResourceError) {
+      console.warn(`\n⚠️ [${workerId}] Host resource exhaustion detected (${String(leadFailReason).slice(0, 160)}). Halting sibling cascade for "${company}", enforcing single-browser fallback, and returning task(s) to pending WITHOUT burning attempts.`);
+      try {
+        const { triggerScannerCrashFallback, cleanupOrphanChromeProcesses } = await import('./browserLifecycle.mjs');
+        triggerScannerCrashFallback(String(leadFailReason).slice(0, 120));
+        cleanupOrphanChromeProcesses();
+      } catch {}
+      if (allTaskIds.length > 0) {
+        await resetClusterTasksToPending(allTaskIds).catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 5000));
+      return {
+        workerId,
+        jobUrl,
+        company,
+        role,
+        applywizzId: allSiblingAwlIds[0] || MOCK_SCAN_CLIENT_ID,
+        screenshotUrl: null,
+        succeeded: 0,
+        failed: 0,
+        total: allSiblingAwlIds.length,
+        scrapedQaCount: 0,
+        resourceCooldown: true,
+      };
+    }
+
     if (deadJob) {
       console.log(`❌ [${workerId}] Genuine job expiration confirmed on Workday — skipping remaining sibling candidates.`);
       break;

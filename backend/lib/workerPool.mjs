@@ -25,7 +25,7 @@ import { resolveCompanyEmail, stripWorkdayQuestionLabel, parseAddress } from './
 import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
 import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace } from './supabaseClient.mjs';
-import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, triggerScannerCrashFallback, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 import { createClient } from '@supabase/supabase-js';
@@ -640,6 +640,9 @@ export async function executeWorkerTask({
       } catch (launchErr) {
         const isHostResourceError = /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|Failed to launch|Target page, context or browser has been closed|Target page|closed|ENOMEM/i.test(launchErr?.message || '');
         console.warn(`⚠️ [${workerId}] Browser launch attempt ${launchAttempt}/2 failed: ${launchErr.message}`);
+        if (isHostResourceError) {
+          triggerScannerCrashFallback(launchErr.message);
+        }
         // Safe cleanup: only reap orphan Chrome if zero active browsers are running
         cleanupOrphanChromeProcesses();
         if (launchAttempt < 2) {

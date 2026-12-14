@@ -296,13 +296,13 @@ export function getDynamicMaxBrowsers(workerId = null) {
     }
     const isScanRole = (process.env.SERVICE_ROLE === 'scanner' || process.env.ROLE === 'scanner') ||
       Boolean(workerId && String(workerId).includes('scan'));
-    if (isScanRole) {
-      if (scannerCrashFallback) return 1;
+    if (isScanRole && process.env.ALLOW_MULTI_BROWSER_IN_CONTAINER === 'true' && !scannerCrashFallback) {
       const scanCount = Number(process.env.SCAN_WORKER_COUNT) ||
         Number(process.env.SCAN_WORKERS) ||
         Number(process.env.WORKER_COUNT) || 2;
       return Math.max(1, Math.floor(scanCount));
     }
+    // Strict MAX_ACTIVE_BROWSERS = 1 per Linux/Railway container to prevent fork() / pthread_create (11) exhaustion
     return 1;
   }
 
