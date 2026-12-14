@@ -730,6 +730,41 @@ export async function repairRequiredFieldsFromErrors(page, profile, stepName = '
           return false;
         }
       }
+      if (isLengthError && cleanDigits.length === 10) {
+        try {
+          const codeContainer = page.locator('[data-automation-id="formField-country-phone-code"], [data-automation-id*="country-phone-code" i], [data-automation-id*="countryPhoneCode" i], #phoneNumber--countryPhoneCode').first();
+          if (await codeContainer.isVisible({ timeout: 400 }).catch(() => false)) {
+            const codeText = (await codeContainer.textContent({ timeout: 400 }).catch(() => '')) || '';
+            const wantCountry = String(profile?.personal?.country || 'United States of America');
+            const isUsCandidate = /united\s*states|usa|\bus\b/i.test(wantCountry);
+            if (isUsCandidate && !/\+1\b|united\s*states/i.test(codeText)) {
+              console.log(`    🌐 [Phone Repair] Country Phone Code "${codeText.replace(/\s+/g, ' ').trim()}" mismatches US candidate — switching to United States of America (+1)...`);
+              const delBtn = codeContainer.locator('[data-automation-id="DELETE_charm"], button[aria-label*="remove" i]').first();
+              if (await delBtn.isVisible({ timeout: 300 }).catch(() => false)) {
+                await delBtn.click({ force: true }).catch(() => {});
+                await page.waitForTimeout(200);
+              }
+              const codeInput = codeContainer.locator('input:not([type="hidden"])').first();
+              if (await codeInput.isVisible({ timeout: 400 }).catch(() => false)) {
+                await codeInput.click({ force: true }).catch(() => {});
+                await codeInput.fill('United States of America (+1)').catch(() => {});
+                await codeInput.press('Enter').catch(() => {});
+                await page.waitForTimeout(500);
+              } else {
+                const btn = codeContainer.locator('button').first();
+                const target = (await btn.count()) ? btn : codeContainer;
+                await target.click({ force: true }).catch(() => {});
+                await page.waitForTimeout(300);
+              }
+              const usOpt = page.locator('[role="option"], [role="listbox"] li, [data-automation-id="promptOption"]').filter({ hasText: /United States of America\s*\(\+1\)/i }).first();
+              if (await usOpt.isVisible({ timeout: 1500 }).catch(() => false)) {
+                await usOpt.click({ force: true }).catch(() => {});
+                await page.waitForTimeout(250);
+              }
+            }
+          }
+        } catch {}
+      }
       try {
         const phoneInput = page.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]')
           .or(page.locator('input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i])'))

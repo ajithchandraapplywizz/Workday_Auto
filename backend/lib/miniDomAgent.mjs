@@ -153,6 +153,13 @@ export async function inspectUncommittedOrErrorFields(page) {
         if (!label && labelEl) {
           label = cleanText(labelEl.textContent);
         }
+        // If a date spinbutton group inherited an outer label like "Language", prefer the closest formField label
+        if (label && /^language$/i.test(label) && container.querySelector('[role="spinbutton"], input[data-automation-id*="dateSection"]')) {
+          const dateField = container.querySelector('[data-automation-id*="date" i]')?.closest('[data-automation-id*="formField"]');
+          const dateLbl = dateField?.querySelector('label, legend');
+          if (dateLbl) label = cleanText(dateLbl.textContent);
+          else label = 'Date';
+        }
         if (label) {
           label = label
             .replace(/^\*+|\*+$/g, '')
@@ -1254,6 +1261,8 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
           if (
             synthesis.source !== 'scan_bypass'
             && synthesis.source !== 'stage2_resolved_answers'
+            && synthesis.source !== 'tier5_worst_case_na'
+            && synthesis.source !== 'tier5_worst_case_none'
             && !isComplianceSensitive(field.label)
           ) {
             feedbackEntries.push({

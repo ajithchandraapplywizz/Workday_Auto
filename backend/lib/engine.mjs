@@ -2456,11 +2456,21 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
   await runStepDomPrep(page, stepName, profile);
 
   const unfilledAfterPrep = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+  const hasActiveDomErrors = await page.evaluate(() => {
+    const errs = document.querySelectorAll('[data-automation-id*="error" i], [role="alert"], [aria-invalid="true"]');
+    return Array.from(errs).some((el) => el.offsetParent !== null && (el.textContent || '').trim().length > 0);
+  }).catch(() => false);
+
   if (unfilledAfterPrep > 0) {
     await runWorkdayQuestionWorkflow(page, profile, plan, stepName, {
       maxPasses: /application questions/i.test(stepName) ? 3 : 2,
       maxOuterPasses: 1,
     });
+  } else if (hasActiveDomErrors) {
+    console.log(`  🔧 "${stepName}" has active error banner(s) or failed advance — running full-DOM Mini DOM Agent repair...`);
+    const { runMiniDomRemediation } = await import('./miniDomAgent.mjs');
+    await runMiniDomRemediation(page, profile, stepName, { isScanMode: false }).catch(() => {});
+    await verifyAndRepairPageValidation(page, stepName).catch(() => {});
   } else {
     console.log(`  ✓ "${stepName}" — all required fields verified & satisfied (skipping redundant orchestrator cycles)`);
   }
