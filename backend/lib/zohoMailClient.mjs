@@ -1,5 +1,5 @@
 /**
- * zohoMailClient.mjs — Integration with Zoho Mail Reader on Render
+ * zohoMailClient.mjs — Integration with Zoho Mail Reader on AWS
  *
  * Provides real-time polling of client mailboxes for Workday confirmation links,
  * account activation URLs, password reset links, and 6-digit OTP codes.
@@ -8,7 +8,7 @@
 import { sanitizeWorkdayUrl } from './workdayVerification.mjs';
 export { sanitizeWorkdayUrl };
 
-const ZOHO_BASE_URL = process.env.ZOHO_MAIL_READER_HOST || process.env.ZOHO_MAIL_READER_URL || 'https://zoho-mail-reader.onrender.com';
+const ZOHO_BASE_URL = process.env.ZOHO_MAIL_READER_HOST || process.env.ZOHO_MAIL_READER_URL || 'https://mailreader.applywizz.ai';
 const BASE_UI_URL = `${ZOHO_BASE_URL}/api/zoho/ui`;
 
 let adminCookies = '';
@@ -107,7 +107,7 @@ export function extractLinks(html, text) {
 
 /**
  * Endpoint 1: List all accounts registered in Zoho and connection status.
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/users
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/users
  */
 export async function listZohoUsers({ forceRefresh = false } = {}) {
   const now = Date.now();
@@ -195,7 +195,7 @@ export async function ensureZohoAdminLogin() {
 
 /**
  * Endpoint 2: Get candidate inbox messages.
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/inbox?email={CANDIDATE_EMAIL}&limit={LIMIT}&start={START}
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/inbox?email={CANDIDATE_EMAIL}&limit={LIMIT}&start={START}
  */
 export async function getZohoInbox(email, { limit = 5, start = 1, silent = false } = {}) {
   if (!email) return null;
@@ -213,7 +213,7 @@ export async function getZohoInbox(email, { limit = 5, start = 1, silent = false
 
 /**
  * Endpoint 3: Get full message body (HTML and plain text).
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/message?email={EMAIL}&accountId={ACCOUNT_ID}&folderId={FOLDER_ID}&messageId={MESSAGE_ID}
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/message?email={EMAIL}&accountId={ACCOUNT_ID}&folderId={FOLDER_ID}&messageId={MESSAGE_ID}
  */
 export async function getZohoMessage(email, { accountId, folderId, messageId }) {
   if (!email || !folderId || !messageId) return null;

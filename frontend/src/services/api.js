@@ -383,7 +383,7 @@ export async function checkAllApiHealth() {
 
         // 2. Probe with no-cors mode (avoids browser console CORS blocked error)
         try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online (HTTP 200)' };
         } catch {
@@ -410,7 +410,7 @@ export async function checkAllApiHealth() {
         } catch { }
 
         try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
         } catch {

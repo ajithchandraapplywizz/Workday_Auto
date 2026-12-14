@@ -2,7 +2,7 @@
  * reliabilityGuards.mjs — Deterministic engineering guards for Workday Auto:
  * 1. Fail-fast 15s Playwright timeouts
  * 2. Transient-only error classification
- * 3. Per-worker circuit breaker (5 consecutive failures -> stop worker)
+ * 3. Per-worker circuit breaker (5 consecutive failures -> cooldown & auto-reset)
  * 4. Sane volume rate limiter (max 20 apps/hour/worker + 15-30s delay)
  * 5. Top-N failure cause tracker (step + reason)
  */
@@ -12,6 +12,7 @@ export const DYNAMIC_LOAD_TIMEOUT_MS = Number(process.env.PLAYWRIGHT_LOAD_TIMEOU
 export const MAX_PAGE_STUCK_MS = Number(process.env.MAX_PAGE_STUCK_MS || 180000);
 export const MAX_LINK_ATTEMPTS = 2;
 export const DEFAULT_CIRCUIT_BREAKER_LIMIT = Number(process.env.CIRCUIT_BREAKER_MAX_FAILURES || 5);
+export const DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = Number(process.env.CIRCUIT_BREAKER_COOLDOWN_MS || 120000);
 export const DEFAULT_MAX_APPS_PER_HOUR = Number(process.env.MAX_APPS_PER_HOUR || 20);
 export const DEFAULT_MIN_DELAY_MS = Number(process.env.MIN_SUBMISSION_DELAY_MS || 15000);
 export const DEFAULT_MAX_DELAY_MS = Number(process.env.MAX_SUBMISSION_DELAY_MS || 30000);
@@ -159,11 +160,15 @@ export class FailureStatsTracker {
 
 /**
  * Per-worker circuit breaker: trips after N consecutive failures (default 5)
- * and keeps the worker stopped until manually reset/restarted.
+ * and pauses the worker for a cooldown window (default 2 mins) before auto-resetting.
  */
 export class WorkerCircuitBreaker {
-  constructor(maxConsecutiveFailures = DEFAULT_CIRCUIT_BREAKER_LIMIT) {
+  constructor(
+    maxConsecutiveFailures = DEFAULT_CIRCUIT_BREAKER_LIMIT,
+    cooldownMs = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS
+  ) {
     this.maxConsecutiveFailures = maxConsecutiveFailures;
+    this.cooldownMs = cooldownMs;
     this.state = new Map(); // workerId -> { consecutiveFailures, tripped, lastReason, trippedAt }
   }
 
@@ -182,6 +187,8 @@ export class WorkerCircuitBreaker {
   recordSuccess(workerId) {
     const entry = this._get(workerId);
     entry.consecutiveFailures = 0;
+    entry.tripped = false;
+    entry.trippedAt = null;
     entry.lastReason = null;
     return entry;
   }
@@ -192,18 +199,32 @@ export class WorkerCircuitBreaker {
     entry.lastReason = String(reason || 'Unknown failure').slice(0, 200);
     if (entry.consecutiveFailures >= this.maxConsecutiveFailures) {
       entry.tripped = true;
-      entry.trippedAt = new Date().toISOString();
+      entry.trippedAt = Date.now();
     }
     return {
       tripped: entry.tripped,
       consecutiveFailures: entry.consecutiveFailures,
       maxConsecutiveFailures: this.maxConsecutiveFailures,
+      cooldownMs: this.cooldownMs,
       lastReason: entry.lastReason,
     };
   }
 
+  getCooldownRemainingMs(workerId) {
+    const entry = this._get(workerId);
+    if (!entry.tripped || !entry.trippedAt) return 0;
+    const elapsed = Date.now() - Number(entry.trippedAt);
+    return Math.max(0, this.cooldownMs - elapsed);
+  }
+
   isTripped(workerId) {
-    return this._get(workerId).tripped === true;
+    const entry = this._get(workerId);
+    if (!entry.tripped) return false;
+    if (this.getCooldownRemainingMs(workerId) <= 0) {
+      this.reset(workerId);
+      return false;
+    }
+    return true;
   }
 
   reset(workerId) {

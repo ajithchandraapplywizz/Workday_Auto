@@ -998,8 +998,14 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
           }
 
           if (circuitBreaker.isTripped(workerId)) {
-            console.error(`🛑 [CIRCUIT BREAKER] [${workerId}] Worker is tripped/stopped. Exiting loop until manually restarted.`);
-            break;
+            const remainingMs = circuitBreaker.getCooldownRemainingMs(workerId);
+            const waitSec = Math.ceil(remainingMs / 1000);
+            console.warn(`⏸️ [CIRCUIT BREAKER] [${workerId}] Cooling down for ${waitSec}s before auto-resuming...`);
+            await new Promise((r) => setTimeout(r, Math.min(Math.max(remainingMs, 1000), 15000)));
+            if (!circuitBreaker.isTripped(workerId)) {
+              console.log(`🔄 [CIRCUIT BREAKER] [${workerId}] Cooldown complete — worker auto-reset and resuming.`);
+            }
+            continue;
           }
 
           const rateCheck = rateLimiter.canProceed(workerId);
@@ -1112,14 +1118,15 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             const cb = circuitBreaker.recordFailure(workerId, errDetail || 'Submission error');
             if (cb.tripped) {
               const top3 = failureStats.getTopCauses(3).map((c) => `${c.cause} (${c.count})`).join(' | ');
-              console.error(`🛑 [CIRCUIT BREAKER TRIPPED] [${workerId}] Stopped after ${cb.consecutiveFailures}/${cb.maxConsecutiveFailures} consecutive failures. Top failure causes: ${top3 || cb.lastReason}`);
+              const cooldownSec = Math.ceil((cb.cooldownMs || 120000) / 1000);
+              console.error(`🛑 [CIRCUIT BREAKER TRIPPED] [${workerId}] Pausing ${cooldownSec}s after ${cb.consecutiveFailures}/${cb.maxConsecutiveFailures} consecutive failures. Top failure causes: ${top3 || cb.lastReason}`);
               await updateWorkerStatus(workerId, {
-                state: 'stopped',
+                state: 'idle',
                 stage: 'submitting',
                 current_application_id: null,
-                error_message: `Circuit breaker tripped (${cb.consecutiveFailures} consecutive failures): ${cb.lastReason}`,
+                error_message: `Circuit breaker cooldown (${cooldownSec}s after ${cb.consecutiveFailures} consecutive failures): ${cb.lastReason}`,
               }).catch(() => {});
-              break;
+              continue;
             }
           }
           if (res?.skippedBrowser) {

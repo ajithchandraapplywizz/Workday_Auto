@@ -74,7 +74,7 @@ export function loadLocalEnvOnce() {
     process.env.OPENROUTER_MODEL = 'openai/gpt-4o-mini';
   }
   if (!process.env.ZOHO_MAIL_READER_HOST) {
-    process.env.ZOHO_MAIL_READER_HOST = 'https://zoho-mail-reader.onrender.com';
+    process.env.ZOHO_MAIL_READER_HOST = 'https://mailreader.applywizz.ai';
   }
 }
 
