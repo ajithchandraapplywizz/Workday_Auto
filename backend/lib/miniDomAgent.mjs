@@ -235,6 +235,11 @@ export async function inspectUncommittedOrErrorFields(page) {
           currentValue = checkboxEl.checked || checkboxEl.getAttribute('aria-checked') === 'true' ? 'true' : 'false';
         } else if (fileInput) {
           controlType = 'file';
+          const hasUploadedFile = Boolean(
+            container.querySelector('[data-automation-id="file-upload-item"], [data-automation-id="delete-file"], [data-automation-id*="file-name" i]')
+            || (fileInput.files && fileInput.files.length > 0)
+          );
+          currentValue = hasUploadedFile ? 'uploaded' : '';
         } else if (textareaEl) {
           controlType = 'textarea';
           currentValue = cleanText(textareaEl.value);
@@ -255,7 +260,7 @@ export async function inspectUncommittedOrErrorFields(page) {
           Boolean(errorText);
 
         const isUnfilled = (
-          (controlType === 'text' || controlType === 'textarea' || controlType === 'date') && !currentValue
+          (controlType === 'text' || controlType === 'textarea' || controlType === 'date' || controlType === 'file') && !currentValue
         ) || (
           controlType === 'combobox' && (!currentValue || /select(\s+one)?/i.test(currentValue))
         ) || (
@@ -265,6 +270,28 @@ export async function inspectUncommittedOrErrorFields(page) {
         ) || (
           controlType === 'checkbox' && currentValue !== 'true' && /terms|agree|consent|certif|acknowledge/i.test(label)
         );
+
+        // Never ask text/QA LLM to answer a file upload dropzone — handle deterministically via candidate resumePath only
+        if (controlType === 'file') {
+          if (currentValue === 'uploaded') continue;
+          seenContainers.add(container);
+          const remId = `wd-rem-${Date.now()}-${results.length}`;
+          container.setAttribute('data-mini-dom-id', remId);
+          results.push({
+            remediationId: remId,
+            containerSelector: `[data-mini-dom-id="${remId}"]`,
+            label: label || 'Resume Upload',
+            automationId: cleanText(container.getAttribute('data-automation-id') || fileInput?.getAttribute('data-automation-id') || ''),
+            controlType: 'file',
+            currentValue: '',
+            options: [],
+            isError,
+            errorText,
+            domState: '',
+            domCountry: '',
+          });
+          continue;
+        }
 
         if (isError || isUnfilled) {
           seenContainers.add(container);
@@ -594,6 +621,14 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
     }
   }
 
+  // 2.55 File Upload Dropzone (authentic candidate resume path only, never text LLM)
+  if (field.controlType === 'file') {
+    if (profile?._resumePath) {
+      return { answer: profile._resumePath, source: 'candidate_resume', confidence: 1.0 };
+    }
+    return null;
+  }
+
   // 2.6 Date Spinbutton Resolution (Self-Identify Date, Work/Education Dates)
   if (field.controlType === 'date') {
     if (/^(date|month|day|year|signature\s*date|today)/i.test(lower) || /self[- ]?identif/i.test(lower)) {
@@ -841,6 +876,24 @@ export async function commitScopedRemediation(page, field, answer) {
     await container.scrollIntoViewIfNeeded().catch(() => {});
     await page.waitForTimeout(200);
 
+    // 00. Authentic Candidate File Upload (never text-fill or fabricate; uses targetStr from profile._resumePath only)
+    if (field.controlType === 'file') {
+      const rPath = targetStr || null;
+      if (!rPath) return false;
+      const fInput = await container.$('input[type="file"]');
+      if (!fInput) return false;
+      await fInput.setInputFiles(rPath).catch(() => {});
+      await page.waitForTimeout(600);
+      const uploadedNow = await container.evaluate((c) => {
+        const inp = c.querySelector('input[type="file"]');
+        return Boolean(
+          c.querySelector('[data-automation-id="file-upload-item"], [data-automation-id="delete-file"], [data-automation-id*="file-name" i]')
+          || (inp?.files && inp.files.length > 0)
+        );
+      }).catch(() => false);
+      return uploadedNow;
+    }
+
     // 0. Workday Date Spinbuttons (MM/DD/YYYY or MM/YYYY)
     if (field.controlType === 'date') {
       const spins = await container.$$('[role="spinbutton"], input[data-automation-id*="dateSection"]');
@@ -851,8 +904,15 @@ export async function commitScopedRemediation(page, field, answer) {
         const vals = [String(Number(mm)), String(Number(dd)), yyyy];
         for (let idx = 0; idx < 3; idx++) {
           await spins[idx].click({ force: true }).catch(() => {});
-          await spins[idx].fill(vals[idx]).catch(() => page.keyboard.type(vals[idx], { delay: 15 }).catch(() => {}));
-          if (idx === 2) await spins[idx].press('Enter').catch(() => {});
+          await spins[idx].press('Control+A').catch(() => {});
+          await spins[idx].press('Backspace').catch(() => {});
+          await spins[idx].pressSequentially(vals[idx], { delay: 20 }).catch(async () => {
+            await spins[idx].fill(vals[idx]).catch(() => {});
+          });
+          if (idx === 2) {
+            await spins[idx].press('Enter').catch(() => {});
+            await page.waitForTimeout(120);
+          }
           await spins[idx].press('Tab').catch(() => {});
         }
         return true;
@@ -861,11 +921,20 @@ export async function commitScopedRemediation(page, field, answer) {
         const mm = myMatch ? myMatch[1] : mdyMatch[1];
         const yyyy = myMatch ? myMatch[2] : mdyMatch[3];
         await spins[0].click({ force: true }).catch(() => {});
-        await spins[0].fill(String(Number(mm))).catch(() => page.keyboard.type(String(Number(mm)), { delay: 15 }).catch(() => {}));
+        await spins[0].press('Control+A').catch(() => {});
+        await spins[0].press('Backspace').catch(() => {});
+        await spins[0].pressSequentially(String(Number(mm)), { delay: 20 }).catch(async () => {
+          await spins[0].fill(String(Number(mm))).catch(() => {});
+        });
         await spins[0].press('Tab').catch(() => {});
         await spins[1].click({ force: true }).catch(() => {});
-        await spins[1].fill(yyyy).catch(() => page.keyboard.type(yyyy, { delay: 15 }).catch(() => {}));
+        await spins[1].press('Control+A').catch(() => {});
+        await spins[1].press('Backspace').catch(() => {});
+        await spins[1].pressSequentially(yyyy, { delay: 20 }).catch(async () => {
+          await spins[1].fill(yyyy).catch(() => {});
+        });
         await spins[1].press('Enter').catch(() => {});
+        await page.waitForTimeout(120);
         await spins[1].press('Tab').catch(() => {});
         return true;
       }
@@ -1124,7 +1193,7 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
     field._isScanMode = isScanMode;
     const synthesis = await synthesizeRemediationAnswer(field, profile, opts);
 
-    if (synthesis.answer != null) {
+    if (synthesis && synthesis.answer != null) {
       const committed = await commitScopedRemediation(page, field, synthesis.answer);
       if (committed) {
         remediatedCount++;

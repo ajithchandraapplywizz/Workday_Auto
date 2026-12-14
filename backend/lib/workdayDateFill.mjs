@@ -706,6 +706,8 @@ export async function fillWorkdayDateField(page, opts) {
     attempts.push(`year rewrite ${parsed.year} ${yearOk ? '✓' : '✗'}`);
   }
 
+  await (hasYear ? yearLoc : monthLoc).press('Enter').catch(() => {});
+  await page.waitForTimeout(120);
   await (hasYear ? yearLoc : monthLoc).press('Tab').catch(() => {});
   await page.waitForTimeout(40);
 
