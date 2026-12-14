@@ -547,7 +547,11 @@ async function readSpinLocator(locator) {
   return await locator.evaluate((el) => {
     const junk = /^(m+|y+|d+|mm|yyyy|yy|dd|empty|select)$/i;
     const input = el.tagName === 'INPUT' ? el : (el.querySelector('input:not([type="hidden"]), [role="spinbutton"]') || el);
-    const raw = (input.value || input.getAttribute('aria-valuenow') || input.getAttribute('aria-valuetext') || input.textContent || '').replace(/\s+/g, ' ').trim();
+    // For <input>, prefer .value / aria-valuenow over textContent so empty inputs aren't misread
+    const raw = (input.tagName === 'INPUT'
+      ? (input.value || input.getAttribute('aria-valuenow') || input.getAttribute('aria-valuetext') || '')
+      : (input.getAttribute('aria-valuenow') || input.getAttribute('aria-valuetext') || input.value || input.textContent || '')
+    ).replace(/\s+/g, ' ').trim();
     return !raw || junk.test(raw) ? '' : raw;
   }).catch(() => '');
 }

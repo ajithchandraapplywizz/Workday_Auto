@@ -160,10 +160,10 @@ export async function inspectUncommittedOrErrorFields(page) {
             .replace(/\s+required\s*$/i, '')
             .trim();
         }
-        if (!label) {
-          const firstHeading = container.querySelector('h1, h2, h3, h4, h5, [role="heading"]');
-          if (firstHeading) label = cleanText(firstHeading.textContent);
-        }
+        // Skip file upload dropzones (handled by workdayResume.mjs) and empty unlabeled wrappers
+        if (container.querySelector('input[type="file"]')) continue;
+        if (!label) continue;
+        if (/upload\s*a\s*file/i.test(label)) continue;
 
         const isAriaReq = el.getAttribute('aria-required') === 'true' ||
           container.querySelector('[aria-required="true"]') !== null;
@@ -310,7 +310,7 @@ export async function inspectUncommittedOrErrorFields(page) {
           results.push({
             remediationId: remId,
             containerSelector: `[data-mini-dom-id="${remId}"]`,
-            label: label || 'Unlabeled Required Question',
+            label,
             automationId: cleanText(container.getAttribute('data-automation-id') || el.getAttribute('data-automation-id') || ''),
             controlType,
             currentValue,
@@ -629,20 +629,38 @@ export async function synthesizeRemediationAnswer(field, profile = {}, opts = {}
     return null;
   }
 
-  // 2.6 Date Spinbutton Resolution (Self-Identify Date, Work/Education Dates)
+  // 2.6 Date Spinbutton Resolution (Self-Identify Date, Work/Education Dates — strictly from client profile)
   if (field.controlType === 'date') {
-    if (/^(date|month|day|year|signature\s*date|today)/i.test(lower) || /self[- ]?identif/i.test(lower)) {
+    if (/^(date|signature\s*date|today)/i.test(lower) || /self[- ]?identif/i.test(lower)) {
       const now = new Date();
       const mm = String(now.getMonth() + 1).padStart(2, '0');
       const dd = String(now.getDate()).padStart(2, '0');
       const yyyy = String(now.getFullYear());
       return { answer: `${mm}/${dd}/${yyyy}`, source: 'deterministic_date', confidence: 0.95 };
     }
+    const edu = Array.isArray(profile?.education) ? profile.education[0] : (profile?.education || {});
+    const exp = Array.isArray(profile?.experience) ? profile.experience[0] : (profile?.experience || {});
+    const toRaw = edu?.to_year || edu?.end_date || exp?.to_date || exp?.end_date || '';
+    const fromRaw = edu?.from_year || edu?.start_date || exp?.from_date || exp?.start_date || '';
+    const normalizeClientMy = (val, fallbackMonth) => {
+      const s = String(val || '').trim();
+      const my = s.match(/^(\d{1,2})\s*[/\-.]\s*(\d{4})$/);
+      if (my) return `${my[1].padStart(2, '0')}/${my[2]}`;
+      const yr = s.match(/\b(19\d{2}|20\d{2})\b/);
+      if (yr) return `${fallbackMonth}/${yr[1]}`;
+      return '';
+    };
+    if (/^month$/i.test(lower)) {
+      const clientMy = normalizeClientMy(toRaw || fromRaw, toRaw ? '05' : '08');
+      if (clientMy) return { answer: clientMy.split('/')[0], source: 'client_profile_date', confidence: 0.9 };
+    }
     if (/from|start/i.test(lower)) {
-      return { answer: '08/2024', source: 'deterministic_date', confidence: 0.85 };
+      const clientFrom = normalizeClientMy(fromRaw, '08');
+      if (clientFrom) return { answer: clientFrom, source: 'client_profile_date', confidence: 0.9 };
     }
     if (/to|end|graduation/i.test(lower)) {
-      return { answer: '05/2025', source: 'deterministic_date', confidence: 0.85 };
+      const clientTo = normalizeClientMy(toRaw, '05');
+      if (clientTo) return { answer: clientTo, source: 'client_profile_date', confidence: 0.9 };
     }
   }
 
@@ -916,6 +934,19 @@ export async function commitScopedRemediation(page, field, answer) {
           await spins[idx].press('Tab').catch(() => {});
         }
         return true;
+      }
+      if (spins.length === 1) {
+        const digitVal = targetStr.replace(/\D/g, '');
+        if (digitVal) {
+          await spins[0].click({ force: true }).catch(() => {});
+          await spins[0].press('Control+A').catch(() => {});
+          await spins[0].press('Backspace').catch(() => {});
+          await spins[0].pressSequentially(String(Number(digitVal) || digitVal), { delay: 20 }).catch(async () => {
+            await spins[0].fill(String(Number(digitVal) || digitVal)).catch(() => {});
+          });
+          await spins[0].press('Tab').catch(() => {});
+          return true;
+        }
       }
       if (spins.length >= 2 && (myMatch || mdyMatch)) {
         const mm = myMatch ? myMatch[1] : mdyMatch[1];
