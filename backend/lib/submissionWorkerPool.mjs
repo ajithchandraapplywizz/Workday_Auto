@@ -1305,7 +1305,12 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
                 }
               }
             }
-            if (ctx?.browser) {
+            if (typeof ctx?.release === 'function') {
+              await ctx.release().catch(() => { });
+            } else if (ctx?.isShared) {
+              await ctx.page?.close?.().catch(() => { });
+              await ctx.context?.close?.().catch(() => { });
+            } else if (ctx?.browser) {
               await ctx.browser.close().catch(() => { });
             }
           } catch (wShotErr) {
@@ -1430,7 +1435,17 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
         const ctx = getWorkerContext(workerId);
 
-        if (ctx?.browser) {
+        if (typeof ctx?.release === 'function') {
+
+          await ctx.release().catch(() => { });
+
+        } else if (ctx?.isShared) {
+
+          await ctx.page?.close?.().catch(() => { });
+
+          await ctx.context?.close?.().catch(() => { });
+
+        } else if (ctx?.browser) {
 
           await ctx.browser.close().catch(() => { });
 

@@ -26,6 +26,7 @@ import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
 import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace } from './supabaseClient.mjs';
 import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, triggerScannerCrashFallback, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { acquireSharedTab } from './sharedBrowserPool.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 import { createClient } from '@supabase/supabase-js';
@@ -620,58 +621,109 @@ export async function executeWorkerTask({
   let browser = null;
   let context = null;
   let page = null;
+  let sharedTabLease = null;
   let roleTitle = profile._roleTitle || profile._jobTitle || 'Workday Application';
   let taskStatus = null;
+
+  const releaseWorkerBrowserOrTab = async () => {
+    if (sharedTabLease) {
+      await sharedTabLease.release().catch(() => {});
+      sharedTabLease = null;
+      return;
+    }
+    if (page && !page.isClosed()) {
+      await page.close().catch(() => {});
+    }
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    if (browser) {
+      const childProc = typeof browser.process === 'function' ? browser.process() : null;
+      unregisterActiveBrowser(browser, workerId);
+      await browser.close().catch(() => {});
+      if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
+        try { childProc.kill('SIGKILL'); } catch {}
+      }
+      browser = null;
+    }
+  };
 
   try {
     const launchJitterMs = Math.floor(Math.random() * 50) + 10;
     await new Promise((r) => setTimeout(r, launchJitterMs));
-    appLog(4, `Playwright: Initialized isolated browser context (1280x900) for ${workdayEmail}. Launching ${headless ? 'headless stealth' : 'headed'} Chrome.`);
+    const useSharedPool = process.env.SHARED_BROWSER_POOL !== 'false';
+    const workerRole = (options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? 'submit' : 'scan';
 
-    for (let launchAttempt = 1; launchAttempt <= 2; launchAttempt++) {
-      const releaseLaunchLock = await acquireBrowserLaunchLock(workerId);
-      try {
-        browser = await chromium.launch({
-          headless: Boolean(headless),
-          channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
-          args: LEAN_CHROMIUM_ARGS,
-        });
-        break;
-      } catch (launchErr) {
-        const isHostResourceError = /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|Failed to launch|Target page, context or browser has been closed|Target page|closed|ENOMEM/i.test(launchErr?.message || '');
-        console.warn(`⚠️ [${workerId}] Browser launch attempt ${launchAttempt}/2 failed: ${launchErr.message}`);
-        if (isHostResourceError) {
-          triggerScannerCrashFallback(launchErr.message);
+    if (useSharedPool) {
+      appLog(4, `Playwright: Acquiring shared Chromium tab (1280x900) for ${workdayEmail} (${headless ? 'headless stealth' : 'headed'}).`);
+      sharedTabLease = await acquireSharedTab(workerId, {
+        headless: Boolean(headless),
+        role: workerRole,
+        viewport: { width: 1280, height: 900 },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        timezoneId: 'America/New_York',
+      });
+      browser = sharedTabLease.browser;
+      context = sharedTabLease.context;
+      page = sharedTabLease.page;
+      registerWorkerContext(workerId, {
+        browser,
+        context,
+        page,
+        isShared: true,
+        release: releaseWorkerBrowserOrTab,
+        taskId,
+        applywizzId,
+      });
+    } else {
+      appLog(4, `Playwright: Initialized isolated browser context (1280x900) for ${workdayEmail}. Launching ${headless ? 'headless stealth' : 'headed'} Chrome.`);
+
+      for (let launchAttempt = 1; launchAttempt <= 2; launchAttempt++) {
+        const releaseLaunchLock = await acquireBrowserLaunchLock(workerId);
+        try {
+          browser = await chromium.launch({
+            headless: Boolean(headless),
+            channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
+            args: LEAN_CHROMIUM_ARGS,
+          });
+          break;
+        } catch (launchErr) {
+          const isHostResourceError = /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|Failed to launch|Target page, context or browser has been closed|Target page|closed|ENOMEM/i.test(launchErr?.message || '');
+          console.warn(`⚠️ [${workerId}] Browser launch attempt ${launchAttempt}/2 failed: ${launchErr.message}`);
+          if (isHostResourceError) {
+            triggerScannerCrashFallback(launchErr.message);
+          }
+          // Safe cleanup: only reap orphan Chrome if zero active browsers are running
+          cleanupOrphanChromeProcesses();
+          if (launchAttempt < 2) {
+            const retryDelay = isHostResourceError ? (5000 * launchAttempt) + Math.floor(Math.random() * 2000) : 1500;
+            await new Promise((r) => setTimeout(r, retryDelay));
+          } else {
+            throw new Error(`[HOST_RESOURCE_EXHAUSTION] ${launchErr.message}`);
+          }
+        } finally {
+          try { releaseLaunchLock(); } catch {}
         }
-        // Safe cleanup: only reap orphan Chrome if zero active browsers are running
-        cleanupOrphanChromeProcesses();
-        if (launchAttempt < 2) {
-          const retryDelay = isHostResourceError ? (5000 * launchAttempt) + Math.floor(Math.random() * 2000) : 1500;
-          await new Promise((r) => setTimeout(r, retryDelay));
-        } else {
-          throw new Error(`[HOST_RESOURCE_EXHAUSTION] ${launchErr.message}`);
-        }
-      } finally {
-        try { releaseLaunchLock(); } catch {}
       }
+      registerActiveBrowser(browser, {
+        role: workerRole,
+        workerId,
+      });
+      context = await browser.newContext({
+        viewport: { width: 1280, height: 900 },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        timezoneId: 'America/New_York',
+      });
+      await context.clearCookies().catch(() => {});
+      await context.clearPermissions().catch(() => {});
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      }).catch(() => {});
+      page = await context.newPage();
+      registerWorkerContext(workerId, { browser, context, page, taskId, applywizzId });
     }
-    registerActiveBrowser(browser, {
-      role: (options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? 'submit' : 'scan',
-      workerId,
-    });
-    context = await browser.newContext({
-      viewport: { width: 1280, height: 900 },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      locale: 'en-US',
-      timezoneId: 'America/New_York',
-    });
-    await context.clearCookies().catch(() => {});
-    await context.clearPermissions().catch(() => {});
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    }).catch(() => {});
-    page = await context.newPage();
-    registerWorkerContext(workerId, { browser, context, page, taskId, applywizzId });
 
     // Direct submission is strictly forbidden during scan / blueprint tasks (Stage 1)
     const directSubmit = isDirectSubmission && !isScanTask;
@@ -846,8 +898,7 @@ export async function executeWorkerTask({
         }
       } catch {}
 
-      unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+      await releaseWorkerBrowserOrTab();
 
       if (queueTaskId) {
         await updateQueueTaskStatus(queueTaskId, {
@@ -935,8 +986,7 @@ export async function executeWorkerTask({
             }
           } catch {}
 
-          unregisterActiveBrowser(browser, workerId);
-          await browser.close().catch(() => {});
+          await releaseWorkerBrowserOrTab();
           if (queueTaskId) {
             await updateQueueTaskStatus(queueTaskId, { status: 'already_applied', errorMessage: null, screenshotPath: alreadyShotUrl });
           }
@@ -999,8 +1049,7 @@ export async function executeWorkerTask({
           await purgeDeadJobUrlAcrossQueue(jobUrl, workerId, expiredShotUrl);
         }
 
-        unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+        await releaseWorkerBrowserOrTab();
         if (queueTaskId) {
           await updateQueueTaskStatus(queueTaskId, { status: 'expired', errorMessage: 'job_expired_or_not_found', screenshotPath: expiredShotUrl });
         }
@@ -1097,8 +1146,7 @@ export async function executeWorkerTask({
           // STRICT PASSWORD RESET PENDING HANDLER:
           if (authRes?.passwordResetPending || authRes?.status === 'ready_for_review' || authRes?.reason === 'password_reset_pending') {
             console.log(`   ⏳ [${workerId}] Password reset instructions submitted for ${applywizzId} — awaiting Zoho Mail delivery. Closing browser cleanly to protect memory.`);
-            unregisterActiveBrowser(browser, workerId);
-            await browser.close().catch(() => {});
+            await releaseWorkerBrowserOrTab();
             return {
               status: 'ready_for_review',
               reason: 'password_reset_pending',
@@ -1138,8 +1186,7 @@ export async function executeWorkerTask({
           }
         } catch {}
 
-        unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+        await releaseWorkerBrowserOrTab();
 
         if (queueTaskId) {
           await updateQueueTaskStatus(queueTaskId, {
@@ -1335,8 +1382,7 @@ export async function executeWorkerTask({
           } catch {}
 
           if (headless || isLinkExpired) {
-            unregisterActiveBrowser(browser, workerId);
-            await browser.close().catch(() => {});
+            await releaseWorkerBrowserOrTab();
           } else {
             console.log(`🛡️ [BROWSER GUARD] [${workerId}] Auth not completed yet — keeping headed browser open instead of closing.`);
           }
@@ -2381,9 +2427,8 @@ export async function executeWorkerTask({
       isScanStopRequested()
     );
     if ((options.isClusterBlueprint || options.isScanOnly) && (headless || blueprintReachedReview)) {
-      console.log(`   🔒 [${workerId}] Blueprint scan completed — closing browser instance.`);
-      await browser.close().catch(() => {});
-      unregisterActiveBrowser(browser, workerId);
+      console.log(`   🔒 [${workerId}] Blueprint scan completed — releasing tab/browser cleanly.`);
+      await releaseWorkerBrowserOrTab();
     }
 
     console.log(`   ✅ [${workerId}] Finished task for ${applywizzId} with status: "${status}"`);
@@ -2563,18 +2608,7 @@ export async function executeWorkerTask({
   } finally {
     try { unregisterWorkerContext(workerId); } catch {}
     try { await updateWorkerStatus(workerId, { state: 'idle', current_application_id: null }); } catch {}
-    try { if (page && !page.isClosed()) await page.close().catch(() => {}); } catch {}
-    try { if (context) await context.close().catch(() => {}); } catch {}
-    try {
-      if (browser) {
-        const childProc = typeof browser.process === 'function' ? browser.process() : null;
-        await browser.close().catch(() => {});
-        unregisterActiveBrowser(browser, workerId);
-        if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
-          try { childProc.kill('SIGKILL'); } catch {}
-        }
-      }
-    } catch {}
+    try { await releaseWorkerBrowserOrTab(); } catch {}
     try { releaseBrowserSlot(workerId); } catch {}
     try { cleanupOrphanChromeProcesses(); } catch {}
     if (typeof global.gc === 'function' && Math.random() < 0.2) {
