@@ -78,10 +78,10 @@ export function measureBrowserProcessMB(page) {
       return Math.round((totalKb / 1024) * 10) / 10;
     }
 
-    if (process.platform === 'win32' && rootPid) {
-      // Sum WorkingSet64 of the browser root process and any direct child chrome/chromium renderers
-      const psCmd = `powershell -NoProfile -Command "$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${rootPid} or ParentProcessId=${rootPid}'; ($p | Measure-Object -Property WorkingSetSize -Sum).Sum"`;
-      const out = execSync(psCmd, { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (process.platform === 'win32') {
+      const anchorPid = rootPid || process.pid;
+      const psCmd = `powershell -NoProfile -Command "$all=Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; $seen=@{${anchorPid}=$true}; $q=[System.Collections.Queue]::new(); $q.Enqueue(${anchorPid}); while($q.Count -gt 0){$cur=$q.Dequeue(); foreach($c in ($all | Where-Object {$_.ParentProcessId -eq $cur})){ if(-not $seen.ContainsKey($c.ProcessId)){$seen[$c.ProcessId]=$true; $q.Enqueue($c.ProcessId)} }}; ($all | Where-Object { $seen.ContainsKey($_.ProcessId) -and $_.Name -match 'chrome|chromium' } | Measure-Object -Property WorkingSetSize -Sum).Sum"`;
+      const out = execSync(psCmd, { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       const bytes = Number(out);
       if (Number.isFinite(bytes) && bytes > 0) return toMB(bytes);
     }

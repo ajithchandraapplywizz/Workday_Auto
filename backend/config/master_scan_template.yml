@@ -2,8 +2,8 @@ title: Workday Auto Master Question & Answer Reference Bank
 description: Consolidated, deduplicated form questions, types, and sample
   answers captured by Blueprint Workers
 version: 1.0.0
-last_updated: 2026-12-09T00:58:31.860Z
-total_unique_questions: 542
+last_updated: 2026-12-16T20:34:49.776Z
+total_unique_questions: 543
 questions:
   are you legally authorized to work in the united states:
     question: Are you legally authorized to work in the United States?
@@ -7910,3 +7910,15 @@ questions:
     first_seen_role: Application
     mock_client_id: AWL-TEST-NA
     created_at: 2026-12-08T20:39:18.050Z
+  1164a42a-a0b8-46f5-b9a4-8aee1b363344:
+    question: 1164a42a-a0b8-46f5-b9a4-8aee1b363344
+    field_type: text
+    step: 1
+    options: []
+    sample_answer: NA
+    source: manual
+    tenant: 2020companies
+    first_seen_company: Workday Partner
+    first_seen_role: Application
+    mock_client_id: AWL-2211
+    created_at: 2026-12-16T20:34:49.776Z

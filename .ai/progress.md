@@ -1,6 +1,10 @@
 # Project Progress & Roadmap
 
 ## What's Shipped (✅ Fully Shipped)
+- ✅ **Per-Page Memory Purge & Multi-Retry Hardening**:
+  - Added `backend/lib/pageMemoryManager.mjs` and wired it into `engine.mjs` and `workdayPageWorkflow.mjs` to discard previous-page DOM/orchestrator/field caches and trigger CDP GC + critical memory pressure on every page transition, keeping Node heap flat (~79–80 MB) across wizard pages.
+  - Lowered Chromium V8 heap cap to 160 MB, disk cache to 4 MB, and disabled `BackForwardCache` in `stealthBrowser.mjs` and `browserLifecycle.mjs`.
+  - Made `MAX_LINK_ATTEMPTS` configurable (default `3`) with `isTerminalNonRetryableError` in `reliabilityGuards.mjs` and dynamic attempt claiming in `submissionWorkerPool.mjs`.
 - ✅ **Submitter Pre-Check Fast Path Loop Fix & Dynamic Dashboard Reactivity (100% Shipped & Tested)**:
   - Resolved the submitter infinite loop in `backend/lib/submissionWorkerPool.mjs`: When a candidate had already applied to a company (e.g. Boston Dynamics), `updateJobDistributionWithCheck` failed silently due to parameter signature mismatch. Hardened `updateJobDistributionWithCheck` to normalize flat arguments (`id`, `distributionId`, `cleanPatch`) and fixed the pre-check invocation. Updated stuck tasks to `already_applied`, permanently unblocking the submitter queue.
   - Verified live submissions running on Railway: `Submitting_2` successfully submitted Moffitt Cancer Center for candidate `AWL-31424` with cloud proof screenshot, and claimed new Zillow applications (`AWL-32523` and `AWL-36019`).

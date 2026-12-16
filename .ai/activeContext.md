@@ -1,6 +1,15 @@
 # Active Context: Workday Auto
 
 ## Current Sprint / Focus
+- **Per-Page Memory & Buffer Cache Purge (<300 MB Worker Target) + Multi-Retry + Live Real-Time Audit**:
+  - **Implemented**:
+    1. Created `backend/lib/pageMemoryManager.mjs` (`purgePreviousPageMemory`, `snapshotWorkerMemoryMB`, `getOrCreateCdpSession`, `measureBrowserProcessMB`) to discard heavy per-page DOM/field/orchestrator objects (`_lastOrchestrator`, `_discoveredFields`, `_formErrors`, `_humanRequired`, `_harvestedFields`, `_dynamicRetryNorms`) on every page transition, keep only a bounded 10-entry `_pageBufferCache` and compacted `_filledValues`, trigger `performance.clearResourceTimings()`, CDP `HeapProfiler.collectGarbage` + `Memory.simulatePressureNotification({ level: 'critical' })`, and Node `global.gc()`.
+    2. Wired `purgePreviousPageMemory` into `backend/lib/engine.mjs` (`runWorkdayWizardLoop` on `advanceResult.transitioned`) and `backend/lib/orchestrator/workdayPageWorkflow.mjs` (on `advanceApplicationQuestionsPage`).
+    3. Lowered Chromium memory caps in `backend/lib/stealthBrowser.mjs` and `backend/lib/browserLifecycle.mjs`: `--js-flags=--max-old-space-size=160` (down from 384), `--disk-cache-size=4194304` (4 MB, down from 32 MB), and added `BackForwardCache` to `--disable-features`.
+    4. Enabled configurable multi-retry across applications in `backend/lib/reliabilityGuards.mjs` (`MAX_LINK_ATTEMPTS = Number(process.env.MAX_LINK_ATTEMPTS || 3)`, `isTerminalNonRetryableError`) and `backend/lib/submissionWorkerPool.mjs` (dynamic attempt filtering instead of hardcoded `Attempt 2/2`/`3/3`).
+  - **Live Real-Time Test Findings**:
+    - **Memory**: Across `University of Rochester` (`AWL-2211`) pages, Node RSS held steady at `138.7 MB -> 139.6 MB -> 143.7 MB` (`HeapUsed: 79.3 MB -> 79.7 MB -> 80.3 MB`).
+    - **Real-Time Bottlenecks Observed**: (a) `2020 Companies` (`AWL-2211`) stuck at `My Experience` because `Certifications` was skipped as optional while Workday required `Certification` dropdown + `Certification Number`; (b) `University of Rochester` (`AWL-2211`) stuck at `Application Questions 2` due to bad Tier 1 `client_questions` cache values (`"I want to work this number of hours (per week)" <- "Data Analyst"`, `"I am looking for the following kind of job" <- "No"`).
 - **Live Submissions Loop Break & Dynamic Dashboard Reactivity (100% Shipped & Tested)**:
   - **Identified Root Causes for "Why are dashboard values not changing & are submissions actually submitting?"**:
     1. *Submitter Pre-Check Fast Path Update Bug in `submissionWorkerPool.mjs`*:
