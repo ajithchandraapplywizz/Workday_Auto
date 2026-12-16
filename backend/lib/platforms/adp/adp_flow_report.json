@@ -1,0 +1,999 @@
+[
+  {
+    "index": 4,
+    "status": "completed_dry_run",
+    "profileScope": "adp_only",
+    "url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US",
+    "steps": [
+      {
+        "step": "0_landing",
+        "url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US",
+        "title": "Career Center | Recruitment",
+        "shadowRoots": 38,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Project Engineer",
+          "Description",
+          "Requirements"
+        ],
+        "buttons": [
+          {
+            "tag": "sdf-button",
+            "text": "Join Our Talent Community",
+            "id": "recruitment_header_joinTalentCommunity",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Apply",
+            "id": "recruitment_jobDescription_apply",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Back",
+            "id": "recruitment_jobDescription_back",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Apply",
+            "id": "recruitment_jobDescription_candidateApply",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "To manage your preferences, click here",
+            "id": "ot-sdk-btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "To manage your preferences, click here",
+            "id": "onetrust-pc-btn-handler",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Share",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close Menu",
+            "id": "",
+            "disabled": false
+          }
+        ],
+        "fields": [],
+        "bodySnippet": "Join Our Talent Community If you are unable to complete this application due to a disability, contact this employer to ask for an accommodation or an alternative application process. Project Engineer RFT Tampa, FL, US 9 days ago Requisition ID: 1050 Apply Project Engineer Tampa, FL Description Project Engineer Tampa, FL Description Bauer Foundation Corp. (BFC) is a Florida corporation and the U.S. subsidiary of the world-wide operating Bauer Group based in Schrobenhausen, Germany. The Bauer Group is a world- renowned foundation contractor, designer, and builder of the world’s finest foundation"
+      },
+      {
+        "step": "1_guest_gate",
+        "url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US",
+        "title": "Career Center | Recruitment",
+        "shadowRoots": 31,
+        "hasCaptchaChallenge": false,
+        "headings": [],
+        "buttons": [
+          {
+            "tag": "sdf-button",
+            "text": "Join Our Talent Community",
+            "id": "recruitment_header_joinTalentCommunity",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Continue",
+            "id": "recruitment_login_recaptcha",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with LinkedIn",
+            "id": "recruitment_login_signInWithLinkedIn",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with Google",
+            "id": "recruitment_login_signInWithGoogle",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with Facebook",
+            "id": "recruitment_login_signInWithFaceBook",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "To manage your preferences, click here",
+            "id": "ot-sdk-btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "To manage your preferences, click here",
+            "id": "onetrust-pc-btn-handler",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close Menu",
+            "id": "",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestFirstName",
+            "name": "",
+            "ariaLabel": "First Name",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestLastName",
+            "name": "",
+            "ariaLabel": "Last Name",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestEmail",
+            "name": "Email",
+            "ariaLabel": "Email",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "tel",
+            "id": "login_view_phone",
+            "name": "phone",
+            "ariaLabel": "Mobile Number",
+            "placeholder": "Phone Number",
+            "label": "",
+            "required": false,
+            "value": "+1",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Join Our Talent Community Tell us about yourself. Please be advised that the mobile number or email associated with this verification process is intended to be unique to you. Any subsequent use of the same mobile number or email by another user will become associated with the new user and override the first name, last name, work history, education, or skills associated with your profile. First Name Last Name Email Mobile Number Afghanistan Aland Islands Albania Algeria American Samoa Andorra Angola Anguilla Antigua and Barbuda Argentina Armenia Aruba Ascension Island Australia Austria Azerbaij"
+      },
+      {
+        "step": "1c_otp_dialog",
+        "url": "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US",
+        "title": "Career Center | Recruitment",
+        "shadowRoots": 37,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Enter the Verification Code"
+        ],
+        "buttons": [
+          {
+            "tag": "sdf-button",
+            "text": "Join Our Talent Community",
+            "id": "recruitment_header_joinTalentCommunity",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Continue",
+            "id": "recruitment_login_recaptcha",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with LinkedIn",
+            "id": "recruitment_login_signInWithLinkedIn",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with Google",
+            "id": "recruitment_login_signInWithGoogle",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Sign in with Facebook",
+            "id": "recruitment_login_signInWithFaceBook",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "To manage your preferences, click here",
+            "id": "ot-sdk-btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "To manage your preferences, click here",
+            "id": "onetrust-pc-btn-handler",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Verify",
+            "id": "recruitment_login_verifyOTP",
+            "disabled": true
+          },
+          {
+            "tag": "button",
+            "text": "Close Menu",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close dialog",
+            "id": "",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestFirstName",
+            "name": "",
+            "ariaLabel": "First Name",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "Vicky",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestLastName",
+            "name": "",
+            "ariaLabel": "Last Name",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "Baswaraju",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "guestEmail",
+            "name": "Email",
+            "ariaLabel": "Email",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "vikhil.baswaraju@applywizard.ai",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "tel",
+            "id": "login_view_phone",
+            "name": "phone",
+            "ariaLabel": "Mobile Number",
+            "placeholder": "Phone Number",
+            "label": "",
+            "required": false,
+            "value": "+1 469 592 3899",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "oneTimePassWord",
+            "name": "",
+            "ariaLabel": "Enter the Verification Code",
+            "placeholder": "",
+            "label": "",
+            "required": true,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Join Our Talent Community Tell us about yourself. Please be advised that the mobile number or email associated with this verification process is intended to be unique to you. Any subsequent use of the same mobile number or email by another user will become associated with the new user and override the first name, last name, work history, education, or skills associated with your profile. First Name Last Name Email Mobile Number Afghanistan Aland Islands Albania Algeria American Samoa Andorra Angola Anguilla Antigua and Barbuda Argentina Armenia Aruba Ascension Island Australia Austria Azerbaij"
+      },
+      {
+        "step": "wizard_2",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Career Center | Recruitment",
+        "shadowRoots": 44,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Project Engineer",
+          "Description",
+          "Requirements"
+        ],
+        "buttons": [
+          {
+            "tag": "sdf-button",
+            "text": "Join Our Talent Community",
+            "id": "recruitment_header_joinTalentCommunity",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Back",
+            "id": "recruitment_jobDescription_back",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Complete Your Application",
+            "id": "recruitment_jobDescription_complete",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Share",
+            "id": "",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Close Menu",
+            "id": "",
+            "disabled": false
+          }
+        ],
+        "fields": [],
+        "bodySnippet": "Join Our Talent Community If you are unable to complete this application due to a disability, contact this employer to ask for an accommodation or an alternative application process. Project Engineer RFT Tampa, FL, US Pending Submission 9 days ago Requisition ID: 1050 Last Updated: 12/16/2026 Project Engineer Tampa, FL Description Project Engineer Tampa, FL Description Bauer Foundation Corp. (BFC) is a Florida corporation and the U.S. subsidiary of the world-wide operating Bauer Group based in Schrobenhausen, Germany. The Bauer Group is a world- renowned foundation contractor, designer, and bu"
+      },
+      {
+        "step": "wizard_3",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Current Openings | Recruitment",
+        "shadowRoots": 8,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Applying for Project Engineer",
+          "Personal Information"
+        ],
+        "buttons": [
+          {
+            "tag": "button",
+            "text": "Next",
+            "id": "ja_sv_cw_next_footer_btn",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "personalInfomationFirstName",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "First Name*",
+            "required": true,
+            "value": "Vicky",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "personalInfomationMiddleName",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Middle Name",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "personalInfomationLastName",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Last Name*",
+            "required": true,
+            "value": "Baswaraju",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "personalInfomationEmail",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Email*",
+            "required": true,
+            "value": "vikhil.baswaraju@applywizard.ai",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "tel",
+            "id": "personalInfomationMobileNumberError",
+            "name": "phone",
+            "ariaLabel": "Phone Number",
+            "placeholder": "Phone Number",
+            "label": "",
+            "required": false,
+            "value": "+1 469 592 3899",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "tel",
+            "id": "personalInfomationMobileNumberErrorMessage",
+            "name": "phone",
+            "ariaLabel": "Phone Number",
+            "placeholder": "Phone Number",
+            "label": "",
+            "required": false,
+            "value": "+1",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_country",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Country",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_address_line1",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "Enter a location",
+            "label": "Address Line 1",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_address_line2",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Address Line 2",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_address_line3",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Address Line 3",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_city",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "City",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_state",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "State / Territory",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "PersonalAddress_postalCode",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Postal Code",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Applying for Project Engineer Personal Information Resume Questions Voluntary Self-ID Review Your Application Self-Attest & Submit Personal Information Please be advised that the mobile number or email associated with this verification process is intended to be unique to you. Any subsequent use of the same mobile number or email by another user will become associated with the new user and override the first name, last name, work history, education, or skills associated with your profile. First Name* Middle Name Last Name* I have a preferred or chosen name Email* You are currently signed in wit"
+      },
+      {
+        "step": "wizard_4",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Current Openings | Recruitment",
+        "shadowRoots": 7,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Applying for Project Engineer",
+          "Resume",
+          "Attachments"
+        ],
+        "buttons": [
+          {
+            "tag": "sdf-button",
+            "text": "Upload resume",
+            "id": "fileUpload-a03429a9-2893-45c6-88e5-f9fc44b7f911",
+            "disabled": false
+          },
+          {
+            "tag": "sdf-button",
+            "text": "Upload attachments",
+            "id": "fileUpload-e86101fe-b7be-457d-a7a9-d9ea0a591c59",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Previous",
+            "id": "ja_sv_cw_prev_footer_btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Finish later",
+            "id": "finishLaterApplication",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Next",
+            "id": "ja_sv_cw_next_footer_btn",
+            "disabled": true
+          }
+        ],
+        "fields": [
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "How would you like to provide the candidate’s resume?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "file",
+            "id": "",
+            "name": "file",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "file",
+            "id": "",
+            "name": "file",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Applying for Project Engineer Personal Information Resume Questions Voluntary Self-ID Review Your Application Self-Attest & Submit Resume How would you like to provide the candidate’s resume? Required Drag and drop file or Upload resume DOC, DOCX, or PDF files up to 5 MB Attachments You can add documents, such as a cover letter, work samples, transcripts, and certifications. Drag and drop files or Upload attachments .doc, .docx, .pdf, .gif, .html, .htm, .jpg, .txt, .rtf, .wpd, .wps, .xls, or .xlsx format not exceeding 10 MB each. Previous Finish later Next"
+      },
+      {
+        "step": "wizard_5",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Current Openings | Recruitment",
+        "shadowRoots": 174,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Applying for Project Engineer",
+          "Please answer the following questions:"
+        ],
+        "buttons": [
+          {
+            "tag": "button",
+            "text": "Previous",
+            "id": "ja_sv_cw_prev_footer_btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Finish later",
+            "id": "finishLaterApplication",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Next",
+            "id": "ja_sv_cw_next_footer_btn",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you legally authorized to work in the U.S.?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Will you now or in the future require sponsorship (H1B, Visa, etc.)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Have you entered into an agreement with any former employer or other party (such as noncompetition agreement) that might, in any way, restrict your ability to work for our company?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "What is your desired salary?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "desiredSalaryId",
+            "name": "",
+            "ariaLabel": "What is your desired salary?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "textarea",
+            "type": "",
+            "id": "commentTextArea",
+            "name": "",
+            "ariaLabel": "Do you want to tell us anything else about yourself?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Applying for Project Engineer Personal Information Resume Questions Voluntary Self-ID Review Your Application Self-Attest & Submit Please answer the following questions: Are you legally authorized to work in the U.S.?* Are you legally authorized to work in the U.S.? Will you now or in the future require sponsorship (H1B, Visa, etc.)?* Will you now or in the future require sponsorship (H1B, Visa, etc.)? Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?* Are you able to perform the \"essential functions\" of the job "
+      },
+      {
+        "step": "wizard_6",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Current Openings | Recruitment",
+        "shadowRoots": 174,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Applying for Project Engineer",
+          "Please answer the following questions:",
+          "Correct the information in highlighted fields."
+        ],
+        "buttons": [
+          {
+            "tag": "button",
+            "text": "Previous",
+            "id": "ja_sv_cw_prev_footer_btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Finish later",
+            "id": "finishLaterApplication",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Next",
+            "id": "ja_sv_cw_next_footer_btn",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you legally authorized to work in the U.S.?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Will you now or in the future require sponsorship (H1B, Visa, etc.)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Have you entered into an agreement with any former employer or other party (such as noncompetition agreement) that might, in any way, restrict your ability to work for our company?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "What is your desired salary?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "desiredSalaryId",
+            "name": "",
+            "ariaLabel": "What is your desired salary?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "115,000.00",
+            "radioOptions": []
+          },
+          {
+            "tag": "textarea",
+            "type": "",
+            "id": "commentTextArea",
+            "name": "",
+            "ariaLabel": "Do you want to tell us anything else about yourself?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Applying for Project Engineer Personal Information Resume Questions Voluntary Self-ID Review Your Application Self-Attest & Submit Please answer the following questions: Correct the information in highlighted fields. Are you legally authorized to work in the U.S.?* Are you legally authorized to work in the U.S.? Will you now or in the future require sponsorship (H1B, Visa, etc.)?* Will you now or in the future require sponsorship (H1B, Visa, etc.)? Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?* Are you able t"
+      },
+      {
+        "step": "wizard_7",
+        "url": "https://workforcenow.adp.com/mascsr/applicant/mdf/recruitment/postLogin.html?cid=07e9ac1c-3dba-4a64-951f-1d4bc3543f30&ccId=19000101_000001&jobId=14245&source=IN&lang=en_US&jobId=14245&requisitionId=106358780_55&params=jobId&OTP_login=true",
+        "title": "Current Openings | Recruitment",
+        "shadowRoots": 174,
+        "hasCaptchaChallenge": false,
+        "headings": [
+          "Applying for Project Engineer",
+          "Please answer the following questions:",
+          "Correct the information in highlighted fields."
+        ],
+        "buttons": [
+          {
+            "tag": "button",
+            "text": "Previous",
+            "id": "ja_sv_cw_prev_footer_btn",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Finish later",
+            "id": "finishLaterApplication",
+            "disabled": false
+          },
+          {
+            "tag": "button",
+            "text": "Next",
+            "id": "ja_sv_cw_next_footer_btn",
+            "disabled": false
+          }
+        ],
+        "fields": [
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you legally authorized to work in the U.S.?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Will you now or in the future require sponsorship (H1B, Visa, etc.)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "Have you entered into an agreement with any former employer or other party (such as noncompetition agreement) that might, in any way, restrict your ability to work for our company?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "div",
+            "type": "radiogroup",
+            "id": "",
+            "name": "",
+            "ariaLabel": "",
+            "placeholder": "",
+            "label": "What is your desired salary?",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          },
+          {
+            "tag": "input",
+            "type": "text",
+            "id": "desiredSalaryId",
+            "name": "",
+            "ariaLabel": "What is your desired salary?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "115,000.00",
+            "radioOptions": []
+          },
+          {
+            "tag": "textarea",
+            "type": "",
+            "id": "commentTextArea",
+            "name": "",
+            "ariaLabel": "Do you want to tell us anything else about yourself?",
+            "placeholder": "",
+            "label": "",
+            "required": false,
+            "value": "",
+            "radioOptions": []
+          }
+        ],
+        "bodySnippet": "Applying for Project Engineer Personal Information Resume Questions Voluntary Self-ID Review Your Application Self-Attest & Submit Please answer the following questions: Correct the information in highlighted fields. Are you legally authorized to work in the U.S.?* Are you legally authorized to work in the U.S.? Will you now or in the future require sponsorship (H1B, Visa, etc.)?* Will you now or in the future require sponsorship (H1B, Visa, etc.)? Are you able to perform the \"essential functions\" of the job for which you are applying (with or without reasonable accommodation)?* Are you able t"
+      }
+    ]
+  }
+]

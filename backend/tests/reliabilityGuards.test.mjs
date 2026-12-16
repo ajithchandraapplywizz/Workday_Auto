@@ -22,7 +22,7 @@ describe('reliabilityGuards', () => {
     applyFailFastTimeouts(mockPage);
     assert.equal(FAIL_FAST_TIMEOUT_MS, 15000);
     assert.equal(DYNAMIC_LOAD_TIMEOUT_MS, 60000);
-    assert.equal(MAX_LINK_ATTEMPTS, 2);
+    assert.equal(MAX_LINK_ATTEMPTS, Math.max(1, Number(process.env.MAX_LINK_ATTEMPTS || 3)));
     assert.equal(defaultT, 15000);
     assert.equal(navT, 60000);
   });

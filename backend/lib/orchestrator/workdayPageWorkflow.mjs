@@ -64,6 +64,13 @@ export async function runWorkdayPageWorkflow(page, profile = {}, plan = {}, step
       console.log(`  ➡️  Application Questions page ${info.current}/${info.total} complete — Next`);
       const moved = await advanceApplicationQuestionsPage(page);
       if (!moved) break;
+      try {
+        const { purgePreviousPageMemory } = await import('../pageMemoryManager.mjs');
+        await purgePreviousPageMemory(page, profile, {
+          stepName: `${stepName} (${info.current}/${info.total})`,
+          isScan: Boolean(profile?._isScanning || profile?._isScanOnly || profile?._isClusterBlueprint),
+        });
+      } catch {}
       await waitForDomSettled(page, { timeout: 800 }).catch(() => {});
     }
 

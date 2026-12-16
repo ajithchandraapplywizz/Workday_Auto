@@ -3814,6 +3814,15 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
           tenantProgress: true,
         }).catch(() => {});
       }
+      try {
+        const { purgePreviousPageMemory } = await import('./pageMemoryManager.mjs');
+        const memStats = await purgePreviousPageMemory(page, profile, {
+          stepName,
+          nextStep: advanceResult.step || '',
+          isScan,
+        });
+        console.log(`  🧹 [Memory Purge] Left "${stepName}" cleanly -> Node: ${memStats.nodeRssMB}MB (Heap ${memStats.nodeHeapUsedMB}MB) | Browser: ${memStats.browserRssMB}MB | Total: ${memStats.totalWorkerMB}MB`);
+      } catch {}
       continue;
     }
 

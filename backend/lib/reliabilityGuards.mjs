@@ -10,7 +10,7 @@
 export const FAIL_FAST_TIMEOUT_MS = Number(process.env.PLAYWRIGHT_ACTION_TIMEOUT_MS || 15000);
 export const DYNAMIC_LOAD_TIMEOUT_MS = Number(process.env.PLAYWRIGHT_LOAD_TIMEOUT_MS || 60000);
 export const MAX_PAGE_STUCK_MS = Number(process.env.MAX_PAGE_STUCK_MS || 180000);
-export const MAX_LINK_ATTEMPTS = 2;
+export const MAX_LINK_ATTEMPTS = Math.max(1, Number(process.env.MAX_LINK_ATTEMPTS || 3));
 export const DEFAULT_CIRCUIT_BREAKER_LIMIT = Number(process.env.CIRCUIT_BREAKER_MAX_FAILURES || 5);
 export const DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = Number(process.env.CIRCUIT_BREAKER_COOLDOWN_MS || 120000);
 export const DEFAULT_MAX_APPS_PER_HOUR = Number(process.env.MAX_APPS_PER_HOUR || 20);
@@ -129,6 +129,24 @@ export function classifyWorkdayError(errOrMessage) {
     }
   }
   return { transient: false, reason: 'non_transient_unknown' };
+}
+
+const TERMINAL_NON_RETRYABLE_PATTERNS = [
+  /expired|no longer available|job has been closed|position.*filled/i,
+  /already[_\s-]?applied/i,
+  /mailbox[_\s-]?not[_\s-]?connected|zoho.*not.*connected/i,
+  /cannot fabricate|requiresreview|llm_blocked_for_compliance/i,
+  /captcha|verify you are human|cloudflare|turnstile|unsupported ats/i,
+];
+
+/**
+ * Returns true only for permanently terminal errors where retrying cannot succeed.
+ * Recoverable form/step/navigation/network errors return false so multi-retry can run.
+ */
+export function isTerminalNonRetryableError(errOrMessage) {
+  const msg = String(errOrMessage?.message || errOrMessage || '').trim();
+  if (!msg) return false;
+  return TERMINAL_NON_RETRYABLE_PATTERNS.some((re) => re.test(msg));
 }
 
 /**

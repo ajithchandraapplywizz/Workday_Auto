@@ -26,7 +26,7 @@ import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested, withRep
 
 
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
-import { MAX_LINK_ATTEMPTS, classifyWorkdayError } from './reliabilityGuards.mjs';
+import { MAX_LINK_ATTEMPTS, classifyWorkdayError, isTerminalNonRetryableError } from './reliabilityGuards.mjs';
 
 export const getSubmissionServiceName = () => process.env.RAILWAY_SERVICE_NAME || ((Number(process.env.WORKER_OFFSET) || 0) > 0 ? 'Submitting_2' : 'Submitting_1');
 
@@ -419,8 +419,8 @@ export async function updateJobDistributionWithCheck(params = {}) {
     delete cleanPatch.application_submitted_screenshot_url;
   }
 
-  // STRICT ATTEMPT 3 FAILURE POLICY: Any application that reaches or exhausts Attempt 3 is permanently marked 'failed'!
-  if (/\[Attempt 3\/3|Attempt 3\/3 Failed/i.test(errText)) {
+  // STRICT FINAL ATTEMPT FAILURE POLICY: Any application that reaches or exhausts MAX_LINK_ATTEMPTS is permanently marked 'failed'!
+  if (getSubmissionAttemptCount(errText) >= MAX_LINK_ATTEMPTS || /Attempt \d+\/\d+\s*Failed/i.test(errText)) {
     cleanPatch.status = 'failed';
   }
 
@@ -693,9 +693,9 @@ export async function claimNextTask(workerId) {
     // Give other tasks priority and provide a 60-second backoff before retrying.
     const retryCooldownCutoff = new Date(Date.now() - 60 * 1000).toISOString();
 
-    // 2. Only after all 0th attempt applications have finished processing, claim deferred Attempt 1 retries
+    // 2. Only after all 0th attempt applications have finished processing, claim deferred retries (Attempt 1 .. MAX_LINK_ATTEMPTS - 1)
     if (!candidates || candidates.length === 0) {
-      let retryQuery1 = supabase
+      let retryQuery = supabase
         .from('job_distributions')
         .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers, application_submitted_screenshot_url')
         .eq('status', 'ready_for_review')
@@ -704,38 +704,19 @@ export async function claimNextTask(workerId) {
         .neq('status', 'submitted')
         .neq('status', 'completed')
         .neq('status', 'archived')
-        .or('error_message.ilike.%[Attempt 1/3]%,error_message.ilike.%[Attempt 1/2]%')
+        .ilike('error_message', '%[Attempt %')
         .lte('updated_at', retryCooldownCutoff);
 
-      const { data: retryCandidates, error: r1Err } = await retryQuery1
+      const { data: retryCandidates, error: r1Err } = await retryQuery
         .order('updated_at', { ascending: true })
-        .limit(10);
-      if (r1Err) console.warn(`[${workerId}] retryQuery1 error: ${r1Err.message}`);
-      candidates = (retryCandidates || []).filter((r) => !isAuthCooldownActive(r.error_message));
+        .limit(30);
+      if (r1Err) console.warn(`[${workerId}] retryQuery error: ${r1Err.message}`);
+      candidates = (retryCandidates || [])
+        .filter((r) => !isAuthCooldownActive(r.error_message) && getSubmissionAttemptCount(r.error_message) < MAX_LINK_ATTEMPTS)
+        .sort((a, b) => getSubmissionAttemptCount(a.error_message) - getSubmissionAttemptCount(b.error_message));
     }
 
-    // 3. Only after all Attempt 1 retries have finished processing, claim deferred Attempt 2 retries
-    if (!candidates || candidates.length === 0) {
-      let retryQuery2 = supabase
-        .from('job_distributions')
-        .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers, application_submitted_screenshot_url')
-        .eq('status', 'ready_for_review')
-        .eq('is_fully_answered', true)
-        .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
-        .neq('status', 'submitted')
-        .neq('status', 'completed')
-        .neq('status', 'archived')
-        .or('error_message.ilike.%[Attempt 2/3]%,error_message.ilike.%[Attempt 2/2]%')
-        .lte('updated_at', retryCooldownCutoff);
-
-      const { data: retryCandidates2, error: r2Err } = await retryQuery2
-        .order('updated_at', { ascending: true })
-        .limit(10);
-      if (r2Err) console.warn(`[${workerId}] retryQuery2 error: ${r2Err.message}`);
-      candidates = (retryCandidates2 || []).filter((r) => !isAuthCooldownActive(r.error_message));
-    }
-
-    // 4. Fallback for any unsubmitted ready_for_review applications (e.g. tasks reset to ready_for_review)
+    // 3. Fallback for any unsubmitted ready_for_review applications (e.g. tasks reset to ready_for_review)
     if (!candidates || candidates.length === 0) {
       let retryQuery3 = supabase
         .from('job_distributions')
@@ -744,14 +725,13 @@ export async function claimNextTask(workerId) {
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
         .neq('status', 'submitted')
         .neq('status', 'completed')
-        .neq('status', 'archived')
-        .or('error_message.is.null,and(error_message.not.ilike.%Attempt 2/2%,error_message.not.ilike.%Attempt 3/3%)');
+        .neq('status', 'archived');
 
       const { data: retryCandidates3, error: r3Err } = await retryQuery3
         .order('updated_at', { ascending: true })
-        .limit(10);
+        .limit(25);
       if (r3Err) console.warn(`[${workerId}] retryQuery3 error: ${r3Err.message}`);
-      candidates = retryCandidates3 || [];
+      candidates = (retryCandidates3 || []).filter((r) => getSubmissionAttemptCount(r.error_message) < MAX_LINK_ATTEMPTS);
     }
 
     if (!candidates || candidates.length === 0) return null;
@@ -1666,9 +1646,10 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
       }
 
       const errClass = classifyWorkdayError(rawErrMsg);
-      const canRetryTransient = currentAttempt < MAX_LINK_ATTEMPTS && !isFatalNonRetryable && errClass.transient;
-      if (!errClass.transient && currentAttempt < MAX_LINK_ATTEMPTS) {
-        console.log(`⚡ [FAIL-FAST] [${workerId}] Non-transient error (${errClass.reason}) at "${failedStep}" — skipping retry.`);
+      const isTerminal = isFatalNonRetryable || isZohoNotConnected || isTerminalNonRetryableError(rawErrMsg);
+      const canRetryTransient = currentAttempt < MAX_LINK_ATTEMPTS && !isTerminal;
+      if (isTerminal && currentAttempt < MAX_LINK_ATTEMPTS) {
+        console.log(`⚡ [FAIL-FAST] [${workerId}] Terminal non-retryable error (${errClass.reason}) at "${failedStep}" — skipping retry.`);
       }
 
       if (canRetryTransient) {

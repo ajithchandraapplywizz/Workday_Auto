@@ -37,8 +37,8 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--disable-software-rasterizer',
     '--disable-infobars',
     '--window-size=1280,900',
-    // ── Low Memory & CPU Efficiency Optimizations ──
-    '--js-flags=--max-old-space-size=384',      // Constrain V8 heap to 384MB (avoids unbounded multi-gigabyte bloat)
+    // ── Low Memory & CPU Efficiency Optimizations (< 300 MB worker target) ──
+    '--js-flags=--max-old-space-size=160',      // Cap V8 heap to 160MB (keeps total worker < 300MB)
     '--disable-extensions',                     // Disable extensions
     '--disable-default-apps',                   // Disable default apps
     '--mute-audio',                             // Mute audio completely
@@ -53,7 +53,7 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--disable-domain-reliability',             // Disable domain reliability reporting
     '--disable-sync',                           // Disable sync
     '--disable-translate',                      // Disable Google Translate overhead
-    '--disk-cache-size=33554432',               // Cap disk cache to 32MB
+    '--disk-cache-size=4194304',                // Cap disk cache to 4MB
     '--media-cache-size=1',                     // Disable media cache
     // ── Linux Thread & Process Exhaustion Prevention (pthread_create 11 & EAGAIN) ──
     '--no-zygote',                              // Disable zygote process to prevent Linux cgroup process limits
@@ -62,12 +62,16 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--num-raster-threads=1',                   // Strict limit: 1 raster thread (saves dozens of OS threads)
     '--disable-threaded-animation',             // Disable threaded animation to reduce OS thread count
     '--disable-threaded-scrolling',             // Disable threaded scrolling to reduce OS thread count
-    '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,GlobalMediaControls', // Strip external service daemons
+    '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,GlobalMediaControls,BackForwardCache', // Strip external service daemons & bfcache
   ] : [
     '--no-sandbox',
     '--disable-setuid-sandbox',
     '--disable-infobars',
     '--window-size=1280,900',
+    '--js-flags=--max-old-space-size=192',
+    '--disk-cache-size=4194304',
+    '--media-cache-size=1',
+    '--disable-features=BackForwardCache',
   ];
 
   const incomingArgs = Array.isArray(baseOptions.args) ? baseOptions.args : [];
