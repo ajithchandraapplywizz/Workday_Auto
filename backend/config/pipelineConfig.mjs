@@ -14,7 +14,7 @@ function parsePositiveInt(val, fallback) {
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : fallback;
 }
 
-// Global baseline worker count (default: 2)
+// Global baseline worker count (defaults to MAX_TABS_PER_BROWSER or 3)
 export const WORKER_COUNT = parsePositiveInt(
   process.env.WORKER_COUNT ??
   process.env.WORKERS_COUNT ??
@@ -23,7 +23,7 @@ export const WORKER_COUNT = parsePositiveInt(
   process.env.CONCURRENT_WORKERS ??
   process.env.SUBMIT_WORKER_COUNT ??
   process.env.SUBMISSION_WORKER_COUNT,
-  2
+  parsePositiveInt(process.env.MAX_TABS_PER_BROWSER, 3)
 );
 
 // Stage-specific dynamic worker counts

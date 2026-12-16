@@ -294,6 +294,11 @@ export function getDynamicMaxBrowsers(workerId = null) {
     if (Number.isFinite(envExplicit) && envExplicit > 0) {
       return Math.floor(envExplicit);
     }
+    if (process.env.SHARED_BROWSER_POOL !== 'false') {
+      const sharedBrowsers = Math.max(1, Number(process.env.MAX_SHARED_BROWSERS) || 1);
+      const tabsPerBrowser = Math.max(1, Number(process.env.MAX_TABS_PER_BROWSER) || 3);
+      return sharedBrowsers * tabsPerBrowser;
+    }
     const isScanRole = (process.env.SERVICE_ROLE === 'scanner' || process.env.ROLE === 'scanner') ||
       Boolean(workerId && String(workerId).includes('scan'));
     if (isScanRole && process.env.ALLOW_MULTI_BROWSER_IN_CONTAINER === 'true' && !scannerCrashFallback) {
@@ -302,11 +307,14 @@ export function getDynamicMaxBrowsers(workerId = null) {
         Number(process.env.WORKER_COUNT) || 2;
       return Math.max(1, Math.floor(scanCount));
     }
-    // Strict MAX_ACTIVE_BROWSERS = 1 per Linux/Railway container to prevent fork() / pthread_create (11) exhaustion
+    // Strict MAX_ACTIVE_BROWSERS = 1 per Linux/Railway container when shared pool is disabled
     return 1;
   }
 
   // In local development / Windows non-container environments:
+  if (Number.isFinite(envExplicit) && envExplicit > 0) {
+    return Math.floor(envExplicit);
+  }
   const isSubmitWorker = Boolean(workerId && String(workerId).includes('submit'));
   const isScanWorker = Boolean(workerId && String(workerId).includes('scan'));
 

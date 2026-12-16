@@ -42,7 +42,7 @@ const sharedBrowsers = [];
 let nextBrowserId = 1;
 let poolAllocationLock = Promise.resolve();
 
-function getPoolLimits(options = {}) {
+export function getPoolLimits(options = {}) {
   const maxBrowsers = Math.max(
     1,
     Number(options.maxBrowsers) ||
@@ -53,7 +53,7 @@ function getPoolLimits(options = {}) {
     1,
     Number(options.maxTabsPerBrowser) ||
     Number(process.env.MAX_TABS_PER_BROWSER) ||
-    5,
+    3,
   );
   const maxJobsPerBrowser = Math.max(
     5,
