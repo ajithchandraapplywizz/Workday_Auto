@@ -95,7 +95,7 @@ export const LEAN_CHROMIUM_ARGS = [
   '--disable-software-rasterizer',
   '--no-zygote',
   '--renderer-process-limit=1',
-  '--js-flags=--max-old-space-size=384',
+  '--js-flags=--max-old-space-size=256',
   '--disable-extensions',
   '--disable-default-apps',
   '--mute-audio',
@@ -110,11 +110,11 @@ export const LEAN_CHROMIUM_ARGS = [
   '--disable-component-update',
   '--disable-infobars',
   '--window-size=1280,900',
-  '--disk-cache-size=33554432',
+  '--disk-cache-size=1',
   '--media-cache-size=1',
   '--in-process-gpu',
   '--num-raster-threads=1',
-  '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider',
+  '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,BackForwardCache',
   '--disable-threaded-animation',
   '--disable-threaded-scrolling',
 ];
@@ -296,7 +296,7 @@ export function getDynamicMaxBrowsers(workerId = null) {
     }
     if (process.env.SHARED_BROWSER_POOL !== 'false') {
       const sharedBrowsers = Math.max(1, Number(process.env.MAX_SHARED_BROWSERS) || 1);
-      const tabsPerBrowser = Math.max(1, Number(process.env.MAX_TABS_PER_BROWSER) || 3);
+      const tabsPerBrowser = Math.max(1, Number(process.env.MAX_TABS_PER_BROWSER) || 2);
       return sharedBrowsers * tabsPerBrowser;
     }
     const isScanRole = (process.env.SERVICE_ROLE === 'scanner' || process.env.ROLE === 'scanner') ||

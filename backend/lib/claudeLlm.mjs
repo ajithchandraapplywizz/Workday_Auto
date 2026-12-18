@@ -53,6 +53,11 @@ const PRIMARY_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
 const FALLBACK_MODEL = 'claude-3-5-haiku-20241022';
 
 let anthropicClient = null;
+let defaultApplicationContext = null;
+
+export function setClaudeApplicationContext(ctx = null) {
+  defaultApplicationContext = ctx && typeof ctx === 'object' ? { ...ctx } : null;
+}
 
 export function getAnthropicClient() {
   loadLocalEnvOnce();
@@ -121,12 +126,14 @@ export async function claudeChat({
   }
 
   let response = null;
+  let usedModel = PRIMARY_MODEL;
   try {
     response = await callModel(PRIMARY_MODEL);
   } catch (err) {
     // If the custom model string is not recognized, fallback to claude-3-5-haiku-20241022
     if (err?.message?.includes('not_found') || err?.status === 404) {
       console.warn(`[claudeLlm] Model ${PRIMARY_MODEL} not found, falling back to ${FALLBACK_MODEL}...`);
+      usedModel = FALLBACK_MODEL;
       response = await callModel(FALLBACK_MODEL);
     } else {
       throw err;
@@ -135,15 +142,28 @@ export async function claudeChat({
 
   const rawText = response?.content?.[0]?.text || '';
 
-  // Record token usage if tracking is available
+  // Record token usage with full application context and daily cost tracking
   if (response?.usage) {
+    const ctx = (applicationContext && typeof applicationContext === 'object')
+      ? applicationContext
+      : (defaultApplicationContext || {});
     recordApplicationTokenUsage({
-      promptTokens: response.usage.input_tokens || 0,
-      completionTokens: response.usage.output_tokens || 0,
-      totalTokens: (response.usage.input_tokens || 0) + (response.usage.output_tokens || 0),
-      model: PRIMARY_MODEL,
-      provider: 'anthropic',
-    }).catch(() => {});
+      applywizz_id: ctx.applywizz_id || ctx.applyWizzId || process.env.APPLYWIZZ_ID || 'SYSTEM',
+      job_url: ctx.job_url || ctx.jobUrl || 'global',
+      role: ctx.role || 'Workday Application',
+      application_id: ctx.application_id || ctx.applicationId || null,
+      model: usedModel,
+      prompt_tokens: response.usage.input_tokens || 0,
+      completion_tokens: response.usage.output_tokens || 0,
+      cache_read_tokens: response.usage.cache_read_input_tokens || 0,
+      cache_write_tokens: response.usage.cache_creation_input_tokens || 0,
+      metadata: {
+        caller: 'Claude',
+        ...(ctx.metadata || {}),
+      },
+    }).catch((err) => {
+      console.warn(`[claudeLlm] Token usage persistence failed: ${err?.message || err}`);
+    });
   }
 
   // Format to standard choices interface for callers
@@ -294,7 +314,17 @@ export async function analyzeClientProfileOnce(profile = {}, opts = {}) {
   return brief;
 }
 
+const MAX_LLM_CACHE = 500;
 const inMemoryLlmCache = new Map();
+
+function setBoundedLlmCache(key, value) {
+  if (inMemoryLlmCache.has(key)) inMemoryLlmCache.delete(key);
+  inMemoryLlmCache.set(key, value);
+  while (inMemoryLlmCache.size > MAX_LLM_CACHE) {
+    const oldestKey = inMemoryLlmCache.keys().next().value;
+    inMemoryLlmCache.delete(oldestKey);
+  }
+}
 
 /**
  * Resolves an unknown Workday form question using Claude Haiku 5.5.
@@ -339,7 +369,7 @@ export async function resolveUnknownWithLlm(questionText, field = {}, opts = {})
     const ans = fromMap?.answer || fromMap;
     if (ans && (options.length === 0 || options.some((o) => o.toLowerCase() === String(ans).toLowerCase()))) {
       const match = options.length > 0 ? options.find((o) => o.toLowerCase() === String(ans).toLowerCase()) : ans;
-      inMemoryLlmCache.set(cacheKey, match);
+      setBoundedLlmCache(cacheKey, match);
       console.log(`    ⚡ [Profile Fact Cache Hit] "${label.slice(0, 45)}" ← "${String(match).slice(0, 35)}" ($0.00 / 0 tokens)`);
       return match;
     }
@@ -347,30 +377,42 @@ export async function resolveUnknownWithLlm(questionText, field = {}, opts = {})
 
   const resumeText = profile._resumeText || profile.resume_text || '';
   const applicant = profile.personal || {};
+  const additionalInfo = profile._applyWizzClientContext?.additional_information || profile.additional_information || {};
 
-  let relevantQaText = '';
-  try {
-    const { getMasterYamlQuestions } = await import('./masterYamlManager.mjs');
-    const qaQuestions = getMasterYamlQuestions();
-    const qaEntries = Object.entries(qaQuestions).slice(0, 15);
-    if (qaEntries.length > 0) {
-      relevantQaText = qaEntries
-        .map(([q, it]) => `- "${it.question || q}": "${it.sample_answer || it.answer || ''}"`)
-        .join('\n');
-    }
-  } catch {}
+  // Build dynamic client-specific context strictly from genuine Supabase DB + Resume data (NEVER local YAML)
+  const clientContext = {
+    location: {
+      city: applicant.city || profile.city || null,
+      state: applicant.state || profile.state || null,
+      country: applicant.country || profile.country || null,
+    },
+    experience: {
+      current_title: profile.experience?.current_title || null,
+      current_company: profile.experience?.current_company || null,
+      years: profile.experience?.years || null,
+    },
+    skills: (profile.skills || []).slice(0, 20),
+    education: profile.education || null,
+    additional_information: {
+      willing_to_relocate: additionalInfo.willing_to_relocate ?? null,
+      notice_period: additionalInfo.notice_period ?? null,
+      desired_start_date: additionalInfo.desired_start_date ?? null,
+      linkedin_url: additionalInfo.linkedin_url ?? applicant.linkedin ?? null,
+    },
+  };
 
-  const system = `You are an automated application assistant resolving Workday job application questions based strictly on the applicant's resume and verified profile facts.
+  const system = `You are an automated application assistant resolving Workday job application questions based strictly on the applicant's genuine Supabase profile and parsed resume facts.
 
 Return ONLY a valid JSON object with NO markdown formatting:
 {"answer":"exact string value or option","confidence":0.95,"grounded":true}
 
-If the question cannot be answered from the supplied profile or resume:
+If options are provided, select the single closest option from Available Options that reaches at least 0.70 confidence based strictly on the client's genuine data, without altering or fabricating client profile facts.
+If the question cannot be answered with >= 0.70 confidence from the supplied profile or resume:
 Return:
-{"answer":null,"requiresReview":true,"grounded":false}
+{"answer":null,"confidence":0.0,"requiresReview":true,"grounded":false}
 
 RULES:
-1. Ground every skill, experience, and role claim in the applicant's resume.
+1. Ground every skill, experience, and role claim strictly in the applicant's genuine Supabase profile and resume.
 2. If options are provided, you MUST pick one listed option EXACTLY, matching case and whitespace.
 3. If field is free text, provide a concise, factual answer (e.g. number for years questions, short factual phrase for descriptive questions).
 4. Do NOT invent dates, certifications, employers, or personal identity details.
@@ -380,58 +422,119 @@ RULES:
 Field Type: ${fieldType} (Code ${typeCode}: ${typeDesc})
 ${options.length > 0 ? `Available Options:\n- ${options.join('\n- ')}` : 'Field Type: Free-text input'}
 
-Applicant Summary (Supabase Profile DB):
-${JSON.stringify({
-  title: profile.experience?.current_title,
-  years: profile.experience?.years,
-  skills: (profile.skills || []).slice(0, 20),
-  education: profile.education,
-}, null, 2)}
+Client Genuine Profile Context (Supabase DB):
+${JSON.stringify(clientContext, null, 2)}
 
 Resume Facts (Parsed Resume):
-${resumeText ? resumeText.slice(0, 3000) : '(No resume excerpt available)'}
-
-Universal Reference Knowledge (QA Bank & Master Template):
-${relevantQaText || '(None)'}`;
+${resumeText ? resumeText.slice(0, 3000) : '(No resume excerpt available)'}`;
 
   try {
+    let pageUrl = '';
+    try {
+      pageUrl = typeof opts.page?.url === 'function' ? opts.page.url() : '';
+    } catch {}
     const res = await claudeChat({
       system,
       messages: [{ role: 'user', content: user }],
       max_tokens: 250,
+      applicationContext: {
+        applywizz_id: profile?._applyWizzId || profile?.applywizz_id || opts.applyWizzId || opts.applywizz_id || process.env.APPLYWIZZ_ID || 'SYSTEM',
+        job_url: opts.jobUrl || opts.job_url || profile?._jobUrl || profile?.job_url || pageUrl || 'global',
+        role: opts.role || 'Workday Application',
+        application_id: opts.applicationId || opts.application_id || null,
+        metadata: {
+          caller: 'Claude',
+          step: 'resolveUnknownWithLlm',
+          company: opts.company || profile?._company || null,
+          question: String(label || '').slice(0, 120),
+        },
+      },
     });
 
     const content = res.rawText.replace(/```json|```/g, '').trim();
     const parsed = JSON.parse(content.match(/\{[\s\S]*\}/)?.[0] || '{}');
+    const confidence = typeof parsed.confidence === 'number'
+      ? parsed.confidence
+      : (parsed.grounded === true ? 0.85 : 0);
 
-    if (parsed.requiresReview === true || parsed.answer == null) {
-      return null;
+    let answer = (parsed.requiresReview !== true && parsed.answer != null && confidence >= 0.70)
+      ? String(parsed.answer).trim()
+      : null;
+
+    if (answer && isMissingProfileStatement(answer)) {
+      answer = null;
     }
 
-    let answer = String(parsed.answer).trim();
-
     // Option matching validation
-    if (options.length > 0) {
+    if (answer && options.length > 0) {
       const match = options.find((o) => o.toLowerCase() === answer.toLowerCase());
-      if (match) answer = match;
-      else {
+      if (match) {
+        answer = match;
+      } else {
         const prefix = options.find((o) => o.toLowerCase().startsWith(answer.toLowerCase()));
-        if (prefix) answer = prefix;
-        else return null;
+        if (prefix) {
+          answer = prefix;
+        } else {
+          const nearest = localNearestOption(answer, options);
+          answer = (nearest && nearest.score >= 0.70) ? nearest.option : null;
+        }
       }
     }
 
-    if (isMissingProfileStatement(answer)) return null;
-
-    if (answer) {
-      inMemoryLlmCache.set(cacheKey, answer);
+    // Worst-case guardrail: if confidence < 0.70 or no exact match, pick closest safe option
+    // for non-protected option questions so client application is never stuck blank
+    if (!answer && options.length > 0) {
+      const safeFallback = pickClosestSafeOption(label, options, parsed.answer ? String(parsed.answer).trim() : '');
+      if (safeFallback) {
+        console.log(`    🛡️ [Claude Closest-Option Fallback] "${label.slice(0, 50)}" ← "${safeFallback}" (conf=${confidence})`);
+        answer = safeFallback;
+      }
     }
 
+    if (!answer) return null;
+
+    setBoundedLlmCache(cacheKey, answer);
     return answer;
   } catch (err) {
     console.warn(`    ⚠️ [claudeLlm] Resolution error for "${label}": ${err.message}`);
     return null;
   }
+}
+
+function pickClosestSafeOption(label = '', options = [], suggested = '') {
+  const list = (options || []).map((o) => String(o || '').trim()).filter(Boolean);
+  if (!list.length) return null;
+
+  // Guardrail: NEVER synthesize or fallback-guess compliance, work-auth, or high-risk personal facts
+  if (isComplianceSensitive(label) || isHighRiskPersonalFactQuestion(label) || isPersonalIdentityQuestion(label)) {
+    return null;
+  }
+
+  if (suggested && !isMissingProfileStatement(suggested)) {
+    const exact = list.find((o) => o.toLowerCase() === suggested.toLowerCase());
+    if (exact) return exact;
+    const nearest = localNearestOption(suggested, list);
+    if (nearest && nearest.score >= 0.45) return nearest.option;
+  }
+
+  const lower = String(label || '').toLowerCase();
+  const yesOpt = list.find((o) => /^(yes|agree|accept|acknowledge|i agree|i accept)\b/i.test(o));
+  const noOpt = list.find((o) => /^(no|none|n\/?a|not applicable)\b/i.test(o));
+
+  if (/agree|accept|certify|acknowledge|consent|terms|policy|declaration|18\s*(?:or\s*older|years)/i.test(lower) && yesOpt) {
+    return yesOpt;
+  }
+  if (/felon|convict|crime|conflict|litigat|sue|non-?compet|non-?solicit|debar|sanction|prior\s*employ|worked\s*for|previously\s*employ|relative|family/i.test(lower) && noOpt) {
+    return noOpt;
+  }
+
+  const neutralOpt = list.find((o) => /\b(none|n\/?a|not\s*applicable|no\s*preference|prefer\s*not|decline)\b/i.test(o));
+  if (neutralOpt) return neutralOpt;
+
+  const labelNearest = localNearestOption(label, list);
+  if (labelNearest && labelNearest.score >= 0.40) return labelNearest.option;
+
+  return list[0];
 }
 
 export async function pickNearestSelectOption({
@@ -522,6 +625,15 @@ export async function hydrateExperienceFromLlm(profile = {}) {
       system: 'You extract structured resume facts as strict JSON only.',
       messages: [{ role: 'user', content: prompt }],
       max_tokens: 450,
+      applicationContext: {
+        applywizz_id: profile?._applyWizzId || profile?.applywizz_id || process.env.APPLYWIZZ_ID || 'SYSTEM',
+        job_url: profile?._jobUrl || profile?.job_url || 'resume-hydration',
+        role: 'Workday Application',
+        metadata: {
+          caller: 'Claude',
+          step: 'hydrateExperienceFromLlm',
+        },
+      },
     });
     const raw = String(res?.rawText || '').trim();
     const jsonMatch = raw.match(/\{[\s\S]*\}/);

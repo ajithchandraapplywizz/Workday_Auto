@@ -36,11 +36,30 @@ const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_
   ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
   : null;
 
+const MAX_DEAD_URLS = 500;
+const MAX_TASK_ATTEMPTS = 500;
 const DEAD_JOB_URLS = new Set();
 const TASK_ATTEMPTS = new Map();
 
+function addBoundedDeadUrl(url) {
+  DEAD_JOB_URLS.add(url);
+  while (DEAD_JOB_URLS.size > MAX_DEAD_URLS) {
+    const oldest = DEAD_JOB_URLS.values().next().value;
+    DEAD_JOB_URLS.delete(oldest);
+  }
+}
+
+function setBoundedTaskAttempt(key, val) {
+  if (TASK_ATTEMPTS.has(key)) TASK_ATTEMPTS.delete(key);
+  TASK_ATTEMPTS.set(key, val);
+  while (TASK_ATTEMPTS.size > MAX_TASK_ATTEMPTS) {
+    const oldest = TASK_ATTEMPTS.keys().next().value;
+    TASK_ATTEMPTS.delete(oldest);
+  }
+}
+
 async function purgeDeadJobUrlAcrossQueue(jobUrl, workerId, screenshotUrl = null) {
-  DEAD_JOB_URLS.add(jobUrl);
+  addBoundedDeadUrl(jobUrl);
   console.log(`   🚫 [${workerId}] Purging dead job URL from queue for ALL clients: "${jobUrl}"`);
   try {
     const { purgeDeadJobUrlFromQueue } = await import('./supabaseClient.mjs');
@@ -640,7 +659,10 @@ export async function executeWorkerTask({
     if (browser) {
       const childProc = typeof browser.process === 'function' ? browser.process() : null;
       unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+      await Promise.race([
+        browser.close().catch(() => {}),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
       if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
         try { childProc.kill('SIGKILL'); } catch {}
       }
@@ -1755,6 +1777,9 @@ export async function executeWorkerTask({
       }
       if (!completionShotUrl) {
         let buf = profile?._submissionScreenshotBuffer || null;
+        if (profile && '_submissionScreenshotBuffer' in profile) {
+          profile._submissionScreenshotBuffer = null;
+        }
         if (!buf && page && !page.isClosed()) {
           const { detectWorkdayStep, isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
           if (!isSuccessStatus && await isPageBlankOrHydrating(page).catch(() => false)) {
@@ -1905,7 +1930,7 @@ export async function executeWorkerTask({
       TASK_ATTEMPTS.delete(taskKey);
     } else {
       attemptNum = (TASK_ATTEMPTS.get(taskKey) || 0) + 1;
-      TASK_ATTEMPTS.set(taskKey, attemptNum);
+      setBoundedTaskAttempt(taskKey, attemptNum);
     }
 
     const MAX_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
@@ -2858,9 +2883,14 @@ export async function runQueueWorkerPool({
   async function waitForUrlCache(url, timeoutMs = 120_000) {
     const entry = urlCluster.get(url);
     if (!entry || entry.state === 'cached') return true;
-    const timeout = new Promise((res) => setTimeout(() => res(false), timeoutMs));
+    let timerId;
+    const timeout = new Promise((res) => { timerId = setTimeout(() => res(false), timeoutMs); });
     const cached = entry.waitPromise.then(() => true);
-    return Promise.race([cached, timeout]);
+    try {
+      return await Promise.race([cached, timeout]);
+    } finally {
+      clearTimeout(timerId);
+    }
   }
 
   // ── 6. Shared Task Queue (index pointer, atomic via closure) ────────
@@ -3041,22 +3071,25 @@ export async function executeSingleTargetedSubmission({
 
   console.log(`🎯 [TARGETED SUBMISSION TRIGGERED] Worker: ${workerId} | Candidate: ${cleanId} | URL: ${cleanUrl} | Dist: ${distributionId || 'Lookup'}`);
 
-  // 1. Fetch task details from job_distributions
-  const { createClient } = await import('@supabase/supabase-js');
-  const { loadLocalEnvOnce } = await import('./supabaseClient.mjs');
-  loadLocalEnvOnce();
-  const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-    auth: { persistSession: false },
-  });
+  // 1. Fetch task details from job_distributions (reuse module-level Supabase client when available)
+  let sb = supabase;
+  if (!sb) {
+    const { createClient } = await import('@supabase/supabase-js');
+    const { loadLocalEnvOnce } = await import('./supabaseClient.mjs');
+    loadLocalEnvOnce();
+    sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false },
+    });
+  }
 
   let distRow = null;
   try {
     if (distributionId) {
-      const { data } = await supabase.from('job_distributions').select('*').eq('id', distributionId).maybeSingle();
+      const { data } = await sb.from('job_distributions').select('*').eq('id', distributionId).maybeSingle();
       distRow = data;
     }
     if (!distRow && cleanId && cleanUrl) {
-      const { data } = await supabase.from('job_distributions').select('*').eq('applywizz_id', cleanId).eq('job_url', cleanUrl).maybeSingle();
+      const { data } = await sb.from('job_distributions').select('*').eq('applywizz_id', cleanId).eq('job_url', cleanUrl).maybeSingle();
       distRow = data;
     }
   } catch (err) {
@@ -3082,7 +3115,7 @@ export async function executeSingleTargetedSubmission({
 
   try {
     if (distributionId) {
-      await supabase.from('job_distributions').update({
+      await sb.from('job_distributions').update({
         status: 'applying',
         worker_id: workerId,
         reviewed_by: 'Career Associate',
@@ -3090,7 +3123,7 @@ export async function executeSingleTargetedSubmission({
         updated_at: now,
       }).eq('id', distributionId);
     } else {
-      await supabase.from('job_distributions').update({
+      await sb.from('job_distributions').update({
         status: 'applying',
         worker_id: workerId,
         reviewed_by: 'Career Associate',
@@ -3145,11 +3178,11 @@ export async function executeSingleTargetedSubmission({
       updated_at: completionTimestamp,
     };
     if (distributionId) {
-      const { error: dErr } = await supabase.from('job_distributions').update(updateBody).eq('id', distributionId);
+      const { error: dErr } = await sb.from('job_distributions').update(updateBody).eq('id', distributionId);
       if (dErr) console.warn(`   ⚠️ [${workerId}] Warning updating job_distributions:`, dErr.message);
       else console.log(`   ✅ [${workerId}] job_distributions record #${distributionId} updated to 'submitted' with proof: ${finalProofShot || 'saved'}`);
     } else {
-      const { error: dErr } = await supabase.from('job_distributions').update(updateBody).eq('applywizz_id', finalApplywizzId).eq('job_url', finalJobUrl);
+      const { error: dErr } = await sb.from('job_distributions').update(updateBody).eq('applywizz_id', finalApplywizzId).eq('job_url', finalJobUrl);
       if (dErr) console.warn(`   ⚠️ [${workerId}] Warning updating job_distributions:`, dErr.message);
       else console.log(`   ✅ [${workerId}] job_distributions record updated to 'submitted' with proof: ${finalProofShot || 'saved'}`);
     }
@@ -3173,12 +3206,12 @@ export async function executeSingleTargetedSubmission({
     };
     if (distributionId) {
       try {
-        await supabase.from('job_distributions').update(updateBody).eq('id', distributionId).neq('status', 'submitted').neq('status', 'completed');
+        await sb.from('job_distributions').update(updateBody).eq('id', distributionId).neq('status', 'submitted').neq('status', 'completed');
       } catch {}
     }
     if (finalApplywizzId && finalJobUrl) {
       try {
-        await supabase.from('job_distributions').update(updateBody).eq('applywizz_id', finalApplywizzId).eq('job_url', finalJobUrl).neq('status', 'submitted').neq('status', 'completed');
+        await sb.from('job_distributions').update(updateBody).eq('applywizz_id', finalApplywizzId).eq('job_url', finalJobUrl).neq('status', 'submitted').neq('status', 'completed');
       } catch {}
     }
   }
@@ -3193,7 +3226,7 @@ export async function executeSingleTargetedSubmission({
 
   // 6. FIFO Next-in-Queue Auto Dispatcher: Pick next queued task
   try {
-    const { data: nextQueue } = await supabase
+    const { data: nextQueue } = await sb
       .from('job_distributions')
       .select('*')
       .eq('status', 'queued')

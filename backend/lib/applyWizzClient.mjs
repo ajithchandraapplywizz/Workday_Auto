@@ -80,9 +80,19 @@ export function resolveCompanyEmail(client = {}, fullName = '') {
   return '';
 }
 
+const MAX_CLIENT_CACHE_SIZE = 10;
 const clientCaches = new Map();
 /** @type {Map<string, Promise<any>>} */
 const hydrateInFlightMap = new Map();
+
+function setBoundedClientCache(key, value) {
+  if (clientCaches.has(key)) clientCaches.delete(key);
+  clientCaches.set(key, value);
+  while (clientCaches.size > MAX_CLIENT_CACHE_SIZE) {
+    const oldestKey = clientCaches.keys().next().value;
+    clientCaches.delete(oldestKey);
+  }
+}
 
 async function fetchJsonWithRetry(url) {
   const res = await httpsJsonWithRetry(
@@ -1019,7 +1029,7 @@ export async function hydrateProfileFromApplyWizz(profile = {}, opts = {}) {
             cachedResumeProfile,
             degreeClassification,
           };
-          clientCaches.set(id, entry);
+          setBoundedClientCache(id, entry);
           console.log(`  ✓ Apply Wizz loaded: ${overlay.personal?.first_name || ''} ${overlay.personal?.last_name || ''} | ${Object.keys(qaIndex).length} Q&A keys`);
           return entry;
         })().finally(() => {
@@ -1242,7 +1252,16 @@ export async function hydrateProfileFromApplyWizz(profile = {}, opts = {}) {
 }
 
 const DEFAULT_SAVE_QA_URL = 'https://www.apply-wizz.me/api/save-client-qa';
+const MAX_SAVED_QA_KEYS = 2000;
 const savedApplyWizzQaKeys = new Set();
+
+function addBoundedSavedQaKey(key) {
+  savedApplyWizzQaKeys.add(key);
+  while (savedApplyWizzQaKeys.size > MAX_SAVED_QA_KEYS) {
+    const oldestKey = savedApplyWizzQaKeys.values().next().value;
+    savedApplyWizzQaKeys.delete(oldestKey);
+  }
+}
 
 /** @returns {string} */
 export function resolveApplyWizzSaveQaUrl() {
@@ -1361,7 +1380,7 @@ export async function saveApplyWizzClientAnswer(profile = {}, entry = {}) {
       }
       return { ok: false, status: res.status };
     }
-    savedApplyWizzQaKeys.add(dedupeKey);
+    addBoundedSavedQaKey(dedupeKey);
     console.log(`    💾 Apply Wizz client DB ← "${label.slice(0, 45)}" = "${answer.slice(0, 40)}"`);
     return { ok: true };
   } catch (err) {

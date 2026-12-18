@@ -327,24 +327,33 @@ export async function runPageOrchestrator({
     if (!decision?.answer) {
       try {
         const isSubmission = !Boolean(profile._isScanOnly || profile._isClusterBlueprint);
+        const isScanOnly = !isSubmission;
         const tenant = profile?._tenant || 'global';
+        const applywizzId = profile?._applyWizzId || profile?.applywizz_id || '';
         const opts = field.options || [];
 
-        // Tier 4: QA Bank Table
-        let hit = await findAnswerFromQaBankTable({ questionLabel: field.label, options: opts, tenant, isSubmission });
+        // Tier 4: QA Bank Table (strictly client-scoped in Stage 2/3; shared only in Stage 1 Scan)
+        let hit = await findAnswerFromQaBankTable({
+          questionLabel: field.label,
+          options: opts,
+          tenant,
+          isSubmission,
+          blockUniversalYaml: isSubmission,
+          applywizzId,
+        });
         let hitTier = 'qa_bank';
         let hitConfidence = 0.94;
 
-        // Tier 5: Semantic Match
-        if (!hit) {
-          hit = findSemanticMatchInQaBank({ questionLabel: field.label, options: opts, threshold: 0.80 });
+        // Tier 5: Semantic Match (Stage 1 Scan Only)
+        if (!hit && isScanOnly) {
+          hit = findSemanticMatchInQaBank({ questionLabel: field.label, options: opts, threshold: 0.80, isSubmission, isScanOnly });
           hitTier = 'semantic_match';
           hitConfidence = 0.88;
         }
 
-        // Tier 6: Master YAML (Scanning Only)
-        if (!hit && !isSubmission) {
-          hit = findAnswerFromLocalYaml({ questionLabel: field.label, options: opts, isSubmission });
+        // Tier 6: Master YAML (Stage 1 Scan Only)
+        if (!hit && isScanOnly) {
+          hit = findAnswerFromLocalYaml({ questionLabel: field.label, options: opts, isSubmission, isScanOnly });
           hitTier = 'master_yaml';
           hitConfidence = 0.85;
         }

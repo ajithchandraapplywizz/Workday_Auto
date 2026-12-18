@@ -57,6 +57,18 @@ export const MODEL_PRICING = {
     cache_write: 0.13,
   },
   // Anthropic Claude
+  'claude-haiku-5-5': {
+    prompt: 0.80,
+    completion: 4.00,
+    cache_read: 0.08,
+    cache_write: 1.00,
+  },
+  'claude-3-5-haiku-20241022': {
+    prompt: 0.80,
+    completion: 4.00,
+    cache_read: 0.08,
+    cache_write: 1.00,
+  },
   'anthropic/claude-3-5-haiku': {
     prompt: 0.80,
     completion: 4.00,
@@ -97,6 +109,7 @@ export function getModelPricing(model = '') {
   if (normalized.includes('gpt-4o')) return MODEL_PRICING['openai/gpt-4o'];
   if (normalized.includes('gemini') && normalized.includes('flash')) return MODEL_PRICING['google/gemini-2.5-flash-lite'];
   if (normalized.includes('llama-3.3-70b')) return MODEL_PRICING['meta-llama/llama-3.3-70b-instruct'];
+  if (normalized.includes('claude') && normalized.includes('haiku')) return MODEL_PRICING['claude-haiku-5-5'];
 
   return MODEL_PRICING.default;
 }
@@ -141,14 +154,20 @@ export function calculateTokenCost({
  */
 export async function recordApplicationTokenUsage({
   applywizz_id,
+  applyWizzId,
   job_url,
-  role = 'Candidate',
+  jobUrl,
+  role = 'Workday Application',
   application_id = null,
-  model = 'openai/gpt-4o-mini',
-  prompt_tokens = 0,
-  completion_tokens = 0,
-  cache_read_tokens = 0,
-  cache_write_tokens = 0,
+  model = 'claude-haiku-5-5',
+  prompt_tokens,
+  promptTokens,
+  completion_tokens,
+  completionTokens,
+  cache_read_tokens,
+  cacheReadTokens,
+  cache_write_tokens,
+  cacheWriteTokens,
   metadata = {},
   date = null,
   tableName = 'workday_application_token_usage',
@@ -162,18 +181,25 @@ export async function recordApplicationTokenUsage({
     return null;
   }
 
+  const resolvedApplywizzId = String(applywizz_id || applyWizzId || process.env.APPLYWIZZ_ID || 'SYSTEM').trim();
+  const resolvedJobUrl = String(job_url || jobUrl || 'global').trim();
+  const resolvedPromptTokens = Number(prompt_tokens ?? promptTokens ?? 0);
+  const resolvedCompletionTokens = Number(completion_tokens ?? completionTokens ?? 0);
+  const resolvedCacheReadTokens = Number(cache_read_tokens ?? cacheReadTokens ?? 0);
+  const resolvedCacheWriteTokens = Number(cache_write_tokens ?? cacheWriteTokens ?? 0);
+
   const today = date || new Date().toISOString().split('T')[0];
   const calculated = calculateTokenCost({
     model,
-    prompt_tokens,
-    completion_tokens,
-    cache_read_tokens,
-    cache_write_tokens,
+    prompt_tokens: resolvedPromptTokens,
+    completion_tokens: resolvedCompletionTokens,
+    cache_read_tokens: resolvedCacheReadTokens,
+    cache_write_tokens: resolvedCacheWriteTokens,
   });
 
   try {
     // 1. Check existing record
-    const selectUrl = `${url}/rest/v1/${tableName}?applywizz_id=eq.${encodeURIComponent(applywizz_id)}&job_url=eq.${encodeURIComponent(job_url)}&date=eq.${today}&select=*`;
+    const selectUrl = `${url}/rest/v1/${tableName}?applywizz_id=eq.${encodeURIComponent(resolvedApplywizzId)}&job_url=eq.${encodeURIComponent(resolvedJobUrl)}&date=eq.${today}&select=*`;
     const checkRes = await httpsJsonWithRetry({
       url: selectUrl,
       method: 'GET',
@@ -223,7 +249,11 @@ export async function recordApplicationTokenUsage({
         },
       }, { attempts: 2, label: `UpdateTokenUsage:${tableName}` });
 
-      return updateRes.ok ? updateRes.json() : null;
+      if (!updateRes.ok) {
+        console.warn(`[TokenUsage] PATCH failed (${updateRes.status}): ${updateRes.text?.slice(0, 200)}`);
+        return null;
+      }
+      return updateRes.json();
     }
 
     // 2. Insert fresh row
@@ -238,8 +268,8 @@ export async function recordApplicationTokenUsage({
         Prefer: 'return=representation',
       },
       body: {
-        applywizz_id,
-        job_url,
+        applywizz_id: resolvedApplywizzId,
+        job_url: resolvedJobUrl,
         role,
         application_id,
         model,
@@ -260,7 +290,11 @@ export async function recordApplicationTokenUsage({
       },
     }, { attempts: 2, label: `InsertTokenUsage:${tableName}` });
 
-    return insertRes.ok ? insertRes.json() : null;
+    if (!insertRes.ok) {
+      console.warn(`[TokenUsage] POST failed (${insertRes.status}): ${insertRes.text?.slice(0, 200)}`);
+      return null;
+    }
+    return insertRes.json();
   } catch (err) {
     console.error(`[TokenUsage ERROR] Failed to record token usage in ${tableName}:`, err.message);
     return null;

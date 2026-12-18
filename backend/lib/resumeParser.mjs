@@ -13,7 +13,18 @@ import { fuzzyScore } from './fields.mjs';
 export const DEFAULT_RESUME_PATH = 'resumes/Ajithchandra_Resume_AIPractice_Intern.pdf';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const MAX_RESUME_TEXT_CACHE = 10;
 const textCache = new Map();
+
+function setBoundedTextCache(key, value) {
+  if (!key) return;
+  if (textCache.has(key)) textCache.delete(key);
+  textCache.set(key, value);
+  while (textCache.size > MAX_RESUME_TEXT_CACHE) {
+    const oldestKey = textCache.keys().next().value;
+    textCache.delete(oldestKey);
+  }
+}
 
 /** Candidate project roots — CLI may run from auto-apply/, parent, or monorepo root. */
 function appRootCandidates() {
@@ -253,8 +264,8 @@ export async function loadResumeText(resumePath) {
       await parser.destroy().catch(() => {});
       const text = (result?.text || '').trim();
       if (text) {
-        textCache.set(rawPath, text);
-        textCache.set(targetUrl, text);
+        setBoundedTextCache(rawPath, text);
+        setBoundedTextCache(targetUrl, text);
       }
       return text;
     } catch (err) {
@@ -275,7 +286,7 @@ export async function loadResumeText(resumePath) {
     const result = await parser.getText();
     await parser.destroy().catch(() => {});
     const text = (result?.text || '').trim();
-    textCache.set(abs, text);
+    setBoundedTextCache(abs, text);
     return text;
   } catch (err) {
     console.log(`    ⚠️  Could not read resume PDF: ${err.message?.substring(0, 80)}`);

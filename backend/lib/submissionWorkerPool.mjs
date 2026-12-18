@@ -657,7 +657,7 @@ export async function claimNextTask(workerId) {
     // Strictly pick ONLY ready_for_review rows!
     let candQuery = supabase
       .from('job_distributions')
-      .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers')
+      .select('id, status, applywizz_id, job_url, company, role_title, error_message')
       .eq('status', 'ready_for_review')
       .eq('is_fully_answered', true)
       .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
@@ -697,7 +697,7 @@ export async function claimNextTask(workerId) {
     if (!candidates || candidates.length === 0) {
       let retryQuery1 = supabase
         .from('job_distributions')
-        .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers, application_submitted_screenshot_url')
+        .select('id, status, applywizz_id, job_url, company, role_title, error_message, application_submitted_screenshot_url')
         .eq('status', 'ready_for_review')
         .eq('is_fully_answered', true)
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
@@ -718,7 +718,7 @@ export async function claimNextTask(workerId) {
     if (!candidates || candidates.length === 0) {
       let retryQuery2 = supabase
         .from('job_distributions')
-        .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers, application_submitted_screenshot_url')
+        .select('id, status, applywizz_id, job_url, company, role_title, error_message, application_submitted_screenshot_url')
         .eq('status', 'ready_for_review')
         .eq('is_fully_answered', true)
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
@@ -739,7 +739,7 @@ export async function claimNextTask(workerId) {
     if (!candidates || candidates.length === 0) {
       let retryQuery3 = supabase
         .from('job_distributions')
-        .select('id, status, applywizz_id, job_url, company, role_title, error_message, resolved_answers, application_submitted_screenshot_url')
+        .select('id, status, applywizz_id, job_url, company, role_title, error_message, application_submitted_screenshot_url')
         .eq('status', 'ready_for_review')
         .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
         .neq('status', 'submitted')

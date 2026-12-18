@@ -38,7 +38,7 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--disable-infobars',
     '--window-size=1280,900',
     // ── Low Memory & CPU Efficiency Optimizations ──
-    '--js-flags=--max-old-space-size=384',      // Constrain V8 heap to 384MB (avoids unbounded multi-gigabyte bloat)
+    '--js-flags=--max-old-space-size=256',      // Constrain V8 heap to 256MB per renderer (earlier GC, avoids multi-tab bloat)
     '--disable-extensions',                     // Disable extensions
     '--disable-default-apps',                   // Disable default apps
     '--mute-audio',                             // Mute audio completely
@@ -53,7 +53,7 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--disable-domain-reliability',             // Disable domain reliability reporting
     '--disable-sync',                           // Disable sync
     '--disable-translate',                      // Disable Google Translate overhead
-    '--disk-cache-size=33554432',               // Cap disk cache to 32MB
+    '--disk-cache-size=1',                      // Disable disk cache in container /tmp RAM (saves up to 32MB)
     '--media-cache-size=1',                     // Disable media cache
     // ── Linux Thread & Process Exhaustion Prevention (pthread_create 11 & EAGAIN) ──
     '--no-zygote',                              // Disable zygote process to prevent Linux cgroup process limits
@@ -62,7 +62,7 @@ function prepareLaunchOptions(baseOptions = {}) {
     '--num-raster-threads=1',                   // Strict limit: 1 raster thread (saves dozens of OS threads)
     '--disable-threaded-animation',             // Disable threaded animation to reduce OS thread count
     '--disable-threaded-scrolling',             // Disable threaded scrolling to reduce OS thread count
-    '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,GlobalMediaControls', // Strip external service daemons
+    '--disable-features=AudioServiceOutOfProcess,OptimizationHints,Translate,PaintHolding,DialMediaRouteProvider,GlobalMediaControls,BackForwardCache', // Strip external service daemons & back-forward RAM cache
   ] : [
     '--no-sandbox',
     '--disable-setuid-sandbox',

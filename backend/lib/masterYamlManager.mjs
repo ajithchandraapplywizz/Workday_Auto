@@ -13,15 +13,28 @@
  *    identity, work auth, visa/sponsorship, EEO, veteran, disability, or salary fields.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
 import { resolve, dirname } from 'path';
 import YAML from 'yaml';
 import { isSupabaseConfigured, request } from './supabaseClient.mjs';
 
 const YAML_PATH = resolve(process.cwd(), 'backend', 'config', 'master_scan_template.yml');
 
-// In-memory lookup cache to prevent redundant DB calls
+// In-memory lookup cache to prevent redundant DB calls (LRU-bounded)
+const MAX_QA_BANK_CACHE = 500;
 const QA_BANK_CACHE = new Map();
+
+function setBoundedQaBankCache(key, value) {
+  if (QA_BANK_CACHE.has(key)) QA_BANK_CACHE.delete(key);
+  QA_BANK_CACHE.set(key, value);
+  while (QA_BANK_CACHE.size > MAX_QA_BANK_CACHE) {
+    const oldestKey = QA_BANK_CACHE.keys().next().value;
+    QA_BANK_CACHE.delete(oldestKey);
+  }
+}
+
+let cachedYamlMtimeMs = -1;
+let cachedYamlQuestions = null;
 
 /**
  * Normalizes question strings to a canonical key for strict deduplication
@@ -34,17 +47,36 @@ export function normalizeQuestionKey(str = '') {
     .trim();
 }
 
+function isLocalYamlDisabled() {
+  return process.env.NODE_ENV === 'production' ||
+    Boolean(process.env.RAILWAY_ENVIRONMENT) ||
+    process.env.DISABLE_LOCAL_YAML === 'true';
+}
+
 /**
  * Loads the existing questions map from the local YAML cache
  */
 export function getMasterYamlQuestions() {
+  if (isLocalYamlDisabled()) {
+    cachedYamlMtimeMs = -1;
+    cachedYamlQuestions = null;
+    return {};
+  }
   try {
     if (!existsSync(YAML_PATH)) {
+      cachedYamlMtimeMs = -1;
+      cachedYamlQuestions = null;
       return {};
+    }
+    const mtimeMs = statSync(YAML_PATH).mtimeMs;
+    if (cachedYamlQuestions && cachedYamlMtimeMs === mtimeMs) {
+      return cachedYamlQuestions;
     }
     const raw = readFileSync(YAML_PATH, 'utf8');
     const doc = YAML.parse(raw) || {};
-    return doc.questions || {};
+    cachedYamlQuestions = doc.questions || {};
+    cachedYamlMtimeMs = mtimeMs;
+    return cachedYamlQuestions;
   } catch (err) {
     console.warn(`[masterYamlManager] Warning reading YAML: ${err.message}`);
     return {};
@@ -126,7 +158,7 @@ export async function saveMasterYamlTemplate(harvestedQuestions = [], metadata =
     }
 
     // Update in-memory lookup cache
-    QA_BANK_CACHE.set(`${tenant}:${normKey}`, {
+    setBoundedQaBankCache(`${tenant}:${normKey}`, {
       answer: effectiveAnswer || null,
       source,
       options: cleanOptions,
@@ -215,26 +247,28 @@ export async function saveMasterYamlTemplate(harvestedQuestions = [], metadata =
     }
   }
 
-  // 2. Export / update local YAML file snapshot
-  const outputDoc = {
-    title: 'Workday Auto Master Question & Answer Reference Bank',
-    description: 'Consolidated, deduplicated form questions, types, and sample answers captured by Blueprint Workers',
-    version: '1.0.0',
-    last_updated: now,
-    total_unique_questions: Object.keys(existingQuestions).length,
-    questions: existingQuestions,
-  };
+  // 2. Export / update local YAML file snapshot (skipped in production/Railway where Supabase qa_bank is canonical)
+  if (!isLocalYamlDisabled()) {
+    const outputDoc = {
+      title: 'Workday Auto Master Question & Answer Reference Bank',
+      description: 'Consolidated, deduplicated form questions, types, and sample answers captured by Blueprint Workers',
+      version: '1.0.0',
+      last_updated: now,
+      total_unique_questions: Object.keys(existingQuestions).length,
+      questions: existingQuestions,
+    };
 
-  try {
-    const parentDir = dirname(YAML_PATH);
-    if (!existsSync(parentDir)) {
-      mkdirSync(parentDir, { recursive: true });
+    try {
+      const parentDir = dirname(YAML_PATH);
+      if (!existsSync(parentDir)) {
+        mkdirSync(parentDir, { recursive: true });
+      }
+      const yamlString = YAML.stringify(outputDoc, { indent: 2 });
+      writeFileSync(YAML_PATH, yamlString, 'utf8');
+      console.log(`💾 [masterYamlManager] Master YAML template updated: +${addedCount} new, ${updatedCount} updated (Total: ${outputDoc.total_unique_questions} unique questions) -> ${YAML_PATH}`);
+    } catch (err) {
+      console.error(`❌ [masterYamlManager] Error writing YAML: ${err.message}`);
     }
-    const yamlString = YAML.stringify(outputDoc, { indent: 2 });
-    writeFileSync(YAML_PATH, yamlString, 'utf8');
-    console.log(`💾 [masterYamlManager] Master YAML template updated: +${addedCount} new, ${updatedCount} updated (Total: ${outputDoc.total_unique_questions} unique questions) -> ${YAML_PATH}`);
-  } catch (err) {
-    console.error(`❌ [masterYamlManager] Error writing YAML: ${err.message}`);
   }
 
   return {
@@ -278,11 +312,16 @@ export async function findAnswerFromQaBankTable({
   tenant = 'global',
   isSubmission = false,
   blockUniversalYaml = false,
+  applywizzId = '',
 } = {}) {
   if (!questionLabel) return null;
   // STRICT DATA ISOLATION: Candidate personal facts, contact, experience, education, and demographics
   // MUST NEVER be resolved from generic shared qa_bank table!
   if (isCandidatePersonalFact(questionLabel)) return null;
+
+  const cleanAwl = String(applywizzId || '').replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  // Stage 2 & Stage 3 strict client isolation: never use shared/cross-client qa_bank without a matching client applywizz_id
+  if ((isSubmission || blockUniversalYaml) && !cleanAwl) return null;
 
   const normKey = normalizeQuestionKey(questionLabel);
   if (!normKey) return null;
@@ -290,8 +329,14 @@ export async function findAnswerFromQaBankTable({
   const cleanTenant = String(tenant || 'global').trim().toLowerCase();
   const isGuardedField = /authorized to work|authori[sz]ed|work auth|visa|sponsor|veteran|disability|gender|sex|race|ethnicity|hispanic|latino|eeo|salary|compensation|first name|last name|email|phone|social security|ssn/i.test(questionLabel);
 
-  // 1. Check in-memory cache first
-  let cached = QA_BANK_CACHE.get(`${cleanTenant}:${normKey}`) || QA_BANK_CACHE.get(`global:${normKey}`);
+  // 1. Check in-memory cache first (keyed by client when in Stage 2/3)
+  const cachePrefix = (isSubmission || blockUniversalYaml) ? `${cleanAwl}:` : '';
+  let cached = QA_BANK_CACHE.get(`${cachePrefix}${cleanTenant}:${normKey}`) || QA_BANK_CACHE.get(`${cachePrefix}global:${normKey}`);
+  if (cached) {
+    if ((isSubmission || blockUniversalYaml) && String(cached.applywizz_id || '').toUpperCase() !== cleanAwl) {
+      cached = null;
+    }
+  }
   if (cached) {
     if (blockUniversalYaml && (cached.applywizz_id === 'AWL-1568' || cached.source === 'scan_placeholder')) {
       return null;
@@ -304,20 +349,21 @@ export async function findAnswerFromQaBankTable({
     }
   }
 
-  // 2. Query Supabase qa_bank
+  // 2. Query Supabase qa_bank (strictly client-scoped in Stage 2/3)
   if (isSupabaseConfigured()) {
     try {
+      const awlFilter = (isSubmission || blockUniversalYaml) ? `&applywizz_id=eq.${encodeURIComponent(cleanAwl)}` : '';
       const rows = await request('qa_bank', {
-        query: `?normalized_question=eq.${encodeURIComponent(normKey)}&select=tenant,answer,source,options,applywizz_id&limit=5`,
+        query: `?normalized_question=eq.${encodeURIComponent(normKey)}${awlFilter}&select=tenant,answer,source,options,applywizz_id&limit=5`,
       });
       if (Array.isArray(rows) && rows.length > 0) {
         let validRows = rows;
-        if (blockUniversalYaml) {
-          validRows = rows.filter((r) => r.applywizz_id !== 'AWL-1568' && r.source !== 'scan_placeholder');
+        if (isSubmission || blockUniversalYaml) {
+          validRows = rows.filter((r) => String(r.applywizz_id || '').toUpperCase() === cleanAwl && r.source !== 'scan_placeholder');
         }
         const hit = validRows.find((r) => r.tenant === cleanTenant) || validRows[0];
         if (hit) {
-          QA_BANK_CACHE.set(`${hit.tenant}:${normKey}`, hit);
+          setBoundedQaBankCache(`${cachePrefix}${hit.tenant}:${normKey}`, hit);
           if (isSubmission && isGuardedField && hit.source === 'scan_placeholder') {
             return null;
           }
@@ -362,7 +408,11 @@ export function findSemanticMatchInQaBank({
   questionLabel = '',
   options = [],
   threshold = 0.80,
+  isSubmission = false,
+  isScanOnly = false,
 } = {}) {
+  // Local master_scan_template.yml is strictly restricted to Stage 1 scanning only
+  if (isSubmission || !isScanOnly) return null;
   if (!questionLabel) return null;
   const targetNorm = normalizeQuestionKey(questionLabel);
   if (!targetNorm || targetNorm.length < 4) return null;

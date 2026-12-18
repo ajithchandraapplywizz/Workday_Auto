@@ -17,19 +17,38 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
+import { appendFile, mkdir } from 'fs/promises';
+import { dirname, resolve } from 'path';
 import { lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
-import { clickVisiblePromptOption, clickFirstVisiblePromptOption, findBestOptionMatch } from './fields.mjs';
+import {
+  findField,
+  handleDropdown,
+  handleHierarchicalDropdown,
+  handleSearchableDropdown,
+  typeAndClickOption,
+  safeTypeSearchBox,
+  clickVisiblePromptOption,
+  clickFirstVisiblePromptOption,
+  findBestOptionMatch,
+} from './fields.mjs';
 import { waitForDomSettled } from './workdayDom.mjs';
 import { pickNearestSelectOption, claudeChat } from './claudeLlm.mjs';
-import { isComplianceSensitive } from './qaStore.mjs';
+import { isComplianceSensitive, normalizeLabel, createQAStore, saveAnswerToYaml } from './qaStore.mjs';
 import { upsertSupabaseAnswers, lookupSupabaseAnswerSync } from './supabaseClient.mjs';
+import { resolveClientAnswer } from './clientAnswer.mjs';
 import { resolveAnswerFromLiveOptions } from './workdayQuestionFill.mjs';
 import { lookupSensitiveSafeAnswer } from './workdayDefaults.mjs';
 import { resolveTwoResumeSkills, isEducationOrInvalidSkill } from './workdaySkills.mjs';
+import { mapLabelToProfileValue, askHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
+import { dispatchFillHandler } from './fillHandlers.mjs';
+import { getWorkdayAuthErrorMessage } from './discovery.mjs';
+import { ensureCountryPhoneCodeMatchesProfile, parseErrorFieldNames } from './workdayErrorRepair.mjs';
 
 const DEFAULT_MAX_FIELDS = 6;
 const DEFAULT_TIMEOUT_MS = 25000;
 const MIN_REMEDIATION_CONFIDENCE = 0.70;
+const MAX_FIELD_STRATEGIES = 3;
+const RECOVERY_LOG_PATH = resolve(process.cwd(), 'logs', 'recovery.jsonl');
 
 /**
  * Builds a compact, structured Candidate Evidence Summary from Supabase profile,
@@ -135,30 +154,29 @@ export async function inspectUncommittedOrErrorFields(page) {
         }
         if (isOptionalSection) continue;
 
-        // Extract human question label (prefer exact control's <label for>, aria-labelledby, aria-label before container label)
+        // Extract human question label: prefer container question text / label[for] / non-placeholder aria-labelledby.
+        // NEVER accept placeholder text like "Select One" as a field label.
+        const isPlaceholderText = (t) => !t || /^(select(\s+one)?|choose(\s+one)?|please\s+select|--+\s*select.*|\.\.\.|n\/?a)$/i.test(cleanText(t));
         let label = '';
-        if (el.id) {
+        const isMultiSpinDate = container.querySelectorAll('[role="spinbutton"], input[data-automation-id*="dateSection"]').length >= 2;
+        const labelEl = container.querySelector('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]');
+        if (isMultiSpinDate && labelEl && !isPlaceholderText(labelEl.textContent)) {
+          label = cleanText(labelEl.textContent);
+        }
+        if (!label && el.id) {
           const forLbl = container.querySelector(`label[for="${CSS.escape(el.id)}"]`) || document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (forLbl) label = cleanText(forLbl.textContent);
+          if (forLbl && !isPlaceholderText(forLbl.textContent)) label = cleanText(forLbl.textContent);
+        }
+        if (!label && labelEl && !isPlaceholderText(labelEl.textContent)) {
+          label = cleanText(labelEl.textContent);
         }
         if (!label && el.getAttribute('aria-labelledby')) {
           const ids = el.getAttribute('aria-labelledby').split(/\s+/).filter(Boolean);
-          const lblText = ids.map((id) => cleanText(document.getElementById(id)?.textContent || '')).filter(Boolean).join(' ');
-          if (lblText) label = lblText;
+          const lblText = ids.map((id) => cleanText(document.getElementById(id)?.textContent || '')).filter((t) => t && !isPlaceholderText(t)).join(' ');
+          if (lblText && !isPlaceholderText(lblText)) label = lblText;
         }
-        if (!label && el.getAttribute('aria-label')) {
+        if (!label && el.getAttribute('aria-label') && !isPlaceholderText(el.getAttribute('aria-label'))) {
           label = cleanText(el.getAttribute('aria-label'));
-        }
-        const labelEl = container.querySelector('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]');
-        if (!label && labelEl) {
-          label = cleanText(labelEl.textContent);
-        }
-        // If a date spinbutton group inherited an outer label like "Language", prefer the closest formField label
-        if (label && /^language$/i.test(label) && container.querySelector('[role="spinbutton"], input[data-automation-id*="dateSection"]')) {
-          const dateField = container.querySelector('[data-automation-id*="date" i]')?.closest('[data-automation-id*="formField"]');
-          const dateLbl = dateField?.querySelector('label, legend');
-          if (dateLbl) label = cleanText(dateLbl.textContent);
-          else label = 'Date';
         }
         if (label) {
           label = label
@@ -167,6 +185,7 @@ export async function inspectUncommittedOrErrorFields(page) {
             .replace(/\s+required\s*$/i, '')
             .trim();
         }
+        if (isPlaceholderText(label)) label = '';
         // Skip file upload dropzones (handled by workdayResume.mjs) and empty unlabeled wrappers
         if (container.querySelector('input[type="file"]')) continue;
         if (!label) continue;
@@ -931,7 +950,7 @@ export async function commitScopedRemediation(page, field, answer) {
           await spins[idx].click({ force: true }).catch(() => {});
           await spins[idx].press('Control+A').catch(() => {});
           await spins[idx].press('Backspace').catch(() => {});
-          await spins[idx].pressSequentially(vals[idx], { delay: 20 }).catch(async () => {
+          await spins[idx].type(vals[idx], { delay: 20 }).catch(async () => {
             await spins[idx].fill(vals[idx]).catch(() => {});
           });
           if (idx === 2) {
@@ -948,12 +967,23 @@ export async function commitScopedRemediation(page, field, answer) {
           await spins[0].click({ force: true }).catch(() => {});
           await spins[0].press('Control+A').catch(() => {});
           await spins[0].press('Backspace').catch(() => {});
-          await spins[0].pressSequentially(String(Number(digitVal) || digitVal), { delay: 20 }).catch(async () => {
+          await spins[0].type(String(Number(digitVal) || digitVal), { delay: 20 }).catch(async () => {
             await spins[0].fill(String(Number(digitVal) || digitVal)).catch(() => {});
           });
           await spins[0].press('Tab').catch(() => {});
           return true;
         }
+      }
+      if (spins.length >= 2 && /^\d{1,2}$/.test(targetStr)) {
+        await spins[0].click({ force: true }).catch(() => {});
+        await spins[0].press('Control+A').catch(() => {});
+        await spins[0].press('Backspace').catch(() => {});
+        await spins[0].type(String(Number(targetStr)), { delay: 20 }).catch(async () => {
+          await spins[0].fill(String(Number(targetStr))).catch(() => {});
+        });
+        await spins[0].press('Enter').catch(() => {});
+        await spins[0].press('Tab').catch(() => {});
+        return true;
       }
       if (spins.length >= 2 && (myMatch || mdyMatch)) {
         const mm = myMatch ? myMatch[1] : mdyMatch[1];
@@ -961,14 +991,14 @@ export async function commitScopedRemediation(page, field, answer) {
         await spins[0].click({ force: true }).catch(() => {});
         await spins[0].press('Control+A').catch(() => {});
         await spins[0].press('Backspace').catch(() => {});
-        await spins[0].pressSequentially(String(Number(mm)), { delay: 20 }).catch(async () => {
+        await spins[0].type(String(Number(mm)), { delay: 20 }).catch(async () => {
           await spins[0].fill(String(Number(mm))).catch(() => {});
         });
         await spins[0].press('Tab').catch(() => {});
         await spins[1].click({ force: true }).catch(() => {});
         await spins[1].press('Control+A').catch(() => {});
         await spins[1].press('Backspace').catch(() => {});
-        await spins[1].pressSequentially(yyyy, { delay: 20 }).catch(async () => {
+        await spins[1].type(yyyy, { delay: 20 }).catch(async () => {
           await spins[1].fill(yyyy).catch(() => {});
         });
         await spins[1].press('Enter').catch(() => {});
@@ -1082,8 +1112,18 @@ export async function commitScopedRemediation(page, field, answer) {
           return false;
         }
 
+        // Scroll trigger to center of viewport so sticky Save & Continue bar never obscures it
+        await trigger.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {});
+        await page.waitForTimeout(150);
         await trigger.click({ force: true }).catch(() => {});
         await page.waitForTimeout(500);
+
+        // Verify option list is visible before selecting
+        const optionListVisible = await page.locator('[role="option"]:visible, [data-automation-id="promptOption"]:visible, [data-automation-id="menuItem"]:visible').first().isVisible({ timeout: 1200 }).catch(() => false);
+        if (!optionListVisible) {
+          await trigger.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(500);
+        }
 
         // Try clicking visible prompt option (exact first, then live-option fuzzy/prefix match)
         let clicked = await clickVisiblePromptOption(page, [targetStr]);
@@ -1322,5 +1362,775 @@ export async function runMiniDomRemediation(page, profile = {}, opts = {}) {
     feedbackSaved,
     report,
     remediationReport: report,
+  };
+}
+
+/**
+ * Append a structured recovery obstacle/resolution record to logs/recovery.jsonl.
+ * @param {Object} entry
+ */
+export async function logRecoveryEvent(entry = {}) {
+  try {
+    await mkdir(dirname(RECOVERY_LOG_PATH), { recursive: true });
+    const record = {
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    await appendFile(RECOVERY_LOG_PATH, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch {
+    // Non-fatal logging failure
+  }
+}
+
+/**
+ * Detect hard-stop obstacles that require human intervention:
+ * CAPTCHA, OTP / verification, or login failure.
+ * @param {import('playwright').Page} page
+ * @returns {Promise<{ blocked: boolean, type?: string, reason?: string }>}
+ */
+export async function detectBlockingObstacle(page) {
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+    return { blocked: true, type: 'page_closed', reason: 'Browser page is closed' };
+  }
+
+  const authError = await getWorkdayAuthErrorMessage(page).catch(() => null);
+  if (typeof authError === 'string' && authError.trim()) {
+    return { blocked: true, type: 'login_failure', reason: authError };
+  }
+
+  const domCheck = await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const s = window.getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+      return el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
+    };
+
+    const captchaEl = document.querySelector(
+      'iframe[src*="captcha" i], iframe[src*="recaptcha" i], iframe[src*="turnstile" i], iframe[src*="hcaptcha" i], [class*="captcha" i], [id*="captcha" i]'
+    );
+    if (captchaEl && isVisible(captchaEl)) {
+      return { blocked: true, type: 'captcha', reason: 'CAPTCHA challenge detected in DOM' };
+    }
+
+    const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+    if (/\b(complete the captcha|verify you are human|i am not a robot)\b/i.test(bodyText)) {
+      return { blocked: true, type: 'captcha', reason: 'CAPTCHA text detected on page' };
+    }
+
+    const isOtpScreen = /\b(enter.*verification code|one[- ]time passcode|enter.*\botp\b|check your email.*verification)\b/i.test(bodyText)
+      && Boolean(document.querySelector('input[type="text"], input[type="tel"], input[type="number"]'));
+    if (isOtpScreen) {
+      return { blocked: true, type: 'otp_or_verification', reason: 'OTP / email verification prompt detected' };
+    }
+
+    return { blocked: false };
+  }).catch(() => ({ blocked: false }));
+
+  return domCheck || { blocked: false };
+}
+
+/**
+ * Phase 1: Fresh-DOM Error Detection.
+ * Re-scans the live DOM every time (never reuses a stale snapshot) and returns
+ * a structured list: { field, label, type, errorText, selector, step, ... }.
+ * Sources: error banner, inline error messages, invalid markers, required-and-empty fields.
+ *
+ * @param {import('playwright').Page} page
+ * @param {string} [stepName='']
+ * @returns {Promise<Array<{
+ *   field: string,
+ *   label: string,
+ *   type: string,
+ *   errorText: string,
+ *   selector: string,
+ *   step: string,
+ *   source: string,
+ *   remediationId: string,
+ *   containerSelector: string,
+ *   automationId: string,
+ *   controlType: string,
+ *   currentValue: string,
+ *   options: string[],
+ *   isError: boolean,
+ *   domState: string,
+ *   domCountry: string
+ * }>>}
+ */
+export function isPlaceholderLabel(label = '') {
+  const s = String(label || '').replace(/\s+/g, ' ').trim();
+  if (!s) return true;
+  return /^(select(\s+one)?|choose(\s+one)?|please\s+select|--+\s*select.*|\.\.\.|n\/?a)$/i.test(s);
+}
+
+export function extractQuestionFromBannerText(bannerText = '') {
+  const text = String(bannerText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const m1 = text.match(/the\s+field\s+([\s\S]{2,600}?)\s+is\s+required(?:\s+and\s+must\s+have\s+a\s+value)?/i);
+  if (m1?.[1]) return m1[1].replace(/[*.:]+$/, '').trim();
+  const m2 = text.match(/\bError-([^:\n]{2,300}?)(?=The\s+field|Select|Enter|$)/i);
+  if (m2?.[1]) return m2[1].replace(/[*.:]+$/, '').trim();
+  const parsed = parseErrorFieldNames([text]);
+  return parsed[0] || null;
+}
+
+export async function detectWorkdayPageErrors(page, stepName = '') {
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return [];
+
+  const rawFields = await inspectUncommittedOrErrorFields(page).catch(() => []);
+  const bannerErrors = await page.evaluate(() => {
+    const clean = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const isNoise = (t) => /successfully\s*(uploaded|saved|submitted)|^\s*success[!.\s]*$/i.test(t);
+    const out = [];
+    const seen = new Set();
+    const nodes = document.querySelectorAll(
+      '[data-automation-id="errorMessage"], [data-automation-id="form-error"], [data-automation-id*="error" i], [role="alert"], .error-message, .css-error'
+    );
+    for (const el of nodes) {
+      if (el.offsetParent === null && el.getClientRects().length === 0) continue;
+      const text = clean(el.textContent);
+      if (!text || text.length < 3 || text.length > 500 || isNoise(text) || seen.has(text)) continue;
+      seen.add(text);
+      const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]');
+      out.push({
+        text,
+        hasFieldContainer: Boolean(container),
+      });
+    }
+    return out;
+  }).catch(() => []);
+
+  const parsedBanners = bannerErrors.map((b) => ({
+    ...b,
+    extractedQuestion: extractQuestionFromBannerText(b.text),
+  }));
+
+  const step = stepName || 'Unknown';
+  const structured = rawFields
+    .filter((f) => !isPlaceholderLabel(f.label))
+    .map((f) => {
+      const lblLow = (f.label || '').toLowerCase();
+      const matchingBanner = !f.errorText
+        ? parsedBanners.find((b) => {
+            const qLow = (b.extractedQuestion || '').toLowerCase();
+            if (qLow && (lblLow.includes(qLow.slice(0, 24)) || qLow.includes(lblLow.slice(0, 24)))) return true;
+            return b.text.toLowerCase().includes(lblLow.slice(0, 24));
+          })
+        : null;
+      const errorText = f.errorText || matchingBanner?.text || (f.isError ? 'Validation error' : 'Required field is empty');
+      const source = f.errorText
+        ? 'inline_error'
+        : (matchingBanner ? 'error_banner' : (f.isError ? 'aria_invalid' : 'required_empty'));
+
+      return {
+        field: f.automationId || f.label,
+        label: f.label,
+        type: f.controlType || 'text',
+        errorText,
+        selector: f.containerSelector,
+        step,
+        source,
+        remediationId: f.remediationId,
+        containerSelector: f.containerSelector,
+        automationId: f.automationId || '',
+        controlType: f.controlType || 'text',
+        currentValue: f.currentValue || '',
+        options: Array.isArray(f.options) ? f.options : [],
+        isError: Boolean(f.isError),
+        domState: f.domState || '',
+        domCountry: f.domCountry || '',
+      };
+    });
+
+  // Include any unattached page-level error banners that didn't map to a formField container
+  for (const b of parsedBanners) {
+    if (b.hasFieldContainer) continue;
+    const qName = b.extractedQuestion || b.text.slice(0, 80);
+    const alreadyRepresented = structured.some((s) =>
+      b.text.toLowerCase().includes((s.label || '').toLowerCase().slice(0, 20))
+      || (b.extractedQuestion && s.label.toLowerCase().includes(b.extractedQuestion.toLowerCase().slice(0, 20)))
+      || s.errorText === b.text
+    );
+    if (!alreadyRepresented) {
+      structured.push({
+        field: qName,
+        label: qName,
+        type: 'banner',
+        errorText: b.text,
+        selector: '[data-automation-id="errorMessage"], [role="alert"]',
+        step,
+        source: 'error_banner',
+        remediationId: '',
+        containerSelector: '',
+        automationId: 'errorMessage',
+        controlType: 'banner',
+        currentValue: '',
+        options: [],
+        isError: true,
+        domState: '',
+        domCountry: '',
+      });
+    }
+  }
+
+  return structured;
+}
+
+const IDENTITY_OR_MATERIAL_RE = /\b(first\s*name|last\s*name|full\s*name|legal\s*name|email|phone|mobile|address|city|state|province|postal|zip|country|date\s*of\s*birth|\bdob\b|ssn|social\s*security|authoriz|visa|sponsor|citizen|felony|criminal|veteran|disability|gender|sex|race|ethnic|salary|compensation)\b/i;
+
+function isNonIdentityNonMaterialField(label = '') {
+  if (!label || IDENTITY_OR_MATERIAL_RE.test(label)) return false;
+  return /how\s*did\s*you\s*hear|referral|source|pronoun|preferred\s*language/i.test(label);
+}
+
+function isValidDateLikeAnswer(val) {
+  const s = String(val ?? '').trim();
+  return /^(\d{1,2}[\/-]\d{4}|\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{4}[\/-]\d{1,2}([\/-]\d{1,2})?|\d{1,2}|\d{4})$/.test(s);
+}
+
+function lookupStrictStoredAnswer(field, profile = {}) {
+  const label = field.label || '';
+  const options = field.options || [];
+  const isDate = field.controlType === 'date' || field.type === 'date';
+
+  const preResolved = lookupResolvedAnswerFromProfile(label, profile, {
+    options,
+    fieldType: field.controlType,
+  });
+  if (preResolved?.answer && (!isDate || isValidDateLikeAnswer(preResolved.answer))) {
+    return { answer: preResolved.answer, source: preResolved.source || 'profile_resolved' };
+  }
+
+  const fromSupabase = lookupSupabaseAnswerSync(label, profile, { options, fieldType: field.controlType });
+  if (fromSupabase?.answer && (!isDate || isValidDateLikeAnswer(fromSupabase.answer))) {
+    return { answer: fromSupabase.answer, source: 'supabase_client_questions' };
+  }
+
+  const norm = normalizeLabel(label);
+  const qaHit = profile?.qa_answers?.[norm] ?? profile?.qa_answers?.[label];
+  if (qaHit != null && String(qaHit).trim()) {
+    const val = Array.isArray(qaHit) ? qaHit[qaHit.length - 1] : qaHit;
+    if (!isDate || isValidDateLikeAnswer(val)) {
+      return { answer: String(val).trim(), source: 'profile_qa_answers' };
+    }
+  }
+
+  const mapped = mapLabelToProfileValue(label, profile, { url: profile?._jobUrl });
+  if (mapped != null && String(mapped).trim() && (!isDate || isValidDateLikeAnswer(mapped))) {
+    return { answer: mapped, source: 'profile_field_map' };
+  }
+
+  return null;
+}
+
+/**
+ * Resolve an answer strictly following Stage 1 / Stage 3 / Other Stage rules.
+ */
+async function resolveRecoveryAnswerStrict(page, field, profile = {}, stepName = '', opts = {}) {
+  const isStage1 = /my\s*information/i.test(stepName);
+  const isStage3 = /application\s*questions/i.test(stepName);
+  const label = field.label || '';
+
+  // 1. Strict Stage 3 (Application Questions):
+  // Order: reject placeholder label -> run 5-tier client-only resolution (no guessing/LLM/global qa_bank) -> ask user ONLY if all tiers miss.
+  if (isStage3) {
+    if (isPlaceholderLabel(label)) {
+      return { answer: null, source: 'placeholder_label_rejected', askUser: true };
+    }
+
+    const stored = lookupStrictStoredAnswer(field, profile);
+    if (stored?.answer != null && String(stored.answer).trim() !== '') {
+      console.log(`  🔎 [Recovery Tier Match] "${label.slice(0, 60)}" ← "${stored.answer}" (${stored.source})`);
+      return stored;
+    }
+
+    // Run centralized clientAnswer tiers (Tier 0 JSON -> Tier 1 Supabase -> Tier 2 Resume -> Tier 3 ApplyWizz CRM), NO LLM / NO fallback guessing
+    const isVisaOrAuth = /sponsor|visa|authori[sz]ed|work\s*auth|citizen/i.test(label);
+    const hasExplicitClientWorkAuth = Boolean(
+      profile?._dbClient?.authorized_us !== undefined
+      || profile?._dbClient?.require_sponsorship !== undefined
+      || profile?._applyWizzClientContext?.additional_information?.authorized_us !== undefined
+      || profile?._applyWizzClientContext?.additional_information?.require_sponsorship !== undefined
+      || profile?._applyWizzClientContext?.additional_information?.visa_sponsorship !== undefined
+    );
+    const tierProfile = (isVisaOrAuth && !hasExplicitClientWorkAuth)
+      ? { ...profile, work_auth: {} }
+      : profile;
+
+    const tierHit = await resolveClientAnswer({
+      ...field,
+      label,
+      required: true,
+    }, tierProfile, {
+      page,
+      step: stepName,
+      forceLlm: false,
+      allowLlm: false,
+    }).catch(() => null);
+
+    const src = String(tierHit?.source || '');
+    const isClientOnlySource = /^(tier0|tier1|tier2|tier3|supabase|applywizz|resume|profile|resolved_answers|user_provided|client)/i.test(src)
+      && !/fallback|llm|qa_bank|safe_|tier5|tier4|tier6/i.test(src);
+    if (tierHit?.answer != null && String(tierHit.answer).trim() !== '' && isClientOnlySource) {
+      console.log(`  🔎 [Recovery Tier Match] "${label.slice(0, 60)}" ← "${tierHit.answer}" (${src})`);
+      return { answer: tierHit.answer, source: src || 'client_tier' };
+    }
+
+    // Check local qaStore YAML cache
+    try {
+      const store = createQAStore();
+      const cached = await store.get(normalizeLabel(label));
+      if (cached?.answer != null && String(cached.answer).trim() !== '') {
+        console.log(`  🔎 [Recovery Tier Match] "${label.slice(0, 60)}" ← "${cached.answer}" (local_qa_store)`);
+        return { answer: cached.answer, source: 'local_qa_store' };
+      }
+    } catch {}
+
+    // No stored answer -> STOP and ask user in terminal (or flag if non-interactive)
+    const canPrompt = Boolean(process.stdin.isTTY || isFormAnswerTerminalEnabled() || opts.allowTerminalPrompt);
+    if (canPrompt && typeof opts.askHumanFn !== 'function') {
+      const userAnswer = await askHuman(label, field, {
+        company: profile?._company || '',
+        compliance: isComplianceSensitive(label),
+        page,
+        step: stepName,
+      }).catch(() => null);
+      if (userAnswer != null && String(userAnswer).trim() !== '') {
+        const cleanAns = String(userAnswer).trim();
+        await persistTerminalAnswer(profile, field, cleanAns);
+        return { answer: cleanAns, source: 'user_terminal' };
+      }
+    } else if (typeof opts.askHumanFn === 'function') {
+      const userAnswer = await opts.askHumanFn(field, stepName).catch(() => null);
+      if (userAnswer != null && String(userAnswer).trim() !== '') {
+        const cleanAns = String(userAnswer).trim();
+        await persistTerminalAnswer(profile, field, cleanAns);
+        return { answer: cleanAns, source: 'user_terminal' };
+      }
+    }
+
+    return { answer: null, source: 'ask_user_required', askUser: true };
+  }
+
+  // 2. Stage 1 (My Information): profile data only; neutral placeholder ONLY if non-identity & non-material
+  if (isStage1) {
+    const stored = lookupStrictStoredAnswer(field, profile);
+    if (stored?.answer != null && String(stored.answer).trim() !== '') {
+      return stored;
+    }
+    if (isNonIdentityNonMaterialField(label)) {
+      const optsList = (field.options || []).filter((o) => !/^select(\s+one)?$/i.test(String(o).trim()));
+      const neutral = optsList.find((o) => /linkedin|other|job\s*board/i.test(o)) || optsList[0] || 'Other';
+      return { answer: neutral, source: 'stage1_neutral_placeholder' };
+    }
+    return { answer: null, source: 'ask_user_required', askUser: true };
+  }
+
+  // 3. Other stages (My Experience, Voluntary Disclosures, Self Identify, Review):
+  // Profile data first; otherwise ask user (never invent)
+  const stored = lookupStrictStoredAnswer(field, profile);
+  if (stored?.answer != null && String(stored.answer).trim() !== '') {
+    return stored;
+  }
+
+  // Existing deterministic/profile-backed synthesis (no LLM guessing if compliance or missing)
+  const synth = await synthesizeRemediationAnswer(field, profile, opts);
+  if (
+    synth?.answer != null
+    && synth.source !== 'tier5_worst_case_na'
+    && synth.source !== 'tier5_worst_case_none'
+    && synth.source !== 'tier5_safe_fallback'
+    && synth.source !== 'llm_haiku_synthesis'
+  ) {
+    return { answer: synth.answer, source: synth.source };
+  }
+
+  if (process.stdin.isTTY || isFormAnswerTerminalEnabled() || typeof opts.askHumanFn === 'function') {
+    const userAnswer = typeof opts.askHumanFn === 'function'
+      ? await opts.askHumanFn(field, stepName).catch(() => null)
+      : await askHuman(label, field, {
+          company: profile?._company || '',
+          compliance: isComplianceSensitive(label),
+          page,
+          step: stepName,
+        }).catch(() => null);
+    if (userAnswer != null && String(userAnswer).trim() !== '') {
+      const cleanAns = String(userAnswer).trim();
+      await persistTerminalAnswer(profile, field, cleanAns);
+      return { answer: cleanAns, source: 'user_terminal' };
+    }
+  }
+
+  return { answer: null, source: 'ask_user_required', askUser: true };
+}
+
+async function persistTerminalAnswer(profile, field, answer) {
+  const label = field.label || '';
+  const norm = normalizeLabel(label);
+  if (profile && typeof profile === 'object') {
+    profile.qa_answers = profile.qa_answers || {};
+    profile.qa_answers[norm] = answer;
+    profile._supabaseQa = profile._supabaseQa || {};
+    profile._supabaseQa[norm] = answer;
+  }
+  const applyWizzId = String(
+    profile?._applyWizzId || profile?.applywizz_id || profile?.applywizzId || profile?._dbClient?.applywizz_id || ''
+  ).trim();
+  if (applyWizzId && label) {
+    await upsertSupabaseAnswers(applyWizzId, [{
+      question: label,
+      questionNormalized: norm,
+      answer,
+      source: 'user_provided',
+      fieldType: field.controlType || field.type || 'text',
+      options: field.options || [],
+    }]).catch(() => false);
+  }
+  if (label) {
+    await saveAnswerToYaml(label, answer).catch(() => false);
+  }
+}
+
+async function prepareObstaclePlaybook(page, field) {
+  // 1. Wait for any spinner/overlay blocking clicks
+  await page.waitForSelector(
+    '[data-automation-id="loadingSpinner"], [data-automation-id*="loading-spinner" i], [role="progressbar"], div.loading-backdrop',
+    { state: 'detached', timeout: 4000 }
+  ).catch(() => {});
+
+  // 2. Expand collapsed sections if container is missing or hidden
+  if (field.containerSelector) {
+    const loc = page.locator(field.containerSelector).first();
+    const visible = await loc.isVisible().catch(() => false);
+    if (!visible) {
+      await page.evaluate(() => {
+        document.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]').forEach((btn) => {
+          const txt = (btn.textContent || '').trim();
+          if (!/add|create|delete|remove/i.test(txt)) {
+            btn.click();
+          }
+        });
+      }).catch(() => {});
+      await page.waitForTimeout(300).catch(() => {});
+    }
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+  }
+}
+
+async function executePhoneRecoveryStrategy(page, field, answer, profile, strategyIndex) {
+  const digits = String(answer || '').replace(/\D/g, '').slice(-10);
+  const phoneInput = page.locator(
+    'input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([id*="code" i])'
+  ).first();
+
+  // Strategy (a): fix the phone code and verify via read-back
+  if (strategyIndex === 0) {
+    const res = await ensureCountryPhoneCodeMatchesProfile(page, profile).catch(() => ({ matched: false }));
+    return Boolean(res?.matched);
+  }
+
+  // Strategy (b): re-check phone code first, then re-enter the number
+  if (strategyIndex === 1) {
+    await ensureCountryPhoneCodeMatchesProfile(page, profile).catch(() => null);
+    if (digits && await phoneInput.isVisible({ timeout: 800 }).catch(() => false)) {
+      await phoneInput.click({ force: true }).catch(() => {});
+      await phoneInput.fill(digits).catch(() => {});
+      await phoneInput.press('Enter').catch(() => {});
+      await phoneInput.press('Tab').catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  // Strategy (c): clear BOTH fields (phone code + phone number) and refill both
+  const delBtn = page.locator('[data-automation-id="formField-country-phone-code"] [data-automation-id="DELETE_charm"], #phoneNumber--countryPhoneCode [data-automation-id="DELETE_charm"], [data-automation-id*="countryPhoneCode" i] button[aria-label*="remove" i]').first();
+  if (await delBtn.isVisible({ timeout: 400 }).catch(() => false)) {
+    await delBtn.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(200);
+  }
+  if (await phoneInput.isVisible({ timeout: 800 }).catch(() => false)) {
+    await phoneInput.fill('').catch(() => {});
+    await phoneInput.press('Tab').catch(() => {});
+  }
+  await ensureCountryPhoneCodeMatchesProfile(page, profile).catch(() => null);
+  if (digits && await phoneInput.isVisible({ timeout: 800 }).catch(() => false)) {
+    await phoneInput.click({ force: true }).catch(() => {});
+    await phoneInput.type(digits, { delay: 25 }).catch(() => phoneInput.fill(digits));
+    await phoneInput.dispatchEvent('input').catch(() => {});
+    await phoneInput.dispatchEvent('change').catch(() => {});
+    await phoneInput.press('Tab').catch(() => {});
+    await phoneInput.dispatchEvent('blur').catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+async function executeRecoveryStrategy(page, field, answer, strategyIndex, profile = {}) {
+  const controlType = field.controlType || field.type || 'text';
+  const isPhoneErrField = /phone\s*(number)?/i.test(field.label || '') && !/country|code|device|type/i.test(field.label || '');
+  if (isPhoneErrField && (controlType === 'text' || controlType === 'tel')) {
+    return await executePhoneRecoveryStrategy(page, field, answer, profile, strategyIndex);
+  }
+
+  // Strategy 0: Existing fillHandlers / fields.mjs / scoped remediation
+  if (strategyIndex === 0) {
+    if (Array.isArray(answer) && answer.length >= 2) {
+      const el = await findField(page, field).catch(() => null);
+      if (el) {
+        const res = await handleHierarchicalDropdown(page, el, answer[0], answer[1]).catch(() => ({ success: false }));
+        if (res?.success) return true;
+      }
+    }
+    if (controlType === 'text' || controlType === 'textarea' || controlType === 'radio' || controlType === 'checkbox-group' || controlType === 'select') {
+      const res = await dispatchFillHandler(page, { ...field, selector: field.containerSelector || field.selector }, answer).catch(() => null);
+      if (res?.success) return true;
+    }
+    return await commitScopedRemediation(page, field, answer);
+  }
+
+  // Strategy 1: Obstacle playbook — expand collapsed, scroll, wait for spinner, slow typeahead / dropdown open
+  if (strategyIndex === 1) {
+    await prepareObstaclePlaybook(page, field);
+    const container = field.containerSelector ? page.locator(field.containerSelector).first() : null;
+    if (controlType === 'combobox' || controlType === 'dropdown') {
+      const searchInput = container ? container.locator('input[aria-autocomplete="list"], input[data-automation-id*="search" i]').first() : null;
+      if (searchInput && await searchInput.isVisible({ timeout: 500 }).catch(() => false)) {
+        await safeTypeSearchBox(page, searchInput, String(answer), { delay: 80 });
+        await page.waitForTimeout(600);
+        const picked = await clickVisiblePromptOption(page, [String(answer)]);
+        if (picked) return true;
+      }
+      if (container) {
+        const res = await typeAndClickOption(page, container, String(answer)).catch(() => ({ ok: false }));
+        if (res?.ok) return true;
+      }
+      const el = await findField(page, field).catch(() => null);
+      if (el) {
+        const res = await handleSearchableDropdown(page, el, String(answer), String(answer)).catch(() => ({ success: false }));
+        if (res?.success) return true;
+      }
+    }
+    return await commitScopedRemediation(page, field, answer);
+  }
+
+  // Strategy 2: Alternative click / keyboard navigation / native value setter + blur
+  await prepareObstaclePlaybook(page, field);
+  const el = await findField(page, field).catch(() => null);
+  if (el && (controlType === 'combobox' || controlType === 'dropdown' || controlType === 'select')) {
+    const res = await handleDropdown(page, el, String(answer), field.label).catch(() => ({ success: false }));
+    if (res?.success) return true;
+  }
+  if (el && (controlType === 'text' || controlType === 'textarea')) {
+    await el.evaluate((node, val) => {
+      node.focus();
+      const proto = node.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(node, val);
+      else node.value = val;
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      node.dispatchEvent(new Event('change', { bubbles: true }));
+      node.dispatchEvent(new Event('blur', { bubbles: true }));
+    }, String(answer)).catch(() => {});
+    await page.keyboard.press('Tab').catch(() => {});
+    return true;
+  }
+  return await commitScopedRemediation(page, field, answer);
+}
+
+/**
+ * Phase 2: Loop on each error, one at a time:
+ * detect -> re-scan DOM -> decide ONE action -> execute using existing helpers ->
+ * re-scan -> verify the error is gone -> continue.
+ * Max 3 attempts per field, each with a DIFFERENT strategy.
+ *
+ * @param {import('playwright').Page} page
+ * @param {Object} profile
+ * @param {Object} opts
+ * @returns {Promise<{
+ *   success: boolean,
+ *   stopReason: string|null,
+ *   errorsSeen: Array<Object>,
+ *   resolved: Array<Object>,
+ *   askedToUser: Array<Object>,
+ *   stillFailing: Array<Object>,
+ *   remediatedCount: number
+ * }>}
+ */
+export async function runRecoveryLoop(page, profile = {}, opts = {}) {
+  const stepName = opts.currentStep || 'Unknown';
+  const maxIterations = opts.maxIterations || 15;
+  const strategyNames = ['existing_helper', 'expand_scroll_and_slow_interact', 'alternative_commit_and_dispatch'];
+
+  const errorsSeen = [];
+  const resolved = [];
+  const askedToUser = [];
+  const stillFailing = [];
+  const attemptsByField = new Map();
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    // 0. Hard-stop obstacle check (CAPTCHA, OTP/sign-up, login failure)
+    const obstacle = await detectBlockingObstacle(page);
+    if (obstacle.blocked) {
+      await logRecoveryEvent({
+        url: page.url?.() || '',
+        step: stepName,
+        obstacle: obstacle.type,
+        errorText: obstacle.reason,
+        resolved: false,
+        action: 'stop_and_ask_user',
+      });
+      return {
+        success: false,
+        stopReason: obstacle.type,
+        obstacle,
+        errorsSeen,
+        resolved,
+        askedToUser,
+        stillFailing,
+        remediatedCount: resolved.length,
+      };
+    }
+
+    // 1. Re-scan live DOM fresh
+    const currentErrors = await detectWorkdayPageErrors(page, stepName);
+    if (currentErrors.length === 0) {
+      return {
+        success: true,
+        stopReason: null,
+        errorsSeen,
+        resolved,
+        askedToUser,
+        stillFailing: [],
+        remediatedCount: resolved.length,
+      };
+    }
+
+    // Pick the first actionable error that hasn't exhausted 3 strategies
+    const target = currentErrors.find((e) => {
+      const key = normalizeLabel(e.label || e.field);
+      return e.controlType !== 'banner' && (attemptsByField.get(key) || 0) < MAX_FIELD_STRATEGIES;
+    });
+
+    if (!target) {
+      for (const e of currentErrors) {
+        if (!stillFailing.some((s) => s.label === e.label)) {
+          stillFailing.push({ ...e, strategiesTried: strategyNames.slice(0, attemptsByField.get(normalizeLabel(e.label || e.field)) || 0) });
+        }
+      }
+      return {
+        success: false,
+        stopReason: 'max_strategies_exhausted',
+        errorsSeen,
+        resolved,
+        askedToUser,
+        stillFailing,
+        remediatedCount: resolved.length,
+      };
+    }
+
+    const fieldKey = normalizeLabel(target.label || target.field);
+    if (!errorsSeen.some((e) => normalizeLabel(e.label || e.field) === fieldKey)) {
+      errorsSeen.push(target);
+    }
+
+    const attemptIdx = attemptsByField.get(fieldKey) || 0;
+    attemptsByField.set(fieldKey, attemptIdx + 1);
+    const strategy = strategyNames[attemptIdx] || strategyNames[strategyNames.length - 1];
+
+    // 2. Decide ONE action (strictly adhering to Stage 1 / Stage 3 / Other rules)
+    const decision = await resolveRecoveryAnswerStrict(page, target, profile, stepName, opts);
+    if (decision?.askUser || decision?.answer == null) {
+      askedToUser.push({
+        field: target.field,
+        label: target.label,
+        errorText: target.errorText,
+        step: stepName,
+        reason: decision?.source || 'missing_answer',
+      });
+      await logRecoveryEvent({
+        url: page.url?.() || '',
+        step: stepName,
+        field: target.field,
+        label: target.label,
+        type: target.type,
+        errorText: target.errorText,
+        obstacle: 'missing_client_answer',
+        strategy,
+        attempt: attemptIdx + 1,
+        resolved: false,
+        action: 'stop_and_ask_user',
+      });
+      return {
+        success: false,
+        stopReason: 'ask_user_required',
+        errorsSeen,
+        resolved,
+        askedToUser,
+        stillFailing: [target],
+        remediatedCount: resolved.length,
+      };
+    }
+
+    // 3. Execute ONE action using existing helpers
+    await executeRecoveryStrategy(page, target, decision.answer, attemptIdx, profile);
+    await waitForDomSettled(page, { timeout: 500 }).catch(() => {});
+
+    // 4. Re-scan DOM fresh and verify error is gone
+    const afterErrors = await detectWorkdayPageErrors(page, stepName);
+    const stillPresent = afterErrors.some((e) => normalizeLabel(e.label || e.field) === fieldKey);
+
+    await logRecoveryEvent({
+      url: page.url?.() || '',
+      step: stepName,
+      field: target.field,
+      label: target.label,
+      type: target.type,
+      errorText: target.errorText,
+      obstacle: target.source,
+      strategy,
+      attempt: attemptIdx + 1,
+      resolved: !stillPresent,
+      answerSource: decision.source,
+      action: 'fill_and_verify',
+    });
+
+    if (!stillPresent) {
+      resolved.push({
+        field: target.field,
+        label: target.label,
+        type: target.type,
+        strategy,
+        attempts: attemptIdx + 1,
+        answerSource: decision.source,
+      });
+      if (profile && typeof profile === 'object') {
+        profile._filledValues = profile._filledValues || {};
+        profile._filledValues[target.label] = decision.answer;
+      }
+    } else if (attemptIdx + 1 >= MAX_FIELD_STRATEGIES) {
+      stillFailing.push({
+        ...target,
+        strategiesTried: strategyNames.slice(0, MAX_FIELD_STRATEGIES),
+      });
+      return {
+        success: false,
+        stopReason: 'unresolved_after_3_strategies',
+        errorsSeen,
+        resolved,
+        askedToUser,
+        stillFailing,
+        remediatedCount: resolved.length,
+      };
+    }
+  }
+
+  return {
+    success: false,
+    stopReason: 'max_iterations_reached',
+    errorsSeen,
+    resolved,
+    askedToUser,
+    stillFailing,
+    remediatedCount: resolved.length,
   };
 }

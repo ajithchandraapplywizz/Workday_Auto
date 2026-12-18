@@ -189,7 +189,6 @@ export async function runResolvingWorkerPool(options = {}) {
 
   let jobIndex = 0;
   let resolvedTotal = 0;
-  const resolvedMilestoneRecords = [];
 
   async function resolverLoop(workerId, slotIndex) {
     while (jobIndex < scannedJobs.length) {
@@ -606,39 +605,6 @@ export async function runResolvingWorkerPool(options = {}) {
 // [SILENCED]             console.log(`${'═'.repeat(64)}\n`);
 
             resolvedTotal++;
-
-            // Track for 10-resolution milestone report
-            resolvedMilestoneRecords.push({
-              awlId,
-              answered: answeredTotal,
-              total: totalQCount,
-              missing: unansweredCount,
-              status: clientStatus,
-              tierSummary: `T1:${t1Count} T2:${t2Count} T3:${t3Count} T4:${t4Count} T5:${t5Count}`,
-            });
-
-            if (false && resolvedMilestoneRecords.length > 0 && resolvedMilestoneRecords.length % 10 === 0) {
-              const batchNum = Math.floor(resolvedMilestoneRecords.length / 10);
-              const batchSlice = resolvedMilestoneRecords.slice(-10);
-              const readyCount = batchSlice.filter(r => r.status === 'ready_for_review').length;
-              const needsCount = batchSlice.length - readyCount;
-// [SILENCED]               console.log(`\n${'═'.repeat(74)}`);
-// [SILENCED]               console.log(`📊 10-RESOLUTION MILESTONE REPORT — Batch #${batchNum} (AWLs #${resolvedMilestoneRecords.length - 9}–#${resolvedMilestoneRecords.length})`);
-// [SILENCED]               console.log(`   Job: ${company} — ${roleTitle}`);
-// [SILENCED]               console.log(`   ✅ Resolved: ${readyCount}/10 | ❌ needs_answers: ${needsCount}/10 | Success Rate: ${readyCount * 10}%`);
-// [SILENCED]               console.log(`${'─'.repeat(74)}`);
-// [SILENCED]               console.log(` # | AWL-ID    | Answered | Missing | Tier Summary               | Status`);
-// [SILENCED]               console.log(`${'─'.repeat(74)}`);
-              batchSlice.forEach((r, idx) => {
-                const num = String(idx + 1).padStart(2, ' ');
-                const id = String(r.awlId).padEnd(9, ' ');
-                const ans = `${r.answered}/${r.total}`.padEnd(8, ' ');
-                const mis = String(r.missing).padEnd(7, ' ');
-                const tiers = r.tierSummary.padEnd(26, ' ');
-// [SILENCED]                 console.log(` ${num} | ${id} | ${ans} | ${mis} | ${tiers} | ${r.status}`);
-              });
-// [SILENCED]               console.log(`${'═'.repeat(74)}\n`);
-            }
           }
         } catch (err) {
           console.warn(`   ⚠️ [${workerId}] Resolution note for ${awlId}: ${err.message}`);

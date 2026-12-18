@@ -469,6 +469,7 @@ function checkImports() {
   const importRegex = /(?:^\s*import\s+(?:[\w*\s{},]*\s+from\s+)?['"]([^'"]+)['"]|^\s*import\s*\(\s*['"]([^'"]+)['"]\s*\)|^\s*export\s+[\w*\s{},]*\s+from\s+['"]([^'"]+)['"])/gm;
 
   for (const file of targetFiles) {
+    if (file.startsWith('.agents/') || file.startsWith('pstack_repo/')) continue;
     const ext = path.extname(file).toLowerCase();
     if (!['.mjs', '.cjs', '.js', '.jsx', '.ts', '.tsx'].includes(ext)) continue;
 

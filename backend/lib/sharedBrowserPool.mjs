@@ -53,7 +53,7 @@ export function getPoolLimits(options = {}) {
     1,
     Number(options.maxTabsPerBrowser) ||
     Number(process.env.MAX_TABS_PER_BROWSER) ||
-    3,
+    2,
   );
   const maxJobsPerBrowser = Math.max(
     5,
@@ -70,6 +70,25 @@ function isStopRequestedForWorker(workerId = '') {
   if (w.includes('submit')) return isSubmitStopRequested();
   if (w.includes('scan') || w.includes('resolv')) return isScanStopRequested();
   return false;
+}
+
+async function closeSharedBrowserEntry(entry) {
+  if (!entry || entry.closing) return;
+  entry.closing = true;
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  const childProc = typeof entry.browser?.process === 'function' ? entry.browser.process() : null;
+  unregisterActiveBrowser(entry.browser, `shared_browser_${entry.id}`);
+  await Promise.race([
+    entry.browser?.close?.().catch(() => {}),
+    new Promise((r) => setTimeout(r, 3000)),
+  ]);
+  if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
+    try { childProc.kill('SIGKILL'); } catch {}
+  }
+  pruneDisconnectedBrowsers();
 }
 
 function pruneDisconnectedBrowsers() {
@@ -103,6 +122,7 @@ async function launchSharedBrowserEntry({ headless = true, role = 'worker', work
       totalJobs: 0,
       createdAt: Date.now(),
       closing: false,
+      idleTimer: null,
     };
 
     registerActiveBrowser(browser, { role, workerId: `shared_browser_${entry.id}` });
@@ -111,6 +131,10 @@ async function launchSharedBrowserEntry({ headless = true, role = 'worker', work
     if (typeof browser.on === 'function') {
       browser.on('disconnected', () => {
         entry.closing = true;
+        if (entry.idleTimer) {
+          clearTimeout(entry.idleTimer);
+          entry.idleTimer = null;
+        }
         entry.activeTabs.clear();
         const idx = sharedBrowsers.indexOf(entry);
         if (idx !== -1) sharedBrowsers.splice(idx, 1);
@@ -195,15 +219,16 @@ export async function acquireSharedTab(workerId = 'worker', options = {}) {
           // If a browser hit maxJobsPerBrowser and has 0 active tabs, recycle it first
           const idleRecyclable = sharedBrowsers.find((e) => !e.closing && e.activeTabs.size === 0 && (e.pendingTabs || 0) === 0 && e.totalJobs >= maxJobsPerBrowser);
           if (idleRecyclable) {
-            idleRecyclable.closing = true;
-            unregisterActiveBrowser(idleRecyclable.browser, `shared_browser_${idleRecyclable.id}`);
-            await idleRecyclable.browser.close().catch(() => {});
-            pruneDisconnectedBrowsers();
+            await closeSharedBrowserEntry(idleRecyclable);
             chosen = await launchSharedBrowserEntry({ headless, role, workerId });
           }
         }
       }
       if (chosen) {
+        if (chosen.idleTimer) {
+          clearTimeout(chosen.idleTimer);
+          chosen.idleTimer = null;
+        }
         chosen.pendingTabs = (chosen.pendingTabs || 0) + 1;
       }
       return chosen;
@@ -260,12 +285,20 @@ export async function acquireSharedTab(workerId = 'worker', options = {}) {
     await page.close().catch(() => {});
     await context.close().catch(() => {});
 
-    // Recycle shared browser cleanly when idle and past job threshold
-    if (entry.activeTabs.size === 0 && entry.totalJobs >= maxJobsPerBrowser && !entry.closing) {
-      entry.closing = true;
-      unregisterActiveBrowser(entry.browser, `shared_browser_${entry.id}`);
-      await entry.browser.close().catch(() => {});
-      pruneDisconnectedBrowsers();
+    // Close immediately when 0 active tabs and 0 pending tabs (unless SHARED_BROWSER_IDLE_CLOSE_MS > 0), or past maxJobsPerBrowser
+    if (entry.activeTabs.size === 0 && (entry.pendingTabs || 0) === 0 && !entry.closing) {
+      const idleCloseMs = Math.max(0, Number(process.env.SHARED_BROWSER_IDLE_CLOSE_MS ?? 0));
+      if (entry.totalJobs >= maxJobsPerBrowser || idleCloseMs === 0) {
+        await closeSharedBrowserEntry(entry);
+      } else {
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        entry.idleTimer = setTimeout(async () => {
+          entry.idleTimer = null;
+          if (entry.closing || entry.activeTabs.size > 0 || (entry.pendingTabs || 0) > 0) return;
+          await closeSharedBrowserEntry(entry);
+        }, idleCloseMs);
+        entry.idleTimer.unref?.();
+      }
     }
   };
 
@@ -307,6 +340,10 @@ export async function closeAllSharedBrowsers() {
   sharedBrowsers.length = 0;
   for (const entry of entries) {
     entry.closing = true;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
     for (const tab of entry.activeTabs) {
       await Promise.race([tab.page?.close?.().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
       await Promise.race([tab.context?.close?.().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);

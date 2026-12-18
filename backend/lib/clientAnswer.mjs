@@ -812,13 +812,15 @@ export async function resolveClientAnswer(field = {}, profile = {}, opts = {}) {
   try {
     const { findAnswerFromQaBank, isCandidatePersonalFact } = await import('./masterYamlManager.mjs');
     if (!isCandidatePersonalFact(label)) {
+      const isStage2Or3 = opts.stage === 'stage2' || opts.stage === 'stage3' || Boolean(opts.confirmSubmit || profile?._isSubmission);
+      const isScanStage1 = Boolean((opts.isScanOnly || opts.isClusterBlueprint || profile?._isScanOnly) && !isStage2Or3);
       const qaBankAnswer = await findAnswerFromQaBank({
         questionLabel: label,
         options,
         tenant,
-        isSubmission: Boolean(opts.isSubmission || !opts.isScanOnly),
-        isScanOnly: Boolean(opts.isScanOnly || opts.isClusterBlueprint),
-        blockUniversalYaml: Boolean(opts.blockUniversalYaml),
+        isSubmission: Boolean(opts.isSubmission || isStage2Or3 || !isScanStage1),
+        isScanOnly: isScanStage1,
+        blockUniversalYaml: Boolean(opts.blockUniversalYaml || isStage2Or3),
       });
       if (qaBankAnswer) {
         const qaHit = finish(qaBankAnswer, 'qa_bank');

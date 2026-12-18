@@ -538,14 +538,18 @@ export async function answerPageQuestions(fields = [], profile = {}, opts = {}) 
 
     const isSubmission = !Boolean(profile._isScanOnly || profile._isClusterBlueprint);
 
-    // ─── Tier 4: QA Bank Table & Memory Cache ────────────────────────
-    if (!hasResolvedAnswer) {
+    // ─── Tier 4: QA Bank Table & Memory Cache (strictly client-scoped in Stage 2/3) ────
+    const isClientSpecificComplianceOrGov = /sponsor|visa|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|government|contracting\s+responsibilit|current\s+or\s+former\s+employee/i.test(field.label || '');
+    const applywizzId = profile?._applyWizzId || profile?.applywizz_id || '';
+    if (!hasResolvedAnswer && !(isSubmission && isClientSpecificComplianceOrGov)) {
       try {
         const qaHit = await findAnswerFromQaBankTable({
           questionLabel: field.label,
           options: optionsOf(field),
           tenant: profile?._tenant || 'global',
           isSubmission,
+          blockUniversalYaml: isSubmission,
+          applywizzId,
         });
         const isReferralQ = /how did you hear|referral source/i.test(field.label || '');
         const isPoisonBooleanForReferral = isReferralQ && /^(yes|no)$/i.test(String(qaHit || '').trim());
@@ -558,7 +562,7 @@ export async function answerPageQuestions(fields = [], profile = {}, opts = {}) 
     }
 
     // ─── Tier 5: Semantic Fuzzy Matching (Supabase + Resume + QA Bank) ──
-    if (!hasResolvedAnswer) {
+    if (!hasResolvedAnswer && !(isSubmission && isClientSpecificComplianceOrGov)) {
       try {
         const semanticHit = findSemanticMatchInQaBank({
           questionLabel: field.label,
@@ -749,14 +753,17 @@ export async function resolveDynamicAnswer(rawField = {}, profile = {}, opts = {
 
   const isSubmission = !Boolean(profile._isScanOnly || profile._isClusterBlueprint);
 
-  // ─── Tier 4: QA Bank Table ───────────────────────────────────────
-  if (!hasResolvedAnswer) {
+  // ─── Tier 4: QA Bank Table (strictly client-scoped in Stage 2/3) ──
+  const isClientSpecificComplianceOrGov = /sponsor|visa|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|government|contracting\s+responsibilit|current\s+or\s+former\s+employee/i.test(normalized.label || '');
+  if (!hasResolvedAnswer && !(isSubmission && isClientSpecificComplianceOrGov)) {
     try {
       const qaHit = await findAnswerFromQaBankTable({
         questionLabel: normalized.label,
         options: optionsOf(normalized),
         tenant: profile?._tenant || 'global',
         isSubmission,
+        blockUniversalYaml: isSubmission,
+        applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       });
       if (qaHit) {
         console.log(`  🏦 [Tier 4: QA Bank Match] "${normalized.label.slice(0, 50)}" ← "${qaHit}"`);

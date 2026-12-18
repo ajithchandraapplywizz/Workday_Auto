@@ -8,13 +8,13 @@ import {
 } from '../lib/sharedBrowserPool.mjs';
 import { measureBrowserProcessMB, snapshotWorkerMemoryMB } from '../lib/pageMemoryManager.mjs';
 
-test('sharedBrowserPool exports expected pool management functions and defaults to 3 tabs/browser', () => {
+test('sharedBrowserPool exports expected pool management functions and defaults to 2 tabs/browser', () => {
   assert.equal(typeof acquireSharedTab, 'function');
   assert.equal(typeof getSharedBrowserPoolStats, 'function');
   assert.equal(typeof closeAllSharedBrowsers, 'function');
   const limits = getPoolLimits();
   assert.equal(limits.maxBrowsers, Number(process.env.MAX_SHARED_BROWSERS) || 1);
-  assert.equal(limits.maxTabsPerBrowser, Number(process.env.MAX_TABS_PER_BROWSER) || 3);
+  assert.equal(limits.maxTabsPerBrowser, Number(process.env.MAX_TABS_PER_BROWSER) || 2);
   const stats = getSharedBrowserPoolStats();
   assert.equal(typeof stats.totalBrowsers, 'number');
   assert.equal(typeof stats.totalActiveTabs, 'number');

@@ -122,10 +122,21 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
     } catch {}
   }
 
+  const isFailure = /fail|error|blocked|exception|timeout|stuck|missing/i.test(safeLabel);
+  const isSubmitted = /submitted|complete|success|already/i.test(safeLabel);
+
+  // Policy: Terminate all intermediate step, scan, fill, and review screenshot uploads.
+  // ONLY capture & upload:
+  // 1) Real final submission confirmation (to 'submitted-applications')
+  // 2) Mid-flow wizard failure/error (to 'failed-applications')
+  if (!isFailure && !isSubmitted) {
+    console.log(`  ℹ️  [Screenshot Skipped] Intermediate/step screenshot "${safeLabel}" suppressed (only final submission and failures are stored).`);
+    return null;
+  }
+
   // For failures/errors, mandatorily capture fullPage to show the entire form & validation errors
-  const isFailureLabel = /fail|error|blocked|exception|timeout|stuck|missing/i.test(safeLabel);
   if (!buf) {
-    if (isFailureLabel) {
+    if (isFailure) {
       buf = await page.screenshot({ fullPage: true, type: 'png', timeout: 10000 })
         .catch(() => page.screenshot({ fullPage: false, type: 'png' }).catch(() => null));
     } else {
@@ -145,19 +156,6 @@ export async function takeScreenshot(page, label, profileOrContext = {}) {
     const memoryPath = `in-memory://${applywizzId}/${safeLabel}-${ts}.png`;
     console.log(`  📸 [Screenshot] In-memory buffer captured: ${safeLabel} (offline mode)`);
     return memoryPath;
-  }
-
-  // Cloud Storage Mode: stream buffer directly to Supabase Storage bucket (strictly flat, zero nested folders)
-  const isFailure = /fail|error|blocked|exception|timeout|stuck|missing/i.test(safeLabel);
-  const isSubmitted = /submitted|complete|success|already/i.test(safeLabel);
-
-  // Policy: Terminate all intermediate step, scan, fill, and review screenshot uploads.
-  // ONLY capture & upload:
-  // 1) Real final submission confirmation (to 'submitted-applications')
-  // 2) Mid-flow wizard failure/error (to 'failed-applications')
-  if (!isFailure && !isSubmitted) {
-    console.log(`  ℹ️  [Screenshot Skipped] Intermediate/step screenshot "${safeLabel}" suppressed (only final submission and failures are stored).`);
-    return null;
   }
 
   const bucketName = isFailure ? 'failed-applications' : 'submitted-applications';

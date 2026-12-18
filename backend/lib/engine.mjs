@@ -50,6 +50,7 @@ import { isAutoApplyMode } from './claudeLlm.mjs';
 import { detectWorkdayStep, isWorkdayReviewPage, isWorkdaySubmissionSuccess, waitForWorkdayFormRender } from './stateDetector.mjs';
 import {
   getApplicationQuestionsPageInfo,
+  advanceApplicationQuestionsPage,
   countUnfilledMandatoryQuestions,
   acknowledgeAllPageAgreements,
 } from './workdayQuestionFill.mjs';
@@ -95,8 +96,8 @@ import {
 } from './workdayDom.mjs';
 import { runDynamicFieldLoop, resetPerApplicationSessionState } from './dynamicFieldEngine.mjs';
 import { validatePage } from './interaction/index.mjs';
-import { repairRequiredFieldsFromErrors, parseErrorFieldNames } from './workdayErrorRepair.mjs';
-import { runMiniDomRemediation } from './miniDomAgent.mjs';
+import { repairRequiredFieldsFromErrors, parseErrorFieldNames, ensureCountryPhoneCodeMatchesProfile } from './workdayErrorRepair.mjs';
+import { runMiniDomRemediation, detectWorkdayPageErrors, runRecoveryLoop } from './miniDomAgent.mjs';
 import { bootstrapClientContext } from './profileBootstrap.mjs';
 import { resolvePostalForWorkday, workdayPhoneCodeForCountry } from './clientContact.mjs';
 import { disarmRiskyAddButtons, installScriptOnlyClickGuard, drainBlockedScriptClicks } from './safeClick.mjs';
@@ -835,7 +836,10 @@ export async function handleAutofillWithResumeUpload(page, profile = {}, plan = 
  * regardless of whether Workday marks them as mandatory or optional.
  */
 export async function ensureStep1PhoneDetailsComplete(page, profile = {}) {
-  // Quick DOM check: if Phone Number, Device Type, and Country Code are already set, skip immediately
+  // Always check Country / Territory Phone Code BEFORE Save and Continue against profile country
+  const phoneCodeCheck = await ensureCountryPhoneCodeMatchesProfile(page, profile).catch(() => ({ matched: true }));
+
+  // Quick DOM check: if Phone Number, Device Type, AND Country Code are already set & matched, skip re-fill
   const alreadyDone = await page.evaluate(() => {
     const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
     const phoneInput = document.querySelector('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]), input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="phoneType" i]), input[type="tel"]');
@@ -845,8 +849,8 @@ export async function ensureStep1PhoneDetailsComplete(page, profile = {}) {
     return Boolean(phoneVal.length >= 7 && typeVal && !/^select(\s+one)?\.?$/i.test(typeVal));
   }).catch(() => false);
 
-  if (alreadyDone) {
-    console.log('    ✓ Phone details (Number & Device Type) already verified in DOM — skipping re-fill');
+  if (alreadyDone && phoneCodeCheck.matched !== false) {
+    console.log('    ✓ Phone details (Number, Device Type & Country Phone Code) already verified in DOM — skipping re-fill');
     return;
   }
 
@@ -2467,9 +2471,13 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
       maxOuterPasses: 1,
     });
   } else if (hasActiveDomErrors) {
-    console.log(`  🔧 "${stepName}" has active error banner(s) or failed advance — running full-DOM Mini DOM Agent repair...`);
-    const { runMiniDomRemediation } = await import('./miniDomAgent.mjs');
-    await runMiniDomRemediation(page, profile, stepName, { isScanMode: false }).catch(() => {});
+    console.log(`  🔧 "${stepName}" has active error banner(s) or failed advance — running full-DOM recovery loop...`);
+    const isScanRun = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode);
+    if (isScanRun) {
+      await runMiniDomRemediation(page, profile, { currentStep: stepName, isScanMode: true }).catch(() => {});
+    } else {
+      await runRecoveryLoop(page, profile, { currentStep: stepName }).catch(() => {});
+    }
     await verifyAndRepairPageValidation(page, stepName).catch(() => {});
   } else {
     console.log(`  ✓ "${stepName}" — all required fields verified & satisfied (skipping redundant orchestrator cycles)`);
@@ -2555,8 +2563,12 @@ async function clickSaveAndContinueAtAnyCost(page, stepName, profile, plan) {
       }
       if (lastErrors.length) {
         repaired += await repairRequiredFieldsFromErrors(page, profile, before, lastErrors).catch(() => 0);
-        if (repaired === 0) {
-          const domRes = await runMiniDomRemediation(page, profile, { currentStep: before }).catch(() => null);
+        const remainingErrors = await detectWorkdayPageErrors(page, before).catch(() => []);
+        if (repaired === 0 || remainingErrors.length > 0) {
+          const isScanRun = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode);
+          const domRes = isScanRun
+            ? await runMiniDomRemediation(page, profile, { currentStep: before }).catch(() => null)
+            : await runRecoveryLoop(page, profile, { currentStep: before }).catch(() => null);
           repaired += domRes?.remediatedCount || 0;
         }
       }
@@ -3852,22 +3864,49 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
         }
       }
       if (repaired === 0 && (advanceResult.errors || []).length > 0) {
-        const domRes = await runMiniDomRemediation(page, profile, {
-          currentStep: stepName,
-          maxFields: (stepName === 'My Information' || stepName === 'My Experience') ? 12 : 6,
-          timeoutMs: (stepName === 'My Information' || stepName === 'My Experience') ? 60000 : 25000,
-        }).catch(() => null);
-        repaired += domRes?.remediatedCount || 0;
+        // Handled below by unified post-Save-and-Continue recovery check
       }
-      if (repaired > 0) {
-        if (repairResetCount < 1) {
+      if (repaired > 0 && repairResetCount < 1) {
+        const remainingAfterInline = await detectWorkdayPageErrors(page, stepName).catch(() => []);
+        if (remainingAfterInline.length === 0) {
           repairResetCount += 1;
           noProgressCount = 0;
           console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/1)`);
-        } else {
-          noProgressCount += 1;
-          console.log(`  🔧 Repaired ${repaired} field(s) but repair retry cap reached — counting toward noProgress (${noProgressCount}/${maxNoProgress})`);
+          lastFingerprint = fingerprint;
+          continue;
         }
+      }
+    }
+
+    // Playbook: Step did not advance after Save and Continue -> read errors fresh & run recovery loop
+    const postAdvanceErrors = await detectWorkdayPageErrors(page, stepName).catch(() => []);
+    if (postAdvanceErrors.length > 0) {
+      const domRes = isScan
+        ? await runMiniDomRemediation(page, profile, {
+            currentStep: stepName,
+            maxFields: (stepName === 'My Information' || stepName === 'My Experience') ? 12 : 6,
+            timeoutMs: (stepName === 'My Information' || stepName === 'My Experience') ? 60000 : 25000,
+          }).catch(() => null)
+        : await runRecoveryLoop(page, profile, { currentStep: stepName }).catch(() => null);
+      const recoveredCount = domRes?.remediatedCount || 0;
+      if (domRes && !isScan && profile && typeof profile === 'object') {
+        profile._recoverySummary = profile._recoverySummary || { errorsSeen: [], resolved: [], askedToUser: [], stillFailing: [] };
+        profile._recoverySummary.errorsSeen.push(...(domRes.errorsSeen || []));
+        profile._recoverySummary.resolved.push(...(domRes.resolved || []));
+        profile._recoverySummary.askedToUser.push(...(domRes.askedToUser || []));
+        profile._recoverySummary.stillFailing.push(...(domRes.stillFailing || []));
+        if (['captcha', 'otp_or_verification', 'login_failure', 'ask_user_required', 'unresolved_after_3_strategies'].includes(domRes.stopReason)) {
+          console.log(`  🛑 [Recovery Stop] Reason: ${domRes.stopReason}`);
+          for (const f of domRes.stillFailing || []) {
+            console.log(`     • Field: "${f.label}" | Error: "${f.errorText}" | Tried: ${(f.strategiesTried || []).join(', ') || 'none'}`);
+          }
+          profile._requiresReview = true;
+          break;
+        }
+      }
+      if (recoveredCount > 0) {
+        console.log(`  🔧 [Recovery Loop] Resolved ${recoveredCount} obstacle(s) on "${stepName}" — retrying Save and Continue`);
+        noProgressCount = 0;
         lastFingerprint = fingerprint;
         continue;
       }
@@ -4699,6 +4738,22 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
   const fieldResults = []; // for learner
   let activeProfile = profileIn;
 
+  const cleanupFillResources = async () => {
+    if (!existingPage && page && !page.isClosed()) {
+      await page.close().catch(() => {});
+    }
+    if (!existingContext && context) {
+      await context.close().catch(() => {});
+    }
+    if (ownBrowser && browser) {
+      unregisterActiveBrowser(browser);
+      await Promise.race([
+        browser.close().catch(() => {}),
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
+    }
+  };
+
   try {
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
@@ -4723,6 +4778,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     }
     if (await isWorkdayJobPageMissing(page)) {
       console.log('❌ Job page does not exist (dead/expired URL) — skipping');
+      await cleanupFillResources();
       return 'job_not_found';
     }
 
@@ -4744,7 +4800,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
         profile._submissionScreenshotUrl = proofUrl;
         await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
-        if (ownBrowser) await browser.close().catch(() => {});
+        await cleanupFillResources();
         return { status: 'already_applied', screenshotUrl: proofUrl };
       }
 
@@ -4763,7 +4819,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
         profile._submissionScreenshotUrl = proofUrl;
         await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
-        if (ownBrowser) await browser.close().catch(() => {});
+        await cleanupFillResources();
         return { status: 'already_applied', screenshotUrl: proofUrl };
       }
 
@@ -4783,18 +4839,18 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
           const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
           profile._submissionScreenshotUrl = proofUrl;
           await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
-          if (ownBrowser) await browser.close().catch(() => {});
+          await cleanupFillResources();
           return { status: 'already_applied', screenshotUrl: proofUrl };
         }
         if (wdOk && typeof wdOk === 'object' && (wdOk.passwordResetPending || wdOk.status === 'ready_for_review' || wdOk.reason === 'password_reset_pending')) {
           console.log('  ⏳ Workday password reset email pending via Zoho — preserving task cleanly without entering wizard on login screen.');
-          if (ownBrowser) await browser.close().catch(() => {});
+          await cleanupFillResources();
           return wdOk;
         }
         if (!wdOk || wdOk === 'mailbox_not_connected' || wdOk?.status === 'zoho_not_connected' || wdOk?.reason === 'zoho mail not connected' || wdOk?.isZohoNotConnected) {
           if (wdOk === 'mailbox_not_connected' || wdOk?.status === 'zoho_not_connected' || wdOk?.reason === 'zoho mail not connected' || wdOk?.isZohoNotConnected) {
             console.log('  ⚠️ Workday verification required but Zoho mailbox not connected — marking failed immediately.');
-            if (ownBrowser) await browser.close().catch(() => {});
+            await cleanupFillResources();
             return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
           console.log('  ❌ Workday authentication could not be confirmed.');
@@ -4805,8 +4861,8 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
                 await page.waitForTimeout(2000).catch(() => {});
               }
             }
-            await browser.close().catch(() => {});
           }
+          await cleanupFillResources();
           return 'auth-failed';
         }
       } else {
@@ -4849,11 +4905,8 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
         try {
           await page.waitForTimeout(holdMs);
         } catch {}
-        try {
-          await browser.close();
-          unregisterActiveBrowser(browser);
-        } catch {}
       }
+      await cleanupFillResources();
       return status;
     } else if (!existingPage) {
       await discoverApplicationForm(page, url, { mode, profile });
@@ -5239,7 +5292,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     try {
       if (!isBatch) await page.waitForTimeout(5000);
     } catch {}
-    try { await browser.close(); } catch {}
+    await cleanupFillResources();
     return status;
 
   } catch (err) {
@@ -5261,9 +5314,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
       } catch {}
     }
 
-    if (browser) {
-      try { await browser.close(); } catch {}
-    }
+    await cleanupFillResources();
     return 'incomplete';
   }
 }

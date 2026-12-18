@@ -9,7 +9,12 @@ import {
   synthesizeRemediationAnswer,
   runMiniDomRemediation,
   buildCandidateEvidenceSummary,
+  detectWorkdayPageErrors,
+  runRecoveryLoop,
+  isPlaceholderLabel,
+  extractQuestionFromBannerText,
 } from '../lib/miniDomAgent.mjs';
+import { findAnswerFromQaBankTable, findAnswerFromLocalYaml } from '../lib/masterYamlManager.mjs';
 
 test('Stage 1 Scan Mode: synthesizeRemediationAnswer applies scan bypass policy', async () => {
   const profile = { _isScanOnly: true };
@@ -249,4 +254,220 @@ test('Work Experience Instant Lookup: resolves Company and Location directly fro
   assert.equal(compRes.source, 'qa_bank_or_profile_experience');
   assert.equal(locRes.answer, 'Austin, TX');
   assert.equal(locRes.source, 'qa_bank_or_profile_experience');
+});
+
+test('Phase 1 detectWorkdayPageErrors: returns structured error list with fresh DOM scan', async () => {
+  let evalCount = 0;
+  const mockPage = {
+    isClosed: () => false,
+    evaluate: async () => {
+      evalCount++;
+      // Call 1: inspectUncommittedOrErrorFields; Call 2: bannerErrors
+      if (evalCount % 2 === 1) {
+        return [{
+          remediationId: 'wd-rem-1',
+          containerSelector: '[data-mini-dom-id="wd-rem-1"]',
+          label: 'Postal Code',
+          automationId: 'formField-postalCode',
+          controlType: 'text',
+          currentValue: '',
+          options: [],
+          isError: true,
+          errorText: 'The field Postal Code is required',
+        }];
+      }
+      return [{ text: 'The field Postal Code is required', hasFieldContainer: true }];
+    },
+  };
+
+  const errors = await detectWorkdayPageErrors(mockPage, 'My Information');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].field, 'formField-postalCode');
+  assert.equal(errors[0].label, 'Postal Code');
+  assert.equal(errors[0].type, 'text');
+  assert.equal(errors[0].errorText, 'The field Postal Code is required');
+  assert.equal(errors[0].selector, '[data-mini-dom-id="wd-rem-1"]');
+  assert.equal(errors[0].step, 'My Information');
+});
+
+test('Phase 2 runRecoveryLoop: Stage 3 stops and asks user when no stored answer exists (never guesses)', async () => {
+  const mockPage = {
+    isClosed: () => false,
+    url: () => 'https://example.wd5.myworkdayjobs.com/job/apply',
+    evaluate: async (_fn) => {
+      const src = _fn.toString();
+      if (src.includes('invalid user name or password')) return null;
+      if (src.includes('captcha')) return { blocked: false };
+      if (src.includes('CONTAINER_SELECTOR')) {
+        return [{
+          remediationId: 'wd-rem-q1',
+          containerSelector: '[data-mini-dom-id="wd-rem-q1"]',
+          label: 'What is your desired annual compensation?',
+          automationId: 'formField-q1',
+          controlType: 'text',
+          currentValue: '',
+          options: [],
+          isError: true,
+          errorText: 'Field is required',
+        }];
+      }
+      return [];
+    },
+  };
+
+  const res = await runRecoveryLoop(mockPage, { personal: { first_name: 'Jane' } }, { currentStep: 'Application Questions' });
+  assert.equal(res.success, false);
+  assert.equal(res.stopReason, 'ask_user_required');
+  assert.equal(res.askedToUser.length, 1);
+  assert.equal(res.askedToUser[0].label, 'What is your desired annual compensation?');
+});
+
+test('Phase 2 runRecoveryLoop: retries up to 3 different strategies and stops if still failing', async () => {
+  const mockInput = {
+    click: async () => {},
+    fill: async () => {},
+    press: async () => {},
+    evaluate: async () => {},
+    inputValue: async () => '78701',
+  };
+  const mockContainer = {
+    scrollIntoViewIfNeeded: async () => {},
+    $: async () => mockInput,
+  };
+  const mockPage = {
+    isClosed: () => false,
+    url: () => 'https://example.wd5.myworkdayjobs.com/job/apply',
+    $: async () => mockContainer,
+    locator: () => ({
+      first: () => ({
+        isVisible: async () => false,
+        scrollIntoViewIfNeeded: async () => {},
+        locator: () => ({ first: () => ({ isVisible: async () => false }) }),
+      }),
+    }),
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    keyboard: { press: async () => {} },
+    evaluate: async (_fn) => {
+      const src = _fn.toString();
+      if (src.includes('invalid user name or password')) return null;
+      if (src.includes('captcha')) return { blocked: false };
+      if (src.includes('CONTAINER_SELECTOR')) {
+        return [{
+          remediationId: 'wd-rem-p1',
+          containerSelector: '[data-mini-dom-id="wd-rem-p1"]',
+          label: 'City',
+          automationId: 'formField-city',
+          controlType: 'text',
+          currentValue: '',
+          options: [],
+          isError: true,
+          errorText: 'City is invalid',
+        }];
+      }
+      return [];
+    },
+  };
+
+  const res = await runRecoveryLoop(mockPage, { personal: { city: 'Austin' } }, { currentStep: 'My Information' });
+  assert.equal(res.success, false);
+  assert.equal(res.stopReason, 'unresolved_after_3_strategies');
+  assert.equal(res.stillFailing.length, 1);
+  assert.deepEqual(res.stillFailing[0].strategiesTried, [
+    'existing_helper',
+    'expand_scroll_and_slow_interact',
+    'alternative_commit_and_dispatch',
+  ]);
+});
+
+test('Placeholder label rejection: rejects Select One / Choose One / empty and keeps real labels', () => {
+  assert.equal(isPlaceholderLabel('Select One'), true);
+  assert.equal(isPlaceholderLabel('select one'), true);
+  assert.equal(isPlaceholderLabel('Choose One'), true);
+  assert.equal(isPlaceholderLabel('Please select'), true);
+  assert.equal(isPlaceholderLabel(''), true);
+  assert.equal(isPlaceholderLabel('Do you now or in the future require visa sponsorship?'), false);
+});
+
+test('Banner question extraction: extracts question from "The field <QUESTION> is required and must have a value"', () => {
+  const banner = 'The field Do you now or in the future require any immigration filing or visa sponsorship is required and must have a value.';
+  const extracted = extractQuestionFromBannerText(banner);
+  assert.equal(extracted, 'Do you now or in the future require any immigration filing or visa sponsorship');
+});
+
+test('Ask-user gate runs ONLY after tier resolution: resolves from client tier before asking user', async () => {
+  let evalCount = 0;
+  const mockPage = {
+    isClosed: () => false,
+    url: () => 'https://workday.wd5.myworkdayjobs.com/en-US/Workday/job/apply',
+    $: async () => ({
+      scrollIntoViewIfNeeded: async () => {},
+      $: async () => null,
+    }),
+    locator: () => ({
+      first: () => ({
+        isVisible: async () => false,
+        scrollIntoViewIfNeeded: async () => {},
+        locator: () => ({ first: () => ({ isVisible: async () => false }) }),
+      }),
+    }),
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    keyboard: { press: async () => {} },
+    evaluate: async (_fn) => {
+      const src = _fn.toString();
+      if (src.includes('invalid user name or password')) return null;
+      if (src.includes('captcha')) return { blocked: false };
+      if (src.includes('CONTAINER_SELECTOR')) {
+        evalCount++;
+        // First scan finds the error; second scan (after fill) is clean
+        if (evalCount === 1) {
+          return [{
+            remediationId: 'wd-rem-visa',
+            containerSelector: '[data-mini-dom-id="wd-rem-visa"]',
+            label: 'Do you now or in the future require visa sponsorship?',
+            automationId: 'formField-visa',
+            controlType: 'text',
+            currentValue: '',
+            options: [],
+            isError: true,
+            errorText: 'The field Do you now or in the future require visa sponsorship? is required and must have a value.',
+          }];
+        }
+        return [];
+      }
+      return [];
+    },
+  };
+
+  // Client profile HAS an answer in _supabaseQa (Tier 1) -> resolves without ask_user_required
+  const profileWithAnswer = {
+    _supabaseQa: { 'do you now or in the future require visa sponsorship': 'No' },
+  };
+  const resolvedRes = await runRecoveryLoop(mockPage, profileWithAnswer, { currentStep: 'Application Questions' });
+  assert.equal(resolvedRes.success, true);
+  assert.equal(resolvedRes.askedToUser.length, 0);
+  assert.equal(resolvedRes.resolved.length, 1);
+  assert.equal(resolvedRes.resolved[0].answerSource, 'supabase_client_questions');
+});
+
+test('Stage 2/3 Client Isolation: local YAML and cross-client qa_bank are blocked in submission mode', async () => {
+  // Local YAML strictly blocked in Stage 2/3 (isSubmission: true)
+  const yamlSub = findAnswerFromLocalYaml({
+    questionLabel: 'Are you legally authorized to work in the United States?',
+    options: ['Yes', 'No'],
+    isSubmission: true,
+    isScanOnly: false,
+  });
+  assert.equal(yamlSub, null);
+
+  // qa_bank table strictly blocked in Stage 2/3 when no client applywizzId is supplied
+  const qaNoClient = await findAnswerFromQaBankTable({
+    questionLabel: 'Did you have any contracting responsibilities while employed with the government?',
+    options: ['Yes', 'No'],
+    isSubmission: true,
+    blockUniversalYaml: true,
+    applywizzId: '',
+  });
+  assert.equal(qaNoClient, null);
 });

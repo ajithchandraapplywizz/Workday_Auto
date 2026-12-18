@@ -237,7 +237,7 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
     let hasMore = true;
     while (hasMore) {
       const chunk = await queueDbRequest('batch_job_queue', {
-        query: `?select=id,applywizz_id,job_url,status,company,role_title,screenshot_path,job_id,attempt_count&limit=1000&offset=${offset}`,
+        query: `?select=id,applywizz_id,job_url,status,company,role_title,screenshot_path,job_id,attempt_count&status=eq.pending&limit=1000&offset=${offset}`,
       });
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       rows.push(...chunk);
@@ -251,7 +251,7 @@ export async function fetchQueueClusters({ minClients = 1, limit = 3, scanRunId 
       rows = [];
       while (hasMore) {
         const chunk = await queueDbRequest('batch_job_queue', {
-          query: `?select=applywizz_id,job_url,status,company,role_title,screenshot_path,job_id,attempt_count&limit=1000&offset=${offset}`,
+          query: `?select=applywizz_id,job_url,status,company,role_title,screenshot_path,job_id,attempt_count&status=eq.pending&limit=1000&offset=${offset}`,
         });
         if (!Array.isArray(chunk) || chunk.length === 0) break;
         rows.push(...chunk);
