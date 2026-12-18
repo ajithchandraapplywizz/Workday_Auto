@@ -7,17 +7,56 @@
 
 import { isRiskyMisclickButton, safeClick, readButtonName } from './safeClick.mjs';
 
-// ─── Fuzzy text matching ────────────────────────────────────────────────────
+// ─── Fuzzy text matching & Single-Word Token Reference ─────────────────────────
 // Score how well two strings match (0 = no match, 1 = exact)
 export function fuzzyScore(needle, haystack) {
-  const a = needle.toLowerCase().trim();
-  const b = haystack.toLowerCase().trim();
-  if (a === b) return 1;
-  if (b.includes(a) || a.includes(b)) return 0.8;
-  const aWords = a.split(/\s+/);
-  const bWords = b.split(/\s+/);
+  if (!needle || !haystack) return 0;
+  const aRaw = String(needle).toLowerCase().trim();
+  const bRaw = String(haystack).toLowerCase().trim();
+  if (aRaw === bRaw) return 1;
+
+  // Normalized (strip punctuation, apostrophes like bachelor's -> bachelors)
+  const normA = aRaw.replace(/[’'"]/g, '').replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normB = bRaw.replace(/[’'"]/g, '').replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (normA === normB) return 1;
+
+  // Direct containment (e.g. "Bachelors" inside "Bachelor of Science" or vice-versa)
+  if (normB.includes(normA) || normA.includes(normB)) return 0.95;
+
+  // Single-word reference matching for high-frequency Workday question tokens:
+  // e.g. "bachelor", "master", "yes", "no", "authorized", "referral"
+  const KEYWORD_ROOTS = [
+    'bachelor', 'master', 'doctor', 'phd', 'associate', 'high school',
+    'yes', 'no',
+    'authorized', 'authorization', 'sponsorship', 'citizen',
+    'veteran', 'disability', 'hispanic', 'latino',
+    'male', 'female', 'decline',
+    'referral', 'linkedin', 'indeed', 'glassdoor', 'website'
+  ];
+
+  for (const root of KEYWORD_ROOTS) {
+    const hasA = normA.includes(root);
+    const hasB = normB.includes(root);
+    if (hasA && hasB) {
+      return 0.93;
+    }
+  }
+
+  // Single word token reference: if needle has a core word (length >= 3) and it appears in haystack
+  const aWords = normA.split(/\s+/).filter(w => w.length >= 3);
+  const bWords = normB.split(/\s+/).filter(w => w.length >= 3);
+
+  const hasExactWordMatch = aWords.some(aw => bWords.includes(aw));
+  if (hasExactWordMatch) {
+    return 0.88;
+  }
+
   const overlap = aWords.filter(w => bWords.some(bw => bw.includes(w) || w.includes(bw)));
-  return overlap.length / Math.max(aWords.length, bWords.length) * 0.6;
+  if (overlap.length > 0) {
+    return (overlap.length / Math.max(aWords.length, bWords.length, 1)) * 0.75;
+  }
+
+  return 0;
 }
 
 /**
@@ -151,6 +190,12 @@ export async function repairBrokenLabelForAttributes(page) {
 
 export async function findField(page, entry) {
   const { selector, id, name, label, automationId } = entry;
+  // STRICT NO-TOUCH POLICY: Country Phone Code is auto-bound to Country selection at top
+  const isCountryCode = /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(entry.label || '')
+    || /countryphonecode|country-phone-code/i.test(entry.automationId || entry.id || '');
+  if (isCountryCode) {
+    return null;
+  }
   await repairBrokenLabelForAttributes(page).catch(() => {});
   const strategies = [
     // 1. data-automation-id (Workday highest-priority locator)
@@ -228,7 +273,23 @@ export async function findField(page, entry) {
   for (const strategy of strategies) {
     try {
       const el = await strategy();
-      if (el) return await resolveEditableControl(el);
+      if (el) {
+        const resolved = await resolveEditableControl(el);
+        if (resolved) {
+          const isCountryElement = await resolved.evaluate((node) => {
+            const blob = `${node.id || ''} ${node.name || ''} ${node.getAttribute('data-automation-id') || ''} ${node.getAttribute('aria-label') || ''} ${node.getAttribute('placeholder') || ''}`.toLowerCase();
+            if (blob.includes('countryphonecode') || blob.includes('country-phone-code') || (blob.includes('country') && blob.includes('code'))) return true;
+            const parent = node.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || node.parentElement;
+            const parentText = (parent?.textContent || '').toLowerCase();
+            return /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(parentText);
+          }).catch(() => false);
+          if (isCountryElement) {
+            console.log(`    ⏭️ [No-Touch Country Code Policy] findField rejected country phone code control for "${label}".`);
+            continue;
+          }
+        }
+        return resolved;
+      }
     } catch { /* try next */ }
   }
   return null;
@@ -418,7 +479,137 @@ export async function clickVisiblePromptOption(page, needles = []) {
   return chosen;
 }
 
+/**
+ * Click the FIRST valid visible prompt option in an open Workday listbox/popup.
+ * Used as fallback when typed search terms don't match Workday's prompt taxonomy (e.g. Field of Study).
+ * @param {import('playwright').Page} page
+ * @returns {Promise<string|null>}
+ */
+export async function clickFirstVisiblePromptOption(page) {
+  const evaluatedText = await page.evaluate(() => {
+    const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const riskyRe = /^(add|\+|add\s+another|create|delete|remove|clear|cancel|close)$/i;
+    const nodes = Array.from(document.querySelectorAll(
+      '[role="option"], [data-automation-id="promptOption"], [role="treeitem"], [data-automation-id="menuItem"], [role="listbox"] [role="checkbox"], [data-automation-id="promptOption"] [role="checkbox"]'
+    )).filter(el => {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (!(el.offsetWidth > 0 || el.getClientRects().length > 0)) return false;
+      const text = normalize(el.textContent);
+      if (!text || riskyRe.test(text)) return false;
+      if (el.tagName === 'BUTTON' && /^add\b/i.test(text)) return false;
+      if (/^select(\s+one)?$/i.test(text)) return false;
+      return true;
+    });
+
+    if (nodes.length === 0) return null;
+    const target = nodes[0];
+    const text = normalize(target.textContent);
+    target.click();
+    return text;
+  }).catch(() => null);
+
+  if (evaluatedText) return evaluatedText;
+
+  try {
+    const loc = page.locator('[role="option"]:visible, [data-automation-id="promptOption"]:visible, [role="treeitem"]:visible').first();
+    if (await loc.isVisible({ timeout: 800 }).catch(() => false)) {
+      const txt = (await loc.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      if (txt && !/^(add|\+|delete|remove|cancel|close)$/i.test(txt)) {
+        await loc.click({ force: true }).catch(() => loc.evaluate((el) => el.click()));
+        return txt;
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
 // ─── Searchable dropdown handler (Country Phone Code etc.) ──────────────────
+/**
+ * Safely and robustly types search text into a Workday popup searchbox or combobox.
+ * Prevents race conditions where dropdown mount / autofocus routines wipe the first
+ * 2-4 characters (e.g. typing "puter Science" instead of "Computer Science").
+ * Validates actual input value post-typing and auto-heals with atomic fill if truncated.
+ * @param {import('playwright').Page} page
+ * @param {import('playwright').Locator} [inputLocator]
+ * @param {string} text
+ * @param {object} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function safeTypeSearchBox(page, inputLocator, text, { delay = 35 } = {}) {
+  const searchTerm = String(text || '').trim();
+  if (!searchTerm) return false;
+
+  let input = inputLocator;
+  let isInputVisible = false;
+
+  if (input) {
+    isInputVisible = await input.isVisible({ timeout: 400 }).catch(() => false);
+  }
+
+  if (!isInputVisible) {
+    input = page.locator([
+      'input[role="searchbox"]:visible',
+      'input[type="search"]:visible',
+      '[data-automation-id*="searchBox"] input:visible',
+      '[data-automation-id*="promptSearch"] input:visible',
+      '[data-automation-id*="searchField"] input:visible',
+      'input[placeholder*="Search" i]:visible',
+      'input[aria-label*="Search" i]:visible',
+      'input[role="combobox"]:visible',
+    ].join(', ')).last();
+    isInputVisible = await input.isVisible({ timeout: 600 }).catch(() => false);
+  }
+
+  if (isInputVisible && input) {
+    await input.scrollIntoViewIfNeeded().catch(() => {});
+    await input.click({ force: true }).catch(() => {});
+    await input.focus().catch(() => {});
+    // Allow Workday autofocus/mount animation to settle so leading chars are never wiped
+    await page.waitForTimeout(180);
+
+    // Clean slate: clear and backspace
+    await input.fill('').catch(() => {});
+    await page.waitForTimeout(60);
+
+    // Type with controlled delay
+    await input.pressSequentially(searchTerm, { delay }).catch(async () => {
+      await input.fill(searchTerm).catch(() => {});
+    });
+    await page.waitForTimeout(150);
+
+    // Mandatory Post-Typing Verification & Truncation Self-Healing
+    let actualVal = await input.inputValue().catch(() => '');
+    const expectedPrefix = searchTerm.slice(0, Math.min(3, searchTerm.length)).toLowerCase();
+    const isTruncated = !actualVal || !actualVal.toLowerCase().startsWith(expectedPrefix);
+
+    if (isTruncated) {
+      console.warn(`    ⚠️ [safeTypeSearchBox] Truncated search input detected: "${actualVal}" (expected "${searchTerm}"). Healing with atomic fill...`);
+      await input.click({ force: true }).catch(() => {});
+      await input.focus().catch(() => {});
+      await page.waitForTimeout(80);
+      await input.fill('');
+      await input.fill(searchTerm);
+      await input.dispatchEvent('input').catch(() => {});
+      await input.dispatchEvent('change').catch(() => {});
+      await page.waitForTimeout(100);
+
+      // Trigger Workday internal filter event by dispatching End -> Space -> Backspace
+      await input.press('End').catch(() => {});
+      await page.keyboard.press('Space').catch(() => {});
+      await page.waitForTimeout(40);
+      await page.keyboard.press('Backspace').catch(() => {});
+    }
+    return true;
+  } else {
+    // If no search input found, send keyboard strokes with settle delay
+    await page.waitForTimeout(250);
+    await page.keyboard.type(searchTerm, { delay: Math.max(delay, 45) });
+    return true;
+  }
+}
+
 export async function handleSearchableDropdown(page, trigger, searchTerm, optionText, options = {}) {
   const timeout = options.timeout || 8000;
   try {
@@ -447,12 +638,7 @@ export async function handleSearchableDropdown(page, trigger, searchTerm, option
 
     const isSearchBoxVisible = await searchInput.isVisible({ timeout: 400 }).catch(() => false);
     if (isSearchBoxVisible) {
-      await searchInput.scrollIntoViewIfNeeded().catch(() => {});
-      await searchInput.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(80);
-      await searchInput.fill('');
-      await page.waitForTimeout(50);
-      await searchInput.pressSequentially(searchTerm, { delay: 40 });
+      await safeTypeSearchBox(page, searchInput, searchTerm, { delay: 40 });
     } else {
       let isInput = false;
       try {
@@ -460,15 +646,9 @@ export async function handleSearchableDropdown(page, trigger, searchTerm, option
       } catch {}
 
       if (isInput) {
-        await trigger.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(80);
-        await trigger.fill('');
-        await page.waitForTimeout(50);
-        await trigger.pressSequentially(searchTerm, { delay: 40 });
+        await safeTypeSearchBox(page, trigger, searchTerm, { delay: 40 });
       } else {
-        // Wait for dropdown animation to settle before sending raw keystrokes
-        await page.waitForTimeout(300);
-        await page.keyboard.type(searchTerm, { delay: 50 });
+        await safeTypeSearchBox(page, null, searchTerm, { delay: 45 });
       }
     }
 
@@ -546,13 +726,7 @@ export async function typeAndClickOption(page, fieldLoc, searchText) {
     'input[aria-label*="Search" i]:visible',
     'input[role="combobox"]:visible',
   ].join(', ')).last();
-  if (await search.isVisible({ timeout: 900 }).catch(() => false)) {
-    await search.click({ force: true }).catch(() => {});
-    await search.fill('');
-    await search.pressSequentially(needle, { delay: 35 });
-  } else {
-    await page.keyboard.type(needle, { delay: 35 });
-  }
+  await safeTypeSearchBox(page, search, needle, { delay: 35 });
 
   await page.waitForTimeout(400);
   try {
@@ -560,7 +734,7 @@ export async function typeAndClickOption(page, fieldLoc, searchText) {
       const q = String(n || '').toLowerCase();
       return Array.from(document.querySelectorAll('[role="option"], [data-automation-id="promptOption"], [role="treeitem"]'))
         .some((el) => (el.textContent || '').toLowerCase().includes(q) && (el.offsetParent !== null || el.getClientRects().length > 0));
-    }, needle, { timeout: 1500 });
+    }, needle, { timeout: 600 });
   } catch { /* list may still be open */ }
 
   let selected = await clickVisiblePromptOption(page, [needle]);
@@ -570,7 +744,7 @@ export async function typeAndClickOption(page, fieldLoc, searchText) {
     const opt = page.locator('[role="option"], [data-automation-id="promptOption"], [role="treeitem"]')
       .filter({ hasText: re })
       .first();
-    if (await opt.isVisible({ timeout: 1500 }).catch(() => false)) {
+    if (await opt.isVisible({ timeout: 600 }).catch(() => false)) {
       selected = (await opt.innerText().catch(() => needle)).replace(/\s+/g, ' ').trim() || needle;
       await opt.click({ force: true }).catch(() => opt.evaluate((el) => el.click()));
     } else {
@@ -706,7 +880,9 @@ export async function handleDropdown(page, element, value, label) {
 
       if (bestMatch && bestScore >= 0.3) {
         await bestMatch.click();
-        await page.waitForTimeout(500);
+        await page.waitForTimeout(200);
+        await page.keyboard.press('Enter').catch(() => {});
+        await page.waitForTimeout(300);
         try { await page.waitForLoadState('networkidle', { timeout: 3000 }); } catch {}
 
         const optVerified = await verifyDropdownFilled(page, element, value);
@@ -749,7 +925,9 @@ export async function handleDropdown(page, element, value, label) {
 
     if (bestMatch && bestScore >= 0.3) {
       await bestMatch.click();
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(200);
+      await page.keyboard.press('Enter').catch(() => {});
+      await page.waitForTimeout(400);
       const verified = await verifyDropdownFilled(page, element, value);
       return { success: verified, method: verified ? 'click-scan' : 'click-scan-unverified', score: bestScore };
     }

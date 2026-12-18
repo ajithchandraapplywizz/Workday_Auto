@@ -7,7 +7,7 @@ import { resolve, dirname } from 'path';
 import { existsSync } from 'fs';
 import { getWorkdayTenant, extractWorkdayCompanyName } from './discovery.mjs';
 import { waitForDomSettled } from './workdayDom.mjs';
-import { isSupabaseConfigured, upsertSupabaseApplication, hasClientAppliedToCompany } from './supabaseClient.mjs';
+import { isSupabaseConfigured, upsertSupabaseApplication, hasClientAppliedToCompany, recordClientAppliedCompany } from './supabaseClient.mjs';
 
 let inMemoryHistory = { clients: [] };
 
@@ -32,11 +32,21 @@ function clientKey(profile = {}, tenant = '') {
 }
 
 /**
- * Clean up Workday URLs: strip sub-paths like /apply/applyManually, /applicationSubmitted, and normalize comma encodings.
+ * Normalize foreign Workday locale prefixes (/es/, /fr/, /de/, etc.) to /en-US/.
+ */
+export function normalizeWorkdayLocaleUrl(rawUrl = '') {
+  if (!rawUrl) return '';
+  return String(rawUrl)
+    .trim()
+    .replace(/(\.myworkdayjobs\.com)\/(?!en-US\/|en\/)([a-z]{2}(?:-[a-z]{2})?)\//i, '$1/en-US/');
+}
+
+/**
+ * Clean up Workday URLs: strip sub-paths like /apply/applyManually, /applicationSubmitted, normalize locale, and normalize comma encodings.
  */
 export function normalizeJobUrl(rawUrl = '') {
   if (!rawUrl) return '';
-  let url = String(rawUrl).trim();
+  let url = normalizeWorkdayLocaleUrl(rawUrl);
   url = url.replace(/\/(apply(\/.*)?|applicationSubmitted(\/.*)?|jobTasks(\/.*)?)$/i, '');
   url = url.replace(/%2C/gi, ',');
   return url;
@@ -129,6 +139,8 @@ export async function recordClientApplication(profile = {}, meta = {}) {
   await saveHistory(doc);
   if (isSupabaseConfigured() && applywizzId && url) {
     const status = normalizeApplicationStatus(meta.status, meta);
+    const isDirect = Boolean(profile._isDirectSubmission || profile.isDirectSubmission || meta.isDirectSubmission);
+    const isFinal = Boolean(meta.isFinalAttempt);
     await upsertSupabaseApplication({
       applywizzId,
       jobUrl: url,
@@ -136,8 +148,15 @@ export async function recordClientApplication(profile = {}, meta = {}) {
       roleTitle,
       status,
       failureReason: meta.failureReason || '',
-    }).then(() => console.log(`  ✓ Supabase application recorded: ${status} ← ${url} [Company: ${company || 'N/A'}, Role: ${roleTitle || 'N/A'}]`))
-      .catch((err) => console.log(`  ⚠️  Supabase application save skipped: ${err.message?.slice(0, 120) || err}`));
+      isDirectSubmission: isDirect,
+      isFinalAttempt: isFinal,
+    }).then(async () => {
+      console.log(`  ✓ Supabase application recorded: ${status} ← ${url} [Company: ${company || 'N/A'}, Role: ${roleTitle || 'N/A'}]`);
+      if (status === 'submitted' && company) {
+        const email = profile.personal?.email || profile.personal?.company_email || profile.company_email || '';
+        await recordClientAppliedCompany(applywizzId, company, email).catch(() => {});
+      }
+    }).catch((err) => console.log(`  ⚠️  Supabase application save skipped: ${err.message?.slice(0, 120) || err}`));
   }
   return row;
 }
@@ -163,9 +182,10 @@ export async function hasPriorApplicationForCompany(applywizzId, companyName, pr
   });
   if (localMatch) return true;
 
-  // 2. Check Supabase applications table
+  // 2. Check Supabase applications / clients.applied_companies (keyed by AWL-ID + email)
   if (cleanId && cleanComp) {
-    const fromSupabase = await hasClientAppliedToCompany(cleanId, cleanComp);
+    const candidateEmail = profile?.personal?.email || profile?.personal?.company_email || profile?.company_email || profile?.email || '';
+    const fromSupabase = await hasClientAppliedToCompany(cleanId, cleanComp, candidateEmail);
     if (fromSupabase) return true;
   }
 

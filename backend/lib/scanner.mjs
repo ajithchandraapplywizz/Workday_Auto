@@ -13,13 +13,14 @@
  * 5. css path fallback
  */
 
-import { chromium } from 'playwright';
+import { chromium } from './stealthBrowser.mjs';
 import { writeFile, mkdir } from 'fs/promises';
 import { resolve } from 'path';
-import { discoverApplicationForm, detectATS, isWorkdayWizardVisible, isWorkdayJobPageMissing } from './discovery.mjs';
+import { discoverApplicationForm, detectATS, isWorkdayWizardVisible, isWorkdayJobPageMissing, isWorkdayAlreadyApplied } from './discovery.mjs';
 import { handleWorkday } from './workday.mjs';
 import { normalizeLabel } from './qaStore.mjs';
-import { registerActiveBrowser, unregisterActiveBrowser } from './browserLifecycle.mjs';
+import { registerActiveBrowser, unregisterActiveBrowser, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { normalizeWorkdayLocaleUrl } from './applicationHistory.mjs';
 
 // ─── Submit button patterns ────────────────────────────────────────────────
 const SUBMIT_PATTERNS = [
@@ -58,7 +59,7 @@ export function slugify(url) {
 export function discoverFieldsInDOM(container = document) {
   const root = container || document;
   const nodes = root.querySelectorAll(
-    'input, select, textarea, [role="combobox"], [role="radiogroup"], [role="radio"], [role="checkbox"], [contenteditable="true"], [data-automation-id="select-widget"]'
+    'input, select, textarea, [role="combobox"], [role="radiogroup"], [role="radio"], [role="checkbox"], [contenteditable="true"], [data-automation-id="select-widget"], [data-automation-id="selectWidget"], [data-automation-id="selectOne"], [data-automation-id*="select" i], button[aria-haspopup="listbox"], button[aria-haspopup="true"]'
   );
 
   function isVisible(el) {
@@ -273,7 +274,9 @@ export function discoverFieldsInDOM(container = document) {
     if (role === 'combobox') return 'select';
     if (role === 'checkbox') return 'checkbox';
     if (role === 'radiogroup' || role === 'radio') return 'radio';
-    if (el.getAttribute('data-automation-id') === 'select-widget') return 'select';
+    const autoId = (el.getAttribute('data-automation-id') || '').toLowerCase();
+    if (autoId === 'select-widget' || autoId === 'selectwidget' || autoId === 'selectone' || autoId === 'select-one') return 'select';
+    if (el.getAttribute('aria-haspopup') === 'listbox' || el.getAttribute('aria-haspopup') === 'true') return 'select';
     if (el.tagName.toLowerCase() === 'select') return 'select';
     if (el.tagName.toLowerCase() === 'textarea') return 'textarea';
     if (el.type) return el.type === 'select-one' ? 'select' : el.type;
@@ -283,14 +286,14 @@ export function discoverFieldsInDOM(container = document) {
 
   const fields = [];
   for (const el of nodes) {
-    if (el.getAttribute('data-automation-id') === 'beecatcher' || el.name === 'website') continue;
-    const type = classifyFieldType(el);
-    if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type) && el.getAttribute('data-automation-id') !== 'select-widget') continue;
-    if (!isVisible(el)) continue;
-
     const automationId = el.getAttribute('data-automation-id')
       || el.closest('[data-automation-id]')?.getAttribute('data-automation-id')
       || '';
+    if (automationId === 'beecatcher' || el.name === 'website') continue;
+    const type = classifyFieldType(el);
+    const isCustomSelect = /select-?widget|select-?one/i.test(automationId) || el.getAttribute('aria-haspopup') === 'listbox';
+    if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type) && !isCustomSelect) continue;
+    if (!isVisible(el)) continue;
     const key = resolveStableKey(el);
     const label = getLabelText(el) || '';
     const id = el.id || '';
@@ -317,11 +320,48 @@ export function discoverFieldsInDOM(container = document) {
       disabled: Boolean(el.disabled || el.readOnly),
     };
 
-    if (type === 'select' && el.tagName.toLowerCase() === 'select') {
-      field.options = Array.from(el.options || []).map(o => ({
-        value: o.value,
-        text: o.textContent.trim(),
-      })).filter(o => o.value !== '');
+    if (type === 'select' || controlType === 'custom-dropdown') {
+      if (el.tagName.toLowerCase() === 'select') {
+        field.options = Array.from(el.options || []).map(o => ({
+          value: o.value,
+          text: o.textContent.trim(),
+        })).filter(o => o.value !== '');
+      } else {
+        const container = el.closest('[data-automation-id*="formField"], [role="group"], fieldset') || el.parentElement;
+        const liveOpts = container ? container.querySelectorAll('[role="option"], [data-automation-id="promptOption"]') : [];
+        if (liveOpts.length > 0) {
+          field.options = Array.from(liveOpts).map(o => ({
+            value: o.getAttribute('data-value') || o.textContent.trim(),
+            text: o.textContent.trim()
+          })).filter(o => o.text);
+        } else {
+          // Standard Workday option enums based on field label
+          const norm = (label || '').toLowerCase();
+          let stdOpts = [];
+          if (/how did you hear|source/i.test(norm) && !/phone|device|code/i.test(norm)) {
+            stdOpts = ['LinkedIn', 'Indeed', 'Glassdoor', 'Other'];
+          } else if (/phone\s*(device)?\s*type|device\s*type/i.test(norm)) {
+            stdOpts = ['Mobile', 'Landline', 'Home', 'Work'];
+          } else if (/^country/i.test(norm.replace(/\*+/g, '').trim())) {
+            stdOpts = ['United States of America', 'Canada', 'United Kingdom', 'India', 'Australia'];
+          } else if (/country.*phone.*code|phone.*country.*code/i.test(norm)) {
+            stdOpts = ['United States of America (+1)', 'Canada (+1)', 'United Kingdom (+44)', 'India (+91)'];
+          } else if (/gender|sex/i.test(norm)) {
+            stdOpts = ['Male', 'Female', 'Decline to self-identify'];
+          } else if (/hispanic|latino/i.test(norm)) {
+            stdOpts = ['Yes', 'No', 'Decline to self-identify'];
+          } else if (/veteran/i.test(norm)) {
+            stdOpts = ['I am not a protected veteran', 'I identify as one or more of the classifications of protected veteran', 'I do not wish to self-identify'];
+          } else if (/disability/i.test(norm)) {
+            stdOpts = ['Yes, I have a disability, or have a history/record of having a disability', 'No, I do not have a disability, or have a history/record of having a disability', 'I do not wish to answer'];
+          } else if (/authorized|authorization|sponsorship|visa|over\s*18|age|previously|former|prior|non-compete|convicted|felony|agree|consent|certify/i.test(norm) || /^(are you|have you|will you|do you|is your|were you|did you|can you)\b/i.test(norm)) {
+            stdOpts = ['Yes', 'No'];
+          }
+          if (stdOpts.length > 0) {
+            field.options = stdOpts.map(t => ({ value: t, text: t }));
+          }
+        }
+      }
     }
 
     if (controlType === 'checkbox-group') {
@@ -396,17 +436,11 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
   const ownBrowser = !existingBrowser;
   const browser = existingBrowser || await chromium.launch({
     headless: Boolean(headless),
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-infobars',
-      '--disable-dev-shm-usage',
-      '--window-size=1280,900',
-    ],
+    channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
+    args: LEAN_CHROMIUM_ARGS,
   });
   if (ownBrowser) {
-    registerActiveBrowser(browser);
+    registerActiveBrowser(browser, { role: 'scan' });
   }
   const context = existingContext || (existingBrowser ? await browser.newContext() : await browser.newContext({
     viewport: { width: 1280, height: 900 },
@@ -420,9 +454,11 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
   const page = existingPage || await context.newPage();
 
   try {
+    // Sanitize foreign Workday locale prefixes (/es/, /fr/, /de/, etc.) to /en-US/ before navigation
+    const sanitizedUrl = typeof url === 'string' ? normalizeWorkdayLocaleUrl(url) : url;
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.goto(sanitizedUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
       // Patiently wait for loading spinner / progress bar / skeleton to detach
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
@@ -436,12 +472,43 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
           Array.from(document.querySelectorAll('a, button')).some(el => /^\s*(apply|apply now|apply for this job|continue application)\s*$/i.test((el.textContent || '').trim()))
         );
         const hasWizard = Boolean(
-          document.querySelector('button[data-automation-id="pageFooterNextButton"], button:has-text("Save and Continue"), input[data-automation-id="legalNameSection_firstName"]')
+          document.querySelector('button[data-automation-id="pageFooterNextButton"], input[data-automation-id="legalNameSection_firstName"]') || Array.from(document.querySelectorAll('button')).some(b => /save\s*(?:and|&)\s*continue/i.test(b.textContent || ''))
         );
-        const hasExpired = /doesn'?t exist|expired|not found|\berror 404\b|closed|filled/i.test(t);
+        const hasExpired = /(?:doesn'?t|does not) exist|expired|not found|\b(?:error\s*)?404\b|closed|filled|no longer available/i.test(t);
         return hasApply || hasWizard || hasExpired || t.length > 150;
       }, { timeout: 20000 }).catch(() => {});
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(1000).catch(() => {});
+    }
+
+    if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+      console.log(`   ❌ [Scanner] Page closed during initial navigation (dead/expired target): ${url}`);
+      return {
+        url,
+        original_url: url,
+        jobMissing: true,
+        jobExpired: true,
+        reason: 'job_expired_or_not_found',
+        field_count: 0,
+        fields: [],
+        submit_buttons: [],
+      };
+    }
+
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log(`   ℹ️ [Scanner] Candidate has ALREADY APPLIED to this job — skipping scan: ${url}`);
+      return {
+        url: page.url(),
+        original_url: url,
+        jobMissing: false,
+        jobExpired: false,
+        alreadyApplied: true,
+        reason: 'already_applied',
+        title: await page.title().catch(() => ''),
+        scanned_at: new Date().toISOString(),
+        field_count: 0,
+        fields: [],
+        submit_buttons: [],
+      };
     }
 
     if (await isWorkdayJobPageMissing(page)) {
@@ -461,9 +528,29 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     let formUrl = url;
 
     // Step 1: Discover application form (clicks Apply -> Use My Last Application / Apply Manually on Workday)
+    const isScanRun = profile?._isSubmitter !== true && profile?._isSubmission !== true;
+    if (isScanRun && profile && typeof profile === 'object') {
+      profile._isScanning = true;
+    }
     console.log(`   Discovering application form for ${ats}...`);
-    const foundForm = await discoverApplicationForm(page, url, { mode, profile });
+    const foundForm = await discoverApplicationForm(page, url, { mode, profile, isScan: isScanRun });
     if (foundForm && typeof foundForm === 'object' && foundForm.ok === false) {
+      if (foundForm.reason === 'already_applied') {
+        console.log(`   ℹ️ [Scanner] Candidate has ALREADY APPLIED to this job: ${url}`);
+        return {
+          url: page.url(),
+          original_url: url,
+          jobMissing: false,
+          jobExpired: false,
+          alreadyApplied: true,
+          reason: 'already_applied',
+          title: await page.title().catch(() => ''),
+          scanned_at: new Date().toISOString(),
+          field_count: 0,
+          fields: [],
+          submit_buttons: [],
+        };
+      }
       console.log(`   ❌ Job unapplyable / expired: ${foundForm.reason} (${foundForm.message})`);
       return {
         url: page.url(),
@@ -480,14 +567,27 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     }
     if (foundForm) formUrl = typeof foundForm === 'string' ? foundForm : page.url();
 
+    // Stage 1 (Scan Mode) strictly uses Apply Manually / Use My Last Application, never Autofill with Resume.
+    // Only invoke Autofill with Resume upload handler when NOT in scan mode.
+    const isScanOnlyMode = Boolean(
+      isScanRun || mode === 'scan' || mode === 'scanner' || mode === 'interactive'
+      || profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || profile?._scanMode
+    );
+    if (!isScanOnlyMode) {
+      try {
+        const { handleAutofillWithResumeUpload } = await import('./engine.mjs');
+        await handleAutofillWithResumeUpload(page, profile || {});
+      } catch {}
+    }
+
     // Step 2: Authenticate if Workday
     if (ats === 'workday') {
       if (await isWorkdayWizardVisible(page)) {
         console.log('   Already on Workday application form wizard — skipping authentication.');
         try { await page.waitForLoadState('networkidle', { timeout: 3000 }); } catch {}
-        await page.waitForTimeout(600);
+        await page.waitForTimeout(600).catch(() => {});
         try {
-          await page.waitForSelector('input:not([type="hidden"]), select, textarea, button[data-automation-id="pageFooterNextButton"]', { timeout: 15000 });
+          await page.waitForSelector('input:not([type="hidden"]), select, textarea, [data-automation-id*="formField"]', { timeout: 15000 });
         } catch {}
       } else {
         console.log(`   Authenticating on Workday (${mode} mode) before scanning form fields...`);
@@ -498,23 +598,49 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
           profile,
         });
 
-        if (!authOk || authOk === 'mailbox_not_connected') {
-          console.log('   ⚠️  Workday authentication was not completed — skipping premature gateway scan.');
+        if (authOk === 'already_applied' || await isWorkdayAlreadyApplied(page)) {
+          console.log(`   ℹ️ [Scanner] Candidate has ALREADY APPLIED to this job after auth: ${url}`);
           return {
             url: page.url(),
             original_url: url,
-            title: await page.title(),
+            jobMissing: false,
+            jobExpired: false,
+            alreadyApplied: true,
+            reason: 'already_applied',
+            title: await page.title().catch(() => ''),
+            scanned_at: new Date().toISOString(),
+            field_count: 0,
+            fields: [],
+            submit_buttons: [],
+          };
+        }
+
+        const isAuthFailed = !authOk ||
+          authOk === 'auth_failed' ||
+          authOk === 'mailbox_not_connected' ||
+          authOk === false ||
+          (typeof authOk === 'object' && (authOk.isZohoNotConnected || authOk.status === 'zoho_not_connected' || authOk.status === 'auth_failed' || authOk.reason === 'zoho mail not connected' || authOk.reason === 'mailbox_not_connected' || authOk.success === false));
+
+        if (isAuthFailed) {
+          const isZohoIssue = authOk === 'mailbox_not_connected' || Boolean(authOk?.isZohoNotConnected || authOk?.status === 'zoho_not_connected' || authOk?.reason === 'zoho mail not connected' || authOk?.reason === 'mailbox_not_connected');
+          const reasonLabel = isZohoIssue ? 'zoho mail not connected' : 'auth_failed';
+          console.log(`   ⚠️  Workday authentication was not completed (${reasonLabel}) — skipping premature gateway scan.`);
+          return {
+            url: page.url(),
+            original_url: url,
+            title: await page.title().catch(() => ''),
             scanned_at: new Date().toISOString(),
             field_count: 0,
             fields: [],
             submit_buttons: [],
             authFailed: true,
-            authReason: authOk === 'mailbox_not_connected' ? 'mailbox_not_connected' : 'auth_failed',
+            authReason: reasonLabel,
+            isZohoNotConnected: isZohoIssue,
           };
         }
 
         try { await page.waitForLoadState('networkidle', { timeout: 3000 }); } catch {}
-        await page.waitForTimeout(600);
+        await page.waitForTimeout(600).catch(() => {});
         try {
           await page.waitForSelector('input:not([type="hidden"]), select, textarea, [data-automation-id*="form"], [data-automation-id*="page"], [data-automation-id*="Section"], button[data-automation-id="pageFooterNextButton"]', { timeout: 15000 });
         } catch {}
@@ -525,7 +651,11 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     const pageTitle = await page.title();
 
     // Extract all form fields via updated discovery priority
-    const fields = await discoverFields(page);
+    let fields = await discoverFields(page);
+    if (fields.length === 0) {
+      await page.waitForTimeout(2500).catch(() => {});
+      fields = await discoverFields(page);
+    }
 
     // Detect submit buttons
     const submitButtons = await page.evaluate(() => {
@@ -585,10 +715,10 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
     });
 
     if (!keepOpen) {
-      await context.close();
+      await context.close().catch(() => {});
       if (ownBrowser) {
         unregisterActiveBrowser(browser);
-        await browser.close();
+        await browser.close().catch(() => {});
       }
     }
     return scan;
@@ -596,11 +726,25 @@ export async function scanForm(url, { formsDir, browser: existingBrowser, contex
   } catch (err) {
     console.error(`❌ Scan failed: ${err.message}`);
     if (!keepOpen) {
-      await context.close();
+      await context.close().catch(() => {});
       if (ownBrowser) {
         unregisterActiveBrowser(browser);
-        await browser.close();
+        await browser.close().catch(() => {});
       }
+    }
+
+    if (err?.message?.includes('Target page, context or browser has been closed') || page?.isClosed?.()) {
+      console.warn(`   ⚠️ [Scanner] Target page/browser closed during scan — treating as dead/expired URL: ${url}`);
+      return {
+        url,
+        original_url: url,
+        jobMissing: true,
+        jobExpired: true,
+        reason: 'job_expired_or_not_found',
+        field_count: 0,
+        fields: [],
+        submit_buttons: [],
+      };
     }
     throw err;
   }

@@ -285,7 +285,7 @@ export function resolveLocationAndCountry(stateOrLoc = '', city = '', contextBlo
  */
 export async function analyzeLocationWithAi(locationStr = '', contextText = '') {
   try {
-    const { openRouterChat, isOpenRouterEnabled } = await import('./openRouterLlm.mjs');
+    const { openRouterChat, isOpenRouterEnabled } = await import('./claudeLlm.mjs');
     if (!isOpenRouterEnabled() || !locationStr.trim()) return null;
     const res = await openRouterChat({
       messages: [
@@ -334,7 +334,7 @@ export function extractContactFromResumeText(text = '') {
     /(?:phone|mobile|cell|tel(?:ephone)?)\s*[:\-]?\s*([+\d\s().-]{10,24})/i,
   );
   const barePhone = blob.match(
-    /\b(?:\+1[\s.-]?)?(?:\(\s*[2-9]\d{2}\s*\)|[2-9]\d{2})[\s.-]?\d{3}[\s.-]?\d{4}\b/,
+    /(?:^|[^\d+])(?:\+?1[\s.-]*)?(?:\(\s*[2-9]\d{2}\s*\)|[2-9]\d{2})[\s.-]?\d{3}[\s.-]?\d{4}\b/,
   );
   const phoneRaw = labeledPhone?.[1] || barePhone?.[0] || '';
   const plain = formatPlainUsPhone(phoneRaw);
@@ -457,16 +457,17 @@ export async function persistClientAddressToSupabase(profile = {}) {
 
     if (entries.length > 0) {
       await upsertSupabaseAnswers(applywizzId, entries).catch(() => {});
-      console.log(`    💾 Saved ${entries.length} address/contact field(s) to Supabase for ${applywizzId}`);
+      if (process.env.VERBOSE_LOGS === 'true') {
+        console.log(`    💾 Saved ${entries.length} address/contact field(s) to Supabase for ${applywizzId}`);
+      }
     }
 
     const loc = [p.city, p.state, p.country].filter(Boolean).join(', ');
-    if (loc) {
-      await upsertSupabaseClient({
-        applywizzId,
-        latestJobLocation: loc,
-        mobileNumber: p.phone || '',
-      }).catch(() => {});
+    const clientPayload = { applywizzId };
+    if (loc) clientPayload.latestJobLocation = loc;
+    if (p.phone) clientPayload.mobileNumber = p.phone;
+    if (Object.keys(clientPayload).length > 1) {
+      await upsertSupabaseClient(clientPayload).catch(() => {});
     }
     return true;
   } catch (err) {
@@ -615,15 +616,25 @@ export async function ensureWorkdayContactFromClient(profile = {}) {
   p.phone_device_type = p.phone_device_type || qa['phone device type'] || qa['device type'] || 'Mobile';
 
   const countryHint = `${p.country} ${p.country_phone_code}`;
-  const rawPhone = p.phone || qa['phone number'] || qa.phone || profile._applyWizzClientContext?.additional_information?.primary_phone || profile._applyWizzClientContext?.client?.callable_phone || '';
+  const rawPhone = (p.phone && digitsOnly(p.phone).length >= 7 ? p.phone : '')
+    || (p.mobile_number && digitsOnly(p.mobile_number).length >= 7 ? p.mobile_number : '')
+    || (profile._dbClient?.mobile_number && digitsOnly(profile._dbClient.mobile_number).length >= 7 ? profile._dbClient.mobile_number : '')
+    || (profile._dbClient?.phone && digitsOnly(profile._dbClient.phone).length >= 7 ? profile._dbClient.phone : '')
+    || profile._applyWizzClientContext?.additional_information?.primary_phone
+    || profile._applyWizzClientContext?.client?.callable_phone
+    || profile._applyWizzClientContext?.client?.phone
+    || (qa['phone number'] && digitsOnly(qa['phone number']).length >= 7 ? qa['phone number'] : '')
+    || (qa.phone && digitsOnly(qa.phone).length >= 7 ? qa.phone : '')
+    || '';
   const fromApi = normalizePhoneForCountry(rawPhone, countryHint);
-  if (fromApi && fromApi.length >= 10) {
-    p.phone = fromApi;
+  if (fromApi && digitsOnly(fromApi).length >= 7) {
+    p.phone = digitsOnly(fromApi).slice(-10);
+    p.mobile_number = p.phone;
   }
 
   let phone = normalizePhoneForCountry(p.phone || '', countryHint);
   const usJob = /united states|usa|\+\s*1\b/i.test(countryHint);
-  if (!phone || phone.length < 10) {
+  if (!phone || digitsOnly(phone).length < 10) {
     if (usJob && isUsTenDigitPhone(formatPlainUsPhone(phone))) {
       phone = formatPlainUsPhone(phone);
     } else if (usJob) {
@@ -639,7 +650,12 @@ export async function ensureWorkdayContactFromClient(profile = {}) {
       });
     }
   }
-  if (phone) p.phone = phone;
+  if (phone) {
+    const cleanDigits = digitsOnly(phone).slice(-10);
+    p.phone = cleanDigits;
+    p.mobile_number = cleanDigits;
+    profile.phone = cleanDigits;
+  }
 
   if (p.phone_extension == null || p.phone_extension === '') {
     p.phone_extension = '';
@@ -665,21 +681,265 @@ export function resolvePostalForWorkday(profile = {}, indiaFallback) {
   const usZip = String(profile?.personal?.postal_code || '').trim();
 
   if (isUs) {
-    if (/^\d{5}(-\d{4})?$/.test(usZip)) {
-      return usZip.slice(0, 5);
-    }
     const state = String(profile?.personal?.state || profile?.qa_answers?.state || '').toLowerCase();
     const city = String(profile?.personal?.city || profile?.qa_answers?.city || '').toLowerCase();
 
-    if (state.includes('tx') || state.includes('texas') || city.includes('irving') || city.includes('dallas') || city.includes('austin') || city.includes('houston')) return '75038';
-    if (state.includes('ma') || state.includes('massachusetts') || city.includes('boston')) return '02108';
-    if (state.includes('ca') || state.includes('california') || city.includes('san francisco')) return '94102';
+    if (state.includes('pa') || state.includes('pennsylvania') || city.includes('york') || city.includes('pittsburgh')) {
+      if (!/^(15|16|17|18|19)\d{3}$/.test(usZip)) return '17401';
+    }
+
+    if (/^\d{5}(-\d{4})?$/.test(usZip)) {
+      return usZip.slice(0, 5);
+    }
+
+    // Accurate city-to-zip mappings
+    if (city.includes('dallas')) return '75201';
+    if (city.includes('austin')) return '78701';
+    if (city.includes('houston')) return '77002';
+    if (city.includes('irving')) return '75038';
+    if (city.includes('san antonio')) return '78201';
+    if (city.includes('fort worth')) return '76102';
+    if (city.includes('boston')) return '02108';
+    if (city.includes('san francisco')) return '94102';
+    if (city.includes('los angeles')) return '90012';
+    if (city.includes('san jose')) return '95113';
+    if (city.includes('new york') || city.includes('brooklyn') || city.includes('manhattan')) return '10001';
+    if (city.includes('seattle')) return '98101';
+    if (city.includes('chicago')) return '60601';
+    if (city.includes('atlanta')) return '30303';
+    if (city.includes('denver')) return '80202';
+    if (city.includes('detroit')) return '48226';
+    if (city.includes('nashville')) return '37201';
+    if (city.includes('charlotte')) return '28202';
+    if (city.includes('portland')) return '97201';
+    if (city.includes('philadelphia')) return '19102';
+    if (city.includes('phoenix')) return '85001';
+    if (city.includes('york')) return '17401';
+    if (city.includes('pittsburgh')) return '15201';
+
+    if (state.includes('pa') || state.includes('pennsylvania')) return '17401';
+    if (state.includes('tx') || state.includes('texas')) return '75201';
+    if (state.includes('ma') || state.includes('massachusetts')) return '02108';
+    if (state.includes('ca') || state.includes('california')) return '94102';
     if (state.includes('ny') || state.includes('new york')) return '10001';
-    if (state.includes('wa') || state.includes('washington') || city.includes('seattle')) return '98101';
-    if (state.includes('il') || state.includes('illinois') || city.includes('chicago')) return '60601';
-    return '75038';
+    if (state.includes('wa') || state.includes('washington')) return '98101';
+    if (state.includes('il') || state.includes('illinois')) return '60601';
+    if (state.includes('fl') || state.includes('florida')) return '33101';
+    if (state.includes('tn') || state.includes('tennessee')) return '37201';
+    if (state.includes('nc') || state.includes('north carolina')) return '28202';
+    if (state.includes('or') || state.includes('oregon')) return '97201';
+    return '75201';
   }
 
   if (typeof indiaFallback === 'function') return indiaFallback(profile);
   return usZip || '500001';
+}
+
+export const US_STATE_ZIP_PREFIXES = {
+  MA: ['01', '02'],
+  RI: ['02'],
+  NH: ['03'],
+  ME: ['03', '04'],
+  VT: ['05'],
+  CT: ['06'],
+  NJ: ['07', '08'],
+  NY: ['10', '11', '12', '13', '14'],
+  PA: ['15', '16', '17', '18', '19'],
+  DE: ['19'],
+  DC: ['20'],
+  MD: ['20', '21'],
+  VA: ['22', '23', '24'],
+  WV: ['24', '25', '26'],
+  NC: ['27', '28'],
+  SC: ['29'],
+  GA: ['30', '31', '39'],
+  FL: ['32', '33', '34'],
+  AL: ['35', '36'],
+  TN: ['37', '38'],
+  MS: ['38', '39'],
+  KY: ['40', '41', '42'],
+  OH: ['43', '44', '45'],
+  IN: ['46', '47'],
+  MI: ['48', '49'],
+  IA: ['50', '51', '52'],
+  WI: ['53', '54'],
+  MN: ['55', '56'],
+  SD: ['57'],
+  ND: ['58'],
+  MT: ['59'],
+  IL: ['60', '61', '62'],
+  MO: ['63', '64', '65'],
+  KS: ['66', '67'],
+  NE: ['68', '69'],
+  LA: ['70', '71'],
+  AR: ['71', '72'],
+  OK: ['73', '74'],
+  TX: ['75', '76', '77', '78', '79', '88'],
+  CO: ['80', '81'],
+  WY: ['82', '83'],
+  ID: ['83'],
+  UT: ['84'],
+  AZ: ['85', '86'],
+  NM: ['87', '88'],
+  NV: ['88', '89'],
+  CA: ['90', '91', '92', '93', '94', '95', '96'],
+  HI: ['96'],
+  OR: ['97'],
+  WA: ['98', '99'],
+  AK: ['99'],
+};
+
+export const US_STATE_DEFAULT_ZIPS = {
+  AL: '36104', AK: '99801', AZ: '85001', AR: '72201', CA: '94203',
+  CO: '80202', CT: '06103', DE: '19901', FL: '32301', GA: '30303',
+  HI: '96813', ID: '83702', IL: '62701', IN: '46204', IA: '50309',
+  KS: '66603', KY: '40601', LA: '70802', ME: '04330', MD: '21401',
+  MA: '02108', MI: '48933', MN: '55102', MS: '39201', MO: '65101',
+  MT: '59601', NE: '68502', NV: '89701', NH: '03301', NJ: '08608',
+  NM: '87501', NY: '12207', NC: '27601', ND: '58501', OH: '43215',
+  OK: '73102', OR: '97301', PA: '17101', RI: '02903', SC: '29201',
+  SD: '57501', TN: '37243', TX: '78701', UT: '84114', VT: '05602',
+  VA: '23219', WA: '98501', WV: '25301', WI: '53702', WY: '82001',
+  DC: '20001', PR: '00901',
+};
+
+export function getUsStateCode(stateName = '') {
+  const s = String(stateName || '').trim().toUpperCase();
+  if (US_STATES[s]) return s;
+  for (const [code, name] of Object.entries(US_STATES)) {
+    if (s.toLowerCase() === name.toLowerCase() || (s.length >= 4 && name.toLowerCase().includes(s.toLowerCase()))) {
+      return code;
+    }
+  }
+  return null;
+}
+
+export function isPostalMatchingState(zip = '', state = '') {
+  if (!state) return true;
+  const d = String(zip || '').trim().replace(/\D/g, '').slice(0, 5);
+  if (d.length !== 5) return false;
+  const code = getUsStateCode(state);
+  if (!code || !US_STATE_ZIP_PREFIXES[code]) return true; // not US or unknown
+  const prefix2 = d.slice(0, 2);
+  return US_STATE_ZIP_PREFIXES[code].includes(prefix2);
+}
+
+export function getUsStateDefaultZip(state = '') {
+  const code = getUsStateCode(state);
+  return (code && US_STATE_DEFAULT_ZIPS[code]) || '75201';
+}
+
+/**
+ * Contextual postal code resolution using Country, State, and City.
+ * If candidate profile information is corrupted, mismatched, or rejected by Workday,
+ * asks the LLM for a valid postal code given the exact location context, updates the profile,
+ * and records it into qa_bank and Supabase for future use.
+ */
+export async function resolvePostalCodeWithContext({
+  country = '',
+  state = '',
+  city = '',
+  profile = {},
+  forceLlm = false,
+  invalidPostal = '',
+  excludePostalCodes = [],
+} = {}) {
+  const targetCountry = String(country || profile?.personal?.country || 'United States').trim();
+  const targetState = String(state || profile?.personal?.state || '').trim();
+  const targetCity = String(city || profile?.personal?.city || '').trim();
+  const isUs = /united states|\+1/i.test(targetCountry) || /^(us|usa)$/i.test(targetCountry);
+  const cleanInvalid = String(invalidPostal || '').trim();
+  const excludedSet = new Set(
+    [cleanInvalid, ...(Array.isArray(excludePostalCodes) ? excludePostalCodes : [])]
+      .map((z) => String(z || '').trim())
+      .filter(Boolean)
+  );
+
+  // 1. Check in-memory cached QA (ONLY if not forced to LLM and not in excludedSet)
+  if (!forceLlm) {
+    const cachedQa = profile?._supabaseQa?.['postal code'] || profile?.qa_answers?.['postal code'];
+    if (cachedQa && isUs && /^\d{5}$/.test(String(cachedQa).trim())) {
+      const pinCandidate = String(cachedQa).trim();
+      if (!excludedSet.has(pinCandidate)) {
+        if (!targetState || isPostalMatchingState(pinCandidate, targetState)) {
+          return pinCandidate;
+        }
+      }
+    }
+  }
+
+  // 2. Query LLM with explicit location context and excluded codes
+  try {
+    const { claudeChat } = await import('./claudeLlm.mjs');
+    const excludeNote = excludedSet.size > 0
+      ? `\nDo NOT return any of these invalid/rejected postal codes: ${Array.from(excludedSet).join(', ')}. Pick a different valid postal code for that state.`
+      : '';
+    const prompt = `Context:
+Country: "${targetCountry}"
+State/Province: "${targetState}"
+City: "${targetCity}"
+
+What is a valid standard ${isUs ? '5-digit US ZIP code' : 'postal code'} for this city, state, and country?${excludeNote}
+Return ONLY the ${isUs ? '5-digit numeric ZIP code' : 'postal code'} as plain text (e.g. 02108), with NO explanation, no punctuation, and no other words.`;
+
+    const res = await claudeChat({
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: 30,
+    });
+
+    const raw = String(res?.rawText || res?.choices?.[0]?.message?.content || res || '').trim();
+    const zipMatch = isUs ? raw.match(/\b\d{5}\b/) : raw.match(/\b\w{3,10}\b/);
+    let pin = zipMatch && !excludedSet.has(zipMatch[0]) ? zipMatch[0] : null;
+
+    if (!pin && isUs && targetState) {
+      const stateDefault = getUsStateDefaultZip(targetState);
+      if (stateDefault && !excludedSet.has(stateDefault)) {
+        pin = stateDefault;
+      }
+    }
+
+    if (pin) {
+      console.log(`    📮 [LLM Postal Code Recovery] Context: (${targetCity}, ${targetState}, ${targetCountry}) → "${pin}"`);
+
+      // Update in profile
+      profile.personal = profile.personal || {};
+      profile.personal.postal_code = pin;
+      if (!profile.qa_answers) profile.qa_answers = {};
+      profile.qa_answers['postal code'] = pin;
+      profile.qa_answers['Postal Code'] = pin;
+      if (!profile._supabaseQa) profile._supabaseQa = {};
+      profile._supabaseQa['postal code'] = pin;
+      profile._supabaseQa['Postal Code'] = pin;
+      profile._supabaseQa['Postal Code*'] = pin;
+
+      // Persist to qa_bank and Supabase for future use
+      const applywizzId = profile?._applyWizzId || profile?.applywizz_id || profile?.client_id || profile?._dbClient?.applywizz_id;
+      if (applywizzId) {
+        try {
+          const { persistNewResolvedAnswer } = await import('./supabaseClient.mjs');
+          await persistNewResolvedAnswer({
+            applywizzId,
+            question: 'Postal Code',
+            answer: pin,
+            fieldType: 'text',
+            source: 'llm',
+          });
+        } catch (e) {
+          console.warn(`    ⚠️ [Postal qa_bank] could not persist: ${e.message}`);
+        }
+      }
+      return pin;
+    }
+  } catch (err) {
+    console.warn(`    ⚠️ [LLM Postal Code Recovery Error] ${err.message}`);
+  }
+
+  if (isUs && targetState) {
+    const fallbackPin = getUsStateDefaultZip(targetState);
+    profile.personal = profile.personal || {};
+    profile.personal.postal_code = fallbackPin;
+    return fallbackPin;
+  }
+
+  return resolvePostalForWorkday(profile);
 }

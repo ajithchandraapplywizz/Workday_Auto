@@ -7,6 +7,23 @@
 
 import https from 'node:https';
 
+const defaultAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 10,
+  maxFreeSockets: 5,
+  timeout: 30000,
+});
+
+const insecureAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 10,
+  maxFreeSockets: 5,
+  timeout: 30000,
+  rejectUnauthorized: false,
+});
+
 /**
  * @param {Error} err
  * @returns {string}
@@ -32,26 +49,38 @@ export function httpsJsonRequest({ url, method = 'GET', headers = {}, body = nul
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const payload = body == null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const cleanHeaders = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v == null) continue;
+      cleanHeaders[k] = String(v).replace(/[\r\n\t]/g, '').replace(/[^\x20-\x7E]/g, '').trim();
+    }
     const req = https.request({
       protocol: target.protocol,
       hostname: target.hostname,
       port: target.port || 443,
       path: `${target.pathname}${target.search}`,
       method,
+      agent: rejectUnauthorized ? defaultAgent : insecureAgent,
       family: 4,
       rejectUnauthorized,
       headers: {
         Accept: 'application/json',
         'User-Agent': 'workday-auto-apply',
         ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
-        ...headers,
+        ...cleanHeaders,
       },
-      timeout: timeoutMs,
     }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
+      res.on('error', (err) => {
+        chunks.length = 0;
+        req.destroy();
+        reject(err);
+      });
       res.on('end', () => {
+        req.setTimeout(0); // Clear request timeout so pooled keepalive socket is not prematurely killed
         const text = Buffer.concat(chunks).toString('utf8');
+        chunks.length = 0;
         resolve({
           status: res.statusCode || 0,
           ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
@@ -62,10 +91,13 @@ export function httpsJsonRequest({ url, method = 'GET', headers = {}, body = nul
         });
       });
     });
-    req.on('timeout', () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }));
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      req.destroy();
+      reject(err);
+    });
     if (payload) req.write(payload);
     req.end();
   });

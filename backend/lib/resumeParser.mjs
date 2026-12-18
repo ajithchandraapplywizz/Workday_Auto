@@ -98,14 +98,22 @@ async function firstPdfInResumesFolders() {
  * Resolve resume file to an absolute path that exists on disk.
  * Order: explicit → resumes.yml default → DEFAULT_RESUME_PATH → first PDF in resumes/.
  * @param {string} [explicitPath]
+ * @param {string} [targetAwl]
  * @returns {Promise<string|null>} absolute path or null
  */
-export async function resolveResumePath(explicitPath) {
+export async function resolveResumePath(explicitPath, targetAwl = null) {
   const fromExplicit = findExistingResumeFile(explicitPath);
-  if (fromExplicit) return fromExplicit;
+  if (fromExplicit) {
+    if (!targetAwl || targetAwl === 'CLIENT' || fromExplicit.toUpperCase().includes(targetAwl)) return fromExplicit;
+  }
 
   const fromYml = await loadDefaultFromResumesYml();
-  if (fromYml) return fromYml;
+  if (fromYml && (!targetAwl || targetAwl === 'CLIENT' || fromYml.toUpperCase().includes(targetAwl))) return fromYml;
+
+  // Strict isolation: never fall back to generic/other client resume if targetAwl is set!
+  if (targetAwl && targetAwl !== 'CLIENT') {
+    return null;
+  }
 
   const fromDefault = findExistingResumeFile(DEFAULT_RESUME_PATH);
   if (fromDefault) return fromDefault;
@@ -119,18 +127,58 @@ export async function resolveResumePath(explicitPath) {
  * @returns {Promise<string|null>} absolute path
  */
 export async function getResumePathForApply(profile = {}, plan = {}) {
+  const targetAwl = String(
+    profile?._applyWizzId
+    || profile?.applywizz_id
+    || profile?.applywizzId
+    || profile?._dbClient?.applywizz_id
+    || profile?.candidateId
+    || ''
+  ).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+
+  // 1. Direct candidate authentic resume check via applyWizzResume (disk cache + Supabase Storage + CRM)
   try {
-    const { isApplyWizzConfigured } = await import('./applyWizzClient.mjs');
-    const { resolveApplyWizzResumeUrl, ensureClientResumeFromApplyWizz } = await import('./applyWizzResume.mjs');
-    if (isApplyWizzConfigured() && resolveApplyWizzResumeUrl(profile)) {
-      const fromApi = await ensureClientResumeFromApplyWizz(profile);
-      if (fromApi) {
-        console.log(`    📎 Resume from Apply Wizz: ${basename(fromApi)}`);
-        return fromApi;
+    const { ensureClientResumeFromApplyWizz } = await import('./applyWizzResume.mjs');
+    const fromStore = await ensureClientResumeFromApplyWizz(profile);
+    if (fromStore) {
+      console.log(`    📎 Candidate authentic resume resolved: ${basename(fromStore)}`);
+      if (profile) profile._resumePath = fromStore;
+      return fromStore;
+    }
+  } catch (err) {
+    console.warn(`    ⚠️ Candidate resume resolution notice: ${err.message}`);
+  }
+
+  // 2. Direct local check in data/client-resumes/ (strict Resume_<Name>_<ShortRole>.pdf folder first)
+  if (targetAwl && targetAwl !== 'CLIENT') {
+    for (const root of appRootCandidates()) {
+      const awlDir = resolve(root, 'data', 'client-resumes', targetAwl);
+      if (existsSync(awlDir)) {
+        try {
+          const files = await readdir(awlDir);
+          const strictPdf = files.find((f) => /^Resume_.*\.pdf$/i.test(f)) || files.find((f) => /\.pdf$/i.test(f));
+          if (strictPdf) {
+            const cand = resolve(awlDir, strictPdf);
+            console.log(`    📎 Candidate authentic resume found on disk: ${basename(cand)}`);
+            if (profile) profile._resumePath = cand;
+            return cand;
+          }
+        } catch {}
+      }
+      const candidates = [
+        resolve(root, 'data', 'client-resumes', `${targetAwl}.pdf`),
+        resolve(root, 'data', 'client-resumes', `_${targetAwl}_.pdf`),
+        resolve(root, 'resumes', `${targetAwl}.pdf`),
+        resolve(root, 'resumes', `_${targetAwl}_.pdf`),
+      ];
+      for (const cand of candidates) {
+        if (existsSync(cand)) {
+          console.log(`    📎 Candidate authentic resume found on disk: ${basename(cand)}`);
+          if (profile) profile._resumePath = cand;
+          return cand;
+        }
       }
     }
-  } catch {
-    /* fall through to local resumes/ */
   }
 
   // Drop stale relative paths that no longer resolve from current cwd
@@ -144,9 +192,20 @@ export async function getResumePathForApply(profile = {}, plan = {}) {
   for (const c of candidates) {
     const abs = findExistingResumeFile(c);
     if (abs) {
+      if (targetAwl && targetAwl !== 'CLIENT') {
+        if (!abs.toUpperCase().includes(targetAwl)) {
+          console.warn(`    ⚠️  Strict Resume Match: Rejecting unverified path ${basename(abs)} for client ${targetAwl}`);
+          continue;
+        }
+      }
       if (profile) profile._resumePath = abs;
       return abs;
     }
+  }
+
+  if (targetAwl && targetAwl !== 'CLIENT') {
+    console.warn(`    ⚠️ Strict Resume Guard: No verified resume found for candidate ${targetAwl}. Fallback to generic resumes blocked.`);
+    return null;
   }
 
   const path = await resolveResumePath(null);
@@ -154,18 +213,57 @@ export async function getResumePathForApply(profile = {}, plan = {}) {
   if (path) {
     console.log(`    📎 Resume resolved: ${basename(path)}`);
   } else {
-    console.log('    ⚠️  No resume PDF found under resumes/ (checked cwd + auto-apply roots)');
+    console.log('    ⚠️  No matching resume PDF found for client (checked cloud + data/client-resumes/)');
   }
   return path;
 }
 
 /**
- * Load and cache plain text from a resume PDF.
- * @param {string} resumePath
+ * Load and cache plain text from a resume PDF or HTTPS URL.
+ * @param {string} resumePath local path or HTTP/HTTPS URL
  * @returns {Promise<string|null>}
  */
 export async function loadResumeText(resumePath) {
-  const abs = await resolveResumePath(resumePath);
+  if (!resumePath) return null;
+  const rawPath = String(resumePath).trim();
+
+  // If HTTP/HTTPS URL, download into in-memory buffer and parse directly
+  if (/^https?:\/\//i.test(rawPath)) {
+    if (textCache.has(rawPath)) return textCache.get(rawPath);
+    // Auto-normalize legacy v1 S3 URL to active v2 S3 URL
+    const targetUrl = rawPath.replace('applywizz-prod.s3.', 'applywizz-prod-v2.s3.');
+    if (textCache.has(targetUrl)) return textCache.get(targetUrl);
+    try {
+      let res = await fetch(targetUrl, {
+        headers: { Accept: 'application/pdf,*/*', 'User-Agent': 'workday-auto-apply' },
+      });
+      if (!res.ok && targetUrl !== rawPath) {
+        res = await fetch(rawPath, {
+          headers: { Accept: 'application/pdf,*/*', 'User-Agent': 'workday-auto-apply' },
+        });
+      }
+      if (!res.ok) {
+        console.warn(`    ⚠️ Could not fetch resume from URL (HTTP ${res.status}): ${targetUrl.slice(0, 100)}`);
+        return null;
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const { PDFParse } = await import('pdf-parse');
+      const parser = new PDFParse({ data: buffer });
+      const result = await parser.getText();
+      await parser.destroy().catch(() => {});
+      const text = (result?.text || '').trim();
+      if (text) {
+        textCache.set(rawPath, text);
+        textCache.set(targetUrl, text);
+      }
+      return text;
+    } catch (err) {
+      console.warn(`    ⚠️ Could not download/parse resume from URL: ${err.message?.substring(0, 80)}`);
+      return null;
+    }
+  }
+
+  const abs = await resolveResumePath(rawPath);
   if (!abs) return null;
 
   if (textCache.has(abs)) return textCache.get(abs);
@@ -224,8 +322,14 @@ function cleanResumeLine(line = '') {
 }
 
 function parseResumeMonthYear(value = '') {
-  const match = String(value || '').match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{4})\b/i);
-  return match ? `${match[1].slice(0, 3)} ${match[2]}` : '';
+  const v = String(value || '').trim();
+  const match = v.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{4})\b/i);
+  if (match) return `${match[1].slice(0, 3)} ${match[2]}`;
+  const my = v.match(/\b(\d{1,2})\s*[/\-.]\s*(\d{4})\b/);
+  if (my) return `${my[1].padStart(2, '0')}/${my[2]}`;
+  const y = v.match(/\b(1[89]\d{2}|20\d{2}|21\d{2})\b/);
+  if (y) return `01/${y[1]}`;
+  return '';
 }
 
 function splitEducationCredential(line = '') {
@@ -265,15 +369,37 @@ export function parseResumeProfile(text = '') {
   const experienceLines = experienceIndex >= 0
     ? lines.slice(experienceIndex + 1, experienceEnd > experienceIndex ? experienceEnd : lines.length)
     : [];
-  const dateIndex = experienceLines.findIndex((line) => /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{4}\b/i.test(line));
+  const monthNamesPattern = '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\\.?\\s+\\d{4}';
+  const numericDatePattern = '\\d{1,2}\\s*[\\/\\-.]\\s*\\d{4}';
+  const yearPattern = '(?:19|20|21)\\d{2}';
+  const anyDatePattern = new RegExp(`\\b(?:${monthNamesPattern}|${numericDatePattern}|${yearPattern})\\b`, 'i');
+  const dateRangePattern = new RegExp(`(\\b(?:${monthNamesPattern}|${numericDatePattern}|${yearPattern})\\b)\\s*(?:[-–—]|to)\\s*(Present|Current|\\b(?:${monthNamesPattern}|${numericDatePattern}|${yearPattern})\\b)?`, 'i');
+
+  const dateIndex = experienceLines.findIndex((line) => anyDatePattern.test(line));
   const dateLine = dateIndex >= 0 ? experienceLines[dateIndex] : '';
-  const dateParts = dateLine.match(/(\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{4}\b)\s*(?:[-–—]|to)\s*(Present|Current|\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{4})?/i);
+  const dateParts = dateLine.match(dateRangePattern);
   const title = dateIndex >= 0 ? cleanResumeLine(dateLine.slice(0, dateLine.indexOf(dateParts?.[1] || dateLine)).replace(/[|—–-]\s*$/, '')) : '';
   const companyParts = (dateIndex >= 0 ? experienceLines[dateIndex + 1] || '' : '').split('|').map(cleanResumeLine).filter(Boolean);
   const current = /\b(present|current)\b/i.test(dateLine);
+  const bulletLines = (dateIndex >= 0 ? experienceLines.slice(dateIndex + 2) : experienceLines)
+    .map(cleanResumeLine)
+    .filter((l) => l.length >= 30 && !anyDatePattern.test(l) && !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{4})/i.test(l));
+  const extractedDescription = bulletLines.slice(0, 2).join(' ');
+
+  const certIndex = lines.findIndex((line) => /^(?:licenses?\s*(?:&|and)\s*)?certifications?$/i.test(line));
+  const certEnd = certIndex >= 0
+    ? lines.findIndex((line, index) => index > certIndex && /^(education|projects|skills|achievements|publications|(?:professional\s+|work\s+)?experience|work\s+history)$/i.test(line))
+    : -1;
+  const certLines = certIndex >= 0
+    ? lines.slice(certIndex + 1, certEnd > certIndex ? certEnd : lines.length)
+      .map(cleanResumeLine)
+      .filter((l) => l.length >= 3 && l.length <= 160)
+    : [];
+  const certifications = [...new Set(certLines)].slice(0, 6).join(', ');
 
   return {
     skills: extractResumeSkillNames(raw),
+    certifications,
     education: {
       degree: credential.degree,
       major: credential.major,
@@ -290,6 +416,7 @@ export function parseResumeProfile(text = '') {
       location: companyParts[1] || '',
       from_date: parseResumeMonthYear(dateParts?.[1] || ''),
       to_date: current ? '' : parseResumeMonthYear(dateParts?.[2] || ''),
+      description: extractedDescription,
       currently_working: current,
     },
   };
@@ -486,11 +613,22 @@ export function inferAnswerFromResume(label, resumeText, field = {}) {
     if (roles.length >= 2) return String(Math.min(roles.length, 3));
     if (roles.length === 1) return '1';
   }
+  if (/certificat|license/i.test(lower) && !/\b(number|id|code|pin|registration|faa|npi|cpa|dea|rn|lpn|cdl|bar|state)\b/i.test(lower)) {
+    const parsedProf = parseResumeProfile(resumeText);
+    if (parsedProf?.certifications) return parsedProf.certifications;
+  }
   if (/skill/i.test(lower) && skills) {
     const line = skills.split('\n').find(l => /languages?:/i.test(l));
     if (line) return line.replace(/^●\s*/, '').replace(/.*?:\s*/, '').split(',')[0]?.trim();
   }
 
+  if (/role\s*description|job\s*description|work\s*description/i.test(lower)) {
+    const expLines = experience.split('\n')
+      .map(cleanResumeLine)
+      .filter((l) => l.length >= 30 && !anyDatePattern.test(l) && !/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{4})/i.test(l));
+    if (expLines.length >= 2) return `${expLines[0].replace(/\.+$/, '')}. ${expLines[1].replace(/\.+$/, '')}.`;
+    if (expLines.length === 1) return expLines[0];
+  }
   if (/related.*employee|relative.*employee|previously\s*worked|prior\s*worker|prior\s*employment|contractor experience|covidien|conflict/i.test(lower)) {
     return 'No';
   }

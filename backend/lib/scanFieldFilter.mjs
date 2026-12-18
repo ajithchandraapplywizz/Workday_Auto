@@ -93,12 +93,15 @@ function isOptionalIfApplicableLabel(label = '') {
  */
 export function hasRequiredSignal(label = '', field = {}) {
   const text = String(label || '').trim();
-  if (field?.required === true || field?.ariaRequired === true) return true;
-  if (field?.hasRequiredMarker === true) return true;
+  if (/\bnot\s+required\b/i.test(text)) return false;
+  if (field?.ariaRequired === true || field?.ariaRequired === 'true') return true;
+  if (field?.required === true || field?.hasRequiredMarker === true) return true;
   if (/\*/.test(text)) return true;
+  if (/\boptional\b/i.test(text)) return false;
   if (/\b(required|mandatory)\b/i.test(text) && !/indicates a required field/i.test(text)) return true;
 
   const container = String(field?.containerText || '');
+  if (/\bnot\s+required\b/i.test(container)) return false;
   const plain = text.replace(/\*+$/, '').trim();
   const anchor = plain.slice(0, Math.min(plain.length, 48));
   if (anchor && container) {
@@ -111,9 +114,49 @@ export function hasRequiredSignal(label = '', field = {}) {
   return false;
 }
 
+/**
+ * True when the field is a Country Phone Code / Country Code field.
+ * Workday automatically binds and autofills Country Phone Code from the Country selected at the top.
+ * STRICT POLICY: NEVER touch, click, focus, or fill Country Phone Code.
+ */
+export function isCountryPhoneCodeField(label = '', field = {}) {
+  const text = String(label || '').trim().toLowerCase();
+  const idOrName = String(field?.id || field?.name || field?.automationId || '').toLowerCase();
+  return /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code|dialing\s*code|country\s*dial\s*code/i.test(text)
+    || /countryphonecode|country-phone-code|country_phone_code|countrycode|country-code/i.test(idOrName)
+    || /country.*phone.*code|phone.*country.*code/i.test(idOrName)
+    || /\(\+(?:1|91|44|61|33|49)\)/.test(text);
+}
+
+/**
+ * Detects whether a label or field is phone-related (Phone Number, Phone Device Type, Mobile, etc.)
+ * Strictly mandatory across all Workday forms regardless of whether marked required or optional.
+ * Note: Country Phone Code is explicitly EXCLUDED (auto-bound by Country selection; never touched).
+ */
+export function isPhoneRelatedField(label = '', field = {}) {
+  const text = String(label || '').trim().toLowerCase();
+  const idOrName = String(field?.id || field?.name || field?.automationId || '').toLowerCase();
+  if (/phone\s*extension|\bextension\b/i.test(text) && !/number|type|device|code/i.test(text)) return false;
+  if (isCountryPhoneCodeField(label, field)) return false;
+  if (/phone(\s*device)?\s*type|phone\s*type|device\s*type/i.test(text)) return true;
+  if (/phone(\s*number)?|mobile(\s*number|\s*phone)?|cell(\s*phone)?|telephone/i.test(text)) return true;
+  if (/phonenumber|phone-number|phonetype|phone-device-type/i.test(idOrName)) return true;
+  return false;
+}
+
 export function isSkippableUnimportantLabel(label = '', field = {}, stepName = '') {
   const text = String(label || '').trim();
   if (!text) return true;
+  // Never treat internal Workday DOM wrapper labels or raw UUIDs as fillable questions (even inside required containers)
+  const plainNoStar = text.replace(/\*+/g, '').trim();
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(plainNoStar)
+    || /^(?:multiselect\s*input\s*container|prompt\s*selection\s*label|items\s*selected|language\s*selector\s*button|select\s*one)$/i.test(plainNoStar)
+  ) {
+    return true;
+  }
+  if (isCountryPhoneCodeField(label, field)) return true;
+  if (isPhoneRelatedField(label, field)) return false;
   if (isCc305SelfIdentifyField(label, field, stepName)) return false;
   if (hasRequiredSignal(text, field)) return false;
   if (isMinimumAgeQuestion(text)) return false;
@@ -146,11 +189,37 @@ export function isSkippableUnimportantLabel(label = '', field = {}, stepName = '
 export function isMandatoryField(label = '', field = {}, stepName = '') {
   const text = String(label || '').trim();
   if (!text) return false;
+  if (/\bnot\s+required\b/i.test(text)) return false;
+  if (isCountryPhoneCodeField(label, field)) return false; // Strictly auto-populated by Country selection — never mandatory/touch
+  if (isPhoneRelatedField(label, field)) return true;
   if (isMinimumAgeQuestion(text)) return true;
   if (isCc305SelfIdentifyField(label, field, stepName)) return true;
+  if (SKIP_LABEL_PATTERNS.some((re) => re.test(text.toLowerCase()))) return false;
   const plain = text.replace(/\*+$/, '').trim();
-  if (/^(race|ethnicity|gender|sex|hispanic|veteran(\s*status)?)$/i.test(plain)) return true;
-  if (/voluntary|self[- ]?identif|disclos|eeo|equal|diversity/i.test(stepName || field?.stepName || '') && /gender|sex|race|ethnic|veteran|hispanic|latino|disability/i.test(text)) return true;
+  if (/^(race(\s*[\/\-]\s*ethnicity)?|ethnicity|gender|sex|hispanic|latino|veteran(\s*status)?)$/i.test(plain)) return true;
+  const effectiveStep = String(stepName || field?.stepName || '');
+  if (/voluntary|self[- ]?identif|disclos|eeo|equal|diversity/i.test(effectiveStep) && /gender|sex|race|ethnic|veteran|hispanic|latino|disability/i.test(text)) return true;
+
+  // Workday Application Questions step: all custom questions on this page are mandatory to submit application
+  if (/application\s*questions?|custom\s*questions?|candidate\s*questions?|additional\s*questions?|assessment/i.test(effectiveStep)) {
+    if (!SKIP_LABEL_PATTERNS.some((re) => re.test(text.toLowerCase()))) {
+      return true;
+    }
+  }
+
+  // Any explicit question format (ends with ? or starts with question verb)
+  const looksLikeQuestion = /\?/.test(text)
+    || /^(are you|have you|do you|will you|can you|how many|what is|which|please (select|indicate|confirm|specify|choose))\b/i.test(text);
+  if (looksLikeQuestion && !SKIP_LABEL_PATTERNS.some((re) => re.test(text.toLowerCase()))) {
+    return true;
+  }
+
+  // Choice fields (dropdown, radio, select, combobox) for core application data
+  const fType = String(field?.fieldType || field?.type || '').toLowerCase();
+  if (/dropdown|select|radio|combobox/i.test(fType) && !SKIP_LABEL_PATTERNS.some((re) => re.test(text.toLowerCase()))) {
+    if (/how did you hear|referral source|source|country|phone.*type/i.test(text)) return true;
+  }
+
   return hasRequiredSignal(text, field);
 }
 
@@ -161,6 +230,7 @@ export function shouldIncludeInScan(label = '', field = {}, stepName = '') {
   const text = String(label || '').trim();
   if (!text) return false;
   if (/^password\b|confirm\s*password|verify\s*password/i.test(text)) return false;
+  if (isCountryPhoneCodeField(label, field)) return false; // Auto-bound by Country; never scan or prompt
   if (isCc305SelfIdentifyField(label, field, stepName)) return true;
   if (isMinimumAgeQuestion(text)) return true;
   if (isMandatoryField(text, field, stepName)) return true;
@@ -171,12 +241,19 @@ export function shouldIncludeInScan(label = '', field = {}, stepName = '') {
   if (text.length < 3) return false;
   if (/upload\s*(another|additional)|drop\s*files|cover\s*letter/i.test(text)) return false;
 
-  // Capture all discovered questions & form fields across all wizard pages
-  return true;
+  const effectiveStep = String(stepName || field?.stepName || '');
+  if (/application\s*questions?|custom\s*questions?|candidate\s*questions?/i.test(effectiveStep)) {
+    if (!SKIP_LABEL_PATTERNS.some((re) => re.test(text.toLowerCase()))) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /** Skip fill/prompt for optional fields (default). Set profile._fillOptionalFields = true to fill everything. */
 export function shouldSkipOptionalFill(label = '', field = {}, profile = {}, stepName = '') {
+  if (isPhoneRelatedField(label, field)) return false;
   if (profile?._fillOptionalFields === true) return false;
   return !shouldIncludeInScan(label, field, stepName);
 }

@@ -6,7 +6,7 @@ import {
   loadSupabaseAnswers,
   upsertSupabaseApplication,
 } from './supabaseClient.mjs';
-import { normalizeJobUrl, normalizeApplicationStatus } from './applicationHistory.mjs';
+import { normalizeJobUrl, normalizeWorkdayLocaleUrl, normalizeApplicationStatus } from './applicationHistory.mjs';
 import { resolveClientAnswer, peekClientAnswer } from './clientAnswer.mjs';
 import { resolveVeteranVoluntaryAnswer } from './workdayQuestionFill.mjs';
 import { matchDemographicOption } from './interaction/workdayCustomDropdown.mjs';
@@ -143,6 +143,25 @@ test('normalizeJobUrl strips application step subpaths and percent-encoded comma
 
   const clean = 'https://company.wd1.myworkdayjobs.com/en-US/Careers/job/Boston/Dev_123';
   assert.equal(normalizeJobUrl(clean), clean);
+});
+
+test('normalizeWorkdayLocaleUrl converts foreign Workday locale prefixes to /en-US/', () => {
+  assert.equal(
+    normalizeWorkdayLocaleUrl('https://ebi.wd5.myworkdayjobs.com/es/ebadcareers/job/Moorpark-CA/Quality-Engineer_REQ107830'),
+    'https://ebi.wd5.myworkdayjobs.com/en-US/ebadcareers/job/Moorpark-CA/Quality-Engineer_REQ107830'
+  );
+  assert.equal(
+    normalizeWorkdayLocaleUrl('https://company.wd3.myworkdayjobs.com/fr-FR/Careers/job/Paris/Dev_1'),
+    'https://company.wd3.myworkdayjobs.com/en-US/Careers/job/Paris/Dev_1'
+  );
+  assert.equal(
+    normalizeWorkdayLocaleUrl('https://company.wd5.myworkdayjobs.com/en-US/Careers/job/Austin/Dev_2'),
+    'https://company.wd5.myworkdayjobs.com/en-US/Careers/job/Austin/Dev_2'
+  );
+  assert.equal(
+    normalizeWorkdayLocaleUrl('https://company.wd5.myworkdayjobs.com/en/Careers/job/Austin/Dev_3'),
+    'https://company.wd5.myworkdayjobs.com/en/Careers/job/Austin/Dev_3'
+  );
 });
 
 test('normalizeApplicationStatus maps run states to public.applications check constraint', () => {

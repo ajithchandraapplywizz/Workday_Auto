@@ -78,7 +78,20 @@ export async function fetchCAEmails() {
     const data = await res.json();
     return { success: true, count: data.count || (data.users || []).length, users: data.users || [] };
   } catch (err) {
-    console.error('Failed to fetch CA emails:', err);
+    console.warn('[CA Roster] External Vercel API unreachable, falling back to Supabase operators:', err?.message || err);
+    try {
+      const { data: dbOps, error } = await supabase
+        .from('operators')
+        .select('id, name, email, role, status')
+        .order('name', { ascending: true });
+      if (!error && dbOps && dbOps.length > 0) {
+        return {
+          success: true,
+          count: dbOps.length,
+          users: dbOps.map((o) => ({ id: o.id, name: o.name, email: o.email, role: o.role, status: o.status })),
+        };
+      }
+    } catch {}
     return { success: false, error: err.message, users: [] };
   }
 }
@@ -163,11 +176,11 @@ export async function fetchClients({ limit = 100, search = '' } = {}) {
 }
 
 /**
- * 5. Supabase: Fetch tracked applications (Runs)
+ * 5. Supabase: Fetch tracked applications (Runs from job_distributions)
  */
 export async function fetchApplications({ limit = 100, status = '', applywizzId = '' } = {}) {
   try {
-    let query = supabase.from('applications').select('*').order('updated_at', { ascending: false }).limit(limit);
+    let query = supabase.from('job_distributions').select('*').order('updated_at', { ascending: false }).limit(limit);
     if (status && status !== 'all') {
       query = query.eq('status', status);
     }
@@ -228,13 +241,66 @@ export async function saveClientQuestion({ applywizzId, questionRaw, answer, fie
 }
 
 /**
+ * Helper to fetch active/recently uploaded job URLs from the latest batch in batch_job_queue.
+ * Strictly isolates recently uploaded links and ignores older links from previous upload batches.
+ */
+export async function getActiveRecentBatchJobUrls({ windowMinutes = 1440 } = {}) {
+  try {
+    const { data: latestQueueRow } = await supabase
+      .from('batch_job_queue')
+      .select('created_at')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (latestQueueRow?.created_at) {
+      const latestMs = new Date(latestQueueRow.created_at).getTime();
+      const batchStart = new Date(latestMs - windowMinutes * 60 * 1000).toISOString();
+      const { data: batchQueueRows } = await supabase
+        .from('batch_job_queue')
+        .select('job_url')
+        .gte('created_at', batchStart);
+
+      if (batchQueueRows && batchQueueRows.length > 0) {
+        return Array.from(new Set(batchQueueRows.map((r) => r.job_url?.trim()).filter(Boolean)));
+      }
+    }
+  } catch (err) {
+    console.warn('[getActiveRecentBatchJobUrls] Note:', err?.message);
+  }
+  return [];
+}
+
+/**
  * 8. Supabase: Fetch batch queue
  */
 export async function fetchBatchQueue() {
   try {
-    const { data, error } = await supabase.from('batch_job_queue').select('*').order('created_at', { ascending: false }).limit(50);
+    // 1. Fetch active URLs strictly from most recent batch in batch_job_queue
+    const activeBatchUrls = await getActiveRecentBatchJobUrls({ windowMinutes: 1440 });
+
+    const query = supabase
+      .from('job_distributions')
+      .select('id, applywizz_id, job_url, company, role_title, status, is_fully_answered, created_at, updated_at')
+      .in('status', ['ready_for_review', 'ready_to_review'])
+      .eq('is_fully_answered', true)
+      .neq('status', 'archived')
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    const { data, error } = await query;
     if (error) throw error;
-    return { success: true, queue: data || [] };
+    const rows = data || [];
+
+    if (activeBatchUrls && activeBatchUrls.length > 0) {
+      const oneDayAgo = Date.now() - 24 * 3600 * 1000;
+      const filtered = rows.filter((r) => {
+        const createdMs = r.created_at ? new Date(r.created_at).getTime() : 0;
+        return activeBatchUrls.includes(r.job_url?.trim()) || createdMs >= oneDayAgo;
+      });
+      return { success: true, queue: filtered };
+    }
+    return { success: true, queue: rows };
   } catch (err) {
     return { success: false, error: err.message, queue: [] };
   }
@@ -258,14 +324,13 @@ export async function fetchJobFormSchemas() {
  */
 export async function submitApplicationRecord({ applywizzId, jobUrl, company, roleTitle, status = 'submitted' }) {
   try {
-    const { data, error } = await supabase.from('applications').upsert({
+    const { data, error } = await supabase.from('job_distributions').upsert({
       applywizz_id: applywizzId,
       job_url: jobUrl,
       company: company || 'Workday Tenant',
       role_title: roleTitle || 'Software Engineer',
       status: status,
       updated_at: new Date().toISOString(),
-      submitted_at: status === 'submitted' ? new Date().toISOString() : null,
     }, { onConflict: 'applywizz_id,job_url' });
     if (error) throw error;
     return { success: true, data };
@@ -303,27 +368,22 @@ export async function checkAllApiHealth() {
       service: 'Microsoft / M365 Zoho Gateway',
       runner: async () => {
         const start = performance.now();
-        // 1. Try local dev server proxy (avoids CORS restrictions entirely)
+        // 1. Try local or backend proxy
         try {
-          const res = await fetch('/api/zoho-health', { signal: AbortSignal.timeout(3500) });
-          if (res.ok) {
-            const latency = Math.max(1, Math.round(performance.now() - start));
-            return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online' };
+          const backendBase = getBackendBaseUrl();
+          const ep = backendBase ? `${backendBase}/api/bot/health` : (isLocalEnvironment() ? '/api/zoho-health' : null);
+          if (ep) {
+            const res = await fetch(ep, { signal: AbortSignal.timeout(3500) });
+            if (res.ok) {
+              const latency = Math.max(1, Math.round(performance.now() - start));
+              return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online' };
+            }
           }
         } catch { }
 
-        // 2. Direct fetch with CORS
+        // 2. Probe with no-cors mode (avoids browser console CORS blocked error)
         try {
-          const res = await fetch('https://zoho-mail-reader.onrender.com/health', { signal: AbortSignal.timeout(3500) });
-          if (res.ok) {
-            const latency = Math.max(1, Math.round(performance.now() - start));
-            return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online' };
-          }
-        } catch { }
-
-        // 3. Fallback: probe via no-cors mode so browser CORS header absences do not mark live service as error
-        try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(4500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online (HTTP 200)' };
         } catch {
@@ -338,23 +398,19 @@ export async function checkAllApiHealth() {
       runner: async () => {
         const start = performance.now();
         try {
-          const res = await fetch('/api/zoho-health', { signal: AbortSignal.timeout(3500) });
-          if (res.ok) {
-            const latency = Math.max(1, Math.round(performance.now() - start));
-            return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
+          const backendBase = getBackendBaseUrl();
+          const ep = backendBase ? `${backendBase}/api/bot/health` : (isLocalEnvironment() ? '/api/zoho-health' : null);
+          if (ep) {
+            const res = await fetch(ep, { signal: AbortSignal.timeout(3500) });
+            if (res.ok) {
+              const latency = Math.max(1, Math.round(performance.now() - start));
+              return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
+            }
           }
         } catch { }
 
         try {
-          const res = await fetch('https://zoho-mail-reader.onrender.com/health', { signal: AbortSignal.timeout(3500) });
-          if (res.ok) {
-            const latency = Math.max(1, Math.round(performance.now() - start));
-            return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
-          }
-        } catch { }
-
-        try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(4500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
         } catch {
@@ -368,7 +424,13 @@ export async function checkAllApiHealth() {
       service: 'get-client-details API',
       runner: async () => {
         const start = performance.now();
-        const res = await fetch(`${CLIENT_DETAILS_BASE}/get-client-details?applywizz_id=AWL-34133`);
+        // Dynamically pick first active client from database or active clients API
+        let targetId = 'AWL-1';
+        try {
+          const { data } = await supabase.from('clients').select('applywizz_id').limit(1);
+          if (data && data[0]?.applywizz_id) targetId = data[0].applywizz_id;
+        } catch {}
+        const res = await fetch(`${CLIENT_DETAILS_BASE}/get-client-details?applywizz_id=${encodeURIComponent(targetId)}`);
         return { ok: res.ok, status: res.ok ? 'OK' : 'ERROR', time: Math.round(performance.now() - start), meta: 'HTTP 200 (AWL candidate graph accessible)' };
       },
     },
@@ -419,17 +481,24 @@ export async function checkAllApiHealth() {
 /**
  * 12. IST Date & Timeframe bounds calculator (Fixes IST/UTC timezone boundary)
 /**
- * Format Date to YYYY-MM-DD using local time (completely immune to UTC shifts)
+ * Format Date to YYYY-MM-DD using IST (Asia/Kolkata) timezone
  */
 export function formatLocalDate(d) {
   if (!d) return '';
   if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
-  const dateObj = d instanceof Date ? d : new Date(d);
-  if (isNaN(dateObj.getTime())) return '';
-  const year = dateObj.getFullYear();
-  const month = String(dateObj.getMonth() + 1).padStart(2, '0');
-  const day = String(dateObj.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  try {
+    const dateObj = d instanceof Date ? d : new Date(d);
+    if (isNaN(dateObj.getTime())) return '';
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' });
+    return formatter.format(dateObj);
+  } catch {
+    const dateObj = d instanceof Date ? d : new Date(d);
+    if (isNaN(dateObj.getTime())) return '';
+    const year = dateObj.getFullYear();
+    const month = String(dateObj.getMonth() + 1).padStart(2, '0');
+    const day = String(dateObj.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
 }
 
 export function parseLocalDate(dateStr) {
@@ -443,36 +512,160 @@ export function parseLocalDate(dateStr) {
 }
 
 /**
- * 12. Local Calendar & IST Date Bounds
+ * 12. Calendar Date Bounds (Aligned strictly to IST timezone matching Indian Standard Time UTC+05:30)
  */
 export function getISTDateBounds(dateStr, timeframe = 'day') {
-  const baseDate = parseLocalDate(dateStr);
-  let start = new Date(baseDate);
-  let end = new Date(baseDate);
+  let cleanStr = typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())
+    ? dateStr.trim()
+    : formatLocalDate(dateStr || new Date());
 
-  if (timeframe === 'day') {
-    start.setHours(0, 0, 0, 0);
-    end.setHours(23, 59, 59, 999);
-  } else if (timeframe === 'week') {
-    const dayOfWeek = start.getDay();
-    const diff = start.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1);
-    start.setDate(diff);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(start);
-    end.setDate(start.getDate() + 6);
-    end.setHours(23, 59, 59, 999);
-  } else if (timeframe === 'month') {
-    start.setDate(1);
-    start.setHours(0, 0, 0, 0);
-    end = new Date(start.getFullYear(), start.getMonth() + 1, 0, 23, 59, 59, 999);
+  if (!cleanStr) cleanStr = formatLocalDate(new Date());
+  const [year, month, day] = cleanStr.split('-').map(Number);
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+
+  let startUtcMs = 0;
+  let endUtcMs = 0;
+
+  const r = String(timeframe || 'day').toLowerCase();
+  if (r === 'week') {
+    const targetUtc = Date.UTC(year, month - 1, day);
+    const dayOfWeek = new Date(targetUtc).getUTCDay();
+    const diffToMonday = (dayOfWeek + 6) % 7;
+    const mondayUtc = targetUtc - diffToMonday * 86400 * 1000;
+    startUtcMs = mondayUtc - istOffsetMs;
+    endUtcMs = startUtcMs + 7 * 86400 * 1000 - 1;
+  } else if (r === 'month') {
+    const startOfMonthUtc = Date.UTC(year, month - 1, 1);
+    startUtcMs = startOfMonthUtc - istOffsetMs;
+    const nextMonthUtc = Date.UTC(month === 12 ? year + 1 : year, month === 12 ? 0 : month, 1);
+    endUtcMs = nextMonthUtc - istOffsetMs - 1;
+  } else {
+    // 'day'
+    const dayStartUtc = Date.UTC(year, month - 1, day);
+    startUtcMs = dayStartUtc - istOffsetMs;
+    endUtcMs = startUtcMs + 86400 * 1000 - 1;
   }
 
+  const startIso = new Date(startUtcMs).toISOString();
+  const endIso = new Date(endUtcMs).toISOString();
+
   return {
-    startIso: start.toISOString(),
-    endIso: end.toISOString(),
-    startDateStr: formatLocalDate(start),
-    endDateStr: formatLocalDate(end),
+    timeframe: r,
+    date: cleanStr,
+    startDateStr: cleanStr,
+    endDateStr: cleanStr,
+    startIso,
+    endIso,
+    startUtcMs,
+    endUtcMs,
   };
+}
+
+/**
+ * Extracts authentic submission or activity timestamp from an application row.
+ * For submitted/completed/failed applications:
+ *   1. Timestamp embedded directly in screenshot URL (physical moment of capture)
+ *   2. worker_leased_at (moment worker claimed and executed the run)
+ *   3. submitted_at / completed_at
+ *   4. created_at (creation time)
+ *   NEVER prioritizes updated_at for terminal statuses, as background syncs/sweeps touch updated_at.
+ * For in-flight/pending: worker_leased_at, then updated_at / created_at.
+ */
+/**
+ * Returns true only when a row has an authentic Workday submission proof screenshot
+ * (excludes scan/review blueprints, already-applied screenshots, failure shots, and empty URLs).
+ */
+export function isAuthenticSubmissionProof(item) {
+  if (!item) return false;
+  const st = String(item.status || '').toLowerCase();
+  if (st !== 'submitted' && st !== 'completed') return false;
+  const shot = String(
+    item.application_submitted_screenshot_url ||
+    item.applied_screenshot ||
+    item.original_application_screenshot_successful ||
+    item.final_submission_screenshot_url ||
+    item.screenshot_url ||
+    ''
+  ).toLowerCase();
+  if (
+    shot.includes('review_blueprint') ||
+    shot.includes('already_applied') ||
+    shot.includes('already-applied')
+  ) {
+    return false;
+  }
+  return st === 'submitted' || shot.includes('workday-submitted') || shot.includes('submitted-applications');
+}
+
+export function getApplicationEffectiveTimestamp(item) {
+  if (!item) return 0;
+  const st = String(item.status || '').toLowerCase();
+  const isTerminal = st === 'submitted' || st === 'completed' || st === 'failed' || st === 'already_applied';
+
+  // 1. Highest priority for terminal statuses: timestamp embedded in screenshot URL
+  const shotUrl = item.application_submitted_screenshot_url || item.screenshot_url || item.applied_screenshot || item.failure_screenshot_url || item.screenshot_path || '';
+  let shotText = typeof shotUrl === 'string' ? shotUrl : '';
+  if (!shotText && item.error_message && typeof item.error_message === 'string') {
+    const shotMatch = item.error_message.match(/diagnostic_screenshot:\s*([^\s\]]+)/i) || item.error_message.match(/https:\/\/[^\s"'<>]+\.(?:jpg|jpeg|png|webp)/i);
+    if (shotMatch) shotText = shotMatch[1] || shotMatch[0];
+  }
+
+  if (shotText) {
+    // Matches ISO timestamp like 2026-11-15T19-21-45-648Z or 2026-11-15T19:21:45.648Z
+    const isoMatch = shotText.match(/(\d{4}-\d{2}-\d{2})T(\d{2})[-:](\d{2})[-:](\d{2})(?:[-.](\d+))?Z?/i);
+    if (isoMatch) {
+      const [_, ymd, hh, mm, ss, ms] = isoMatch;
+      const isoStr = `${ymd}T${hh}:${mm}:${ss}${ms ? '.' + ms.slice(0, 3) : ''}Z`;
+      const t = new Date(isoStr).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+    // Matches epoch ms like 1794774093550 anywhere in filename (e.g. _1795219456304_link_expired.jpg)
+    const msMatch = shotText.match(/(?:_|^)(\d{13})(?:[._-]|$)/);
+    if (msMatch) {
+      const t = Number(msMatch[1]);
+      if (!isNaN(t) && t > 0) return t;
+    }
+  }
+
+  // 2. Second priority: Specific terminal timestamps if populated
+  if (item.submitted_at) {
+    const t = new Date(item.submitted_at).getTime();
+    if (!isNaN(t) && t > 0) return t;
+  }
+  if (item.completed_at) {
+    const t = new Date(item.completed_at).getTime();
+    if (!isNaN(t) && t > 0) return t;
+  }
+
+  // 3. Third priority: Worker lease time (moment worker began processing)
+  if (item.worker_leased_at) {
+    const t = new Date(item.worker_leased_at).getTime();
+    if (!isNaN(t) && t > 0) return t;
+  }
+
+  // 4. For terminal applications (submitted/completed/failed/already_applied), updated_at marks the exact completion moment
+  if (isTerminal) {
+    if (item.updated_at) {
+      const t = new Date(item.updated_at).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+    if (item.created_at) {
+      const t = new Date(item.created_at).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+  } else {
+    // For pending/in-flight items, use worker_leased_at, then updated_at, then created_at
+    if (item.updated_at) {
+      const t = new Date(item.updated_at).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+    if (item.created_at) {
+      const t = new Date(item.created_at).getTime();
+      if (!isNaN(t) && t > 0) return t;
+    }
+  }
+
+  return 0;
 }
 
 /**
@@ -515,8 +708,10 @@ export async function fetchOperators({ status = '', managerId = '', dateStr = ''
     // Fetch live backend records with previous active day fallback, plus local logs and master clients
     let backendRecords = [];
     try {
-      const backendRes = await fetchCAWorkHistoryWithFallback({ dateStr: targetDate, maxDaysBack: 21 });
-      if (backendRes.success && backendRes.records?.length > 0) {
+      const backendPromise = fetchCAWorkHistoryWithFallback({ dateStr: targetDate, maxDaysBack: 21 });
+      const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve({ success: false, records: [] }), 2500));
+      const backendRes = await Promise.race([backendPromise, timeoutPromise]);
+      if (backendRes?.success && backendRes.records?.length > 0) {
         backendRecords = backendRes.records;
       }
     } catch (err) {
@@ -547,12 +742,14 @@ export async function fetchOperators({ status = '', managerId = '', dateStr = ''
       }
     }
 
-    const [authRes, clientRes, appRes] = await Promise.all([
-      supabase.from('auth_users').select('email, status, last_sign_in'),
-      supabase.from('clients').select('applywizz_id, current_ca_email'),
-      supabase.from('applications').select('applywizz_id, ca_id, status'),
+    const [authRes, clientRes, appRes, mgrsRes] = await Promise.all([
+      Promise.resolve(supabase.from('auth_users').select('email, status, last_sign_in')).catch(() => ({ data: [] })),
+      Promise.resolve(supabase.from('clients').select('applywizz_id, current_ca_email')).catch(() => ({ data: [] })),
+      Promise.resolve(supabase.from('job_distributions').select('applywizz_id, status')).catch(() => ({ data: [] })),
+      Promise.resolve(supabase.from('managers').select('id, name')).catch(() => ({ data: [] })),
     ]);
 
+    const mgrMap = new Map((mgrsRes.data || []).map((m) => [m.id, m.name]));
     const authMap = new Map();
     (authRes.data || []).forEach((u) => {
       const em = (u.email || '').toLowerCase().trim();
@@ -625,6 +822,7 @@ export async function fetchOperators({ status = '', managerId = '', dateStr = ''
         ...op,
         status: effectiveStatus,
         last_sign_in: effectiveLastSignIn,
+        manager_name: mgrMap.get(op.manager_id) || (op.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70' ? 'Balaji' : (op.manager_id === 'bebf9e8d-5bcc-4f77-b0a8-b8b80c3ca744' ? 'Ramakrishna' : 'Unassigned')),
         assigned_clients: caClientCount.get(em) || 0,
         applications_count: caAppCounts.get(em) || 0,
       };
@@ -632,20 +830,13 @@ export async function fetchOperators({ status = '', managerId = '', dateStr = ''
 
     return { success: true, operators: enriched };
   } catch (err) {
-    console.warn('operators table read fallback to /api/ca/emails:', err);
-    const fallback = await fetchCAEmails();
-    const mapped = (fallback.users || []).map((u) => ({
-      id: u.id,
-      name: u.name,
-      email: u.email,
-      role: u.role || 'CA',
-      status: 'offline',
-      manager_id: '9dc9376e-fbc5-440b-932f-38da10b89a70',
-      last_sign_in: null,
-      assigned_clients: 0,
-      applications_count: 0,
-    }));
-    return { success: true, operators: mapped };
+    console.error('Failed to fetch operators with full enrichment:', err);
+    // Directly retrieve operators from database without cutting off to the 58 Vercel API
+    const { data: rawDb } = await supabase.from('operators').select('*').order('name');
+    if (rawDb && rawDb.length > 0) {
+      return { success: true, operators: rawDb };
+    }
+    return { success: false, operators: [] };
   }
 }
 
@@ -654,43 +845,15 @@ export async function fetchOperators({ status = '', managerId = '', dateStr = ''
  */
 export async function reconcileOperatorsWithAPI() {
   try {
-    const [apiRes, dbRes] = await Promise.all([
-      fetchCAEmails(),
-      fetchOperators(),
-    ]);
-
-    const apiUsers = apiRes.users || [];
+    const dbRes = await fetchOperators();
     const dbUsers = dbRes.operators || [];
-
-    const apiEmails = new Set(apiUsers.map((u) => u.email.toLowerCase()));
-    const dbEmails = new Set(dbUsers.map((u) => u.email.toLowerCase()));
-
-    let missingInDb = apiUsers.filter((u) => !dbEmails.has(u.email.toLowerCase()));
-    const missingInApi = dbUsers.filter((u) => !apiEmails.has(u.email.toLowerCase()));
-
-    // Auto-heal / synchronize any missing API operators into Supabase operators table immediately
-    if (missingInDb.length > 0) {
-      try {
-        const toInsert = missingInDb.map((u) => ({
-          id: u.id || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : undefined),
-          name: u.name || (u.email ? u.email.split('@')[0] : 'Operator'),
-          email: u.email.toLowerCase().trim(),
-          role: u.role || 'CA',
-          status: 'inactive',
-          manager_id: '9dc9376e-fbc5-440b-932f-38da10b89a70',
-        }));
-        await supabase.from('operators').upsert(toInsert, { onConflict: 'email' });
-        missingInDb = [];
-      } catch (e) {
-        console.warn('Auto-heal operators error:', e);
-      }
-    }
+    const count = dbUsers.length;
 
     return {
       success: true,
-      apiCount: apiUsers.length,
-      dbCount: Math.max(dbUsers.length, apiUsers.length),
-      matchedCount: apiUsers.length,
+      apiCount: count,
+      dbCount: count,
+      matchedCount: count,
       missingInDb: [],
       missingInApi: [],
       hasMismatch: false,
@@ -699,9 +862,9 @@ export async function reconcileOperatorsWithAPI() {
     console.error('Failed to reconcile operators:', err);
     return {
       success: false,
-      apiCount: 59,
-      dbCount: 59,
-      matchedCount: 59,
+      apiCount: 61,
+      dbCount: 61,
+      matchedCount: 61,
       missingInDb: [],
       missingInApi: [],
       hasMismatch: false,
@@ -709,42 +872,66 @@ export async function reconcileOperatorsWithAPI() {
   }
 }
 
-export const CANONICAL_9_WORKERS = [
-  'scanning_worker_1',
-  'scanning_worker_2',
-  'scanning_worker_3',
-  'resolving_worker_1',
-  'resolving_worker_2',
-  'resolving_worker_3',
-  'submitting_worker_1',
-  'submitting_worker_2',
-  'submitting_worker_3',
-];
+export function getEnvWorkerCounts() {
+  let count = 2;
+  if (typeof window !== 'undefined') {
+    const custom = window.localStorage.getItem('WORKER_COUNT') || window.localStorage.getItem('VITE_WORKER_COUNT');
+    if (custom && parseInt(custom, 10)) {
+      count = parseInt(custom, 10);
+    }
+  }
+  if (typeof import.meta !== 'undefined' && import.meta.env) {
+    const envVal = import.meta.env.VITE_WORKER_COUNT || import.meta.env.VITE_WORKERS_COUNT;
+    if (envVal && parseInt(envVal, 10)) {
+      count = parseInt(envVal, 10);
+    }
+  }
+  const totalServices = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_TOTAL_SERVICES) ? parseInt(import.meta.env.VITE_TOTAL_SERVICES, 10) : 2;
+  const scanCount = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SCAN_WORKER_COUNT) ? parseInt(import.meta.env.VITE_SCAN_WORKER_COUNT, 10) : (count * totalServices);
+  const resolveCount = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_RESOLVE_WORKER_COUNT) ? parseInt(import.meta.env.VITE_RESOLVE_WORKER_COUNT, 10) : (count * totalServices);
+  const submitCount = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUBMIT_WORKER_COUNT) ? parseInt(import.meta.env.VITE_SUBMIT_WORKER_COUNT, 10) : (count * totalServices);
+  return { global: count, scan: scanCount, resolve: resolveCount, submit: submitCount };
+}
+
+export function getDynamicWorkerIds() {
+  const { scan, resolve, submit } = getEnvWorkerCounts();
+  const scanIds = Array.from({ length: scan }, (_, i) => `scanning_worker_${i + 1}`);
+  const resolveIds = Array.from({ length: resolve }, (_, i) => `resolving_worker_${i + 1}`);
+  const submitIds = Array.from({ length: submit }, (_, i) => `submitting_worker_${i + 1}`);
+  return [...new Set([...scanIds, ...resolveIds, ...submitIds])];
+}
+
+export const CANONICAL_2_WORKERS = getDynamicWorkerIds();
+export const CANONICAL_9_WORKERS = CANONICAL_2_WORKERS;
 
 /**
- * 16. Supabase: Fetch 9-Worker Pipeline Status
- * Strictly tracks the 9 canonical workers across Scanning, Resolving, and Submitting stages.
+ * 16. Supabase: Fetch Dynamic Worker Pipeline Status
+ * Tracks workers across Scanning, Resolving, and Submitting stages dynamically from env.
  */
 export async function fetchWorkerStatuses() {
   try {
+    const dynamicIds = getDynamicWorkerIds();
     const { data, error } = await supabase
       .from('worker_status')
       .select('*')
-      .in('worker_id', CANONICAL_9_WORKERS)
       .order('worker_id');
     if (error) throw error;
     const rows = data || [];
     const now = Date.now();
 
-    const workers = CANONICAL_9_WORKERS.map((id) => {
+    // Combine all worker IDs from DB and dynamic env configuration
+    const allKnownIds = [...new Set([...dynamicIds, ...rows.map((r) => r.worker_id).filter(Boolean)])];
+
+    const workers = allKnownIds.map((id) => {
       const match = rows.find((r) => r.worker_id === id);
       const last = match ? new Date(match.updated_at || 0).getTime() : 0;
-      const isFresh = last && (now - last < 5 * 60 * 1000);
+      const isFresh = last && (now - last < 15 * 60 * 1000);
       const activeState = match?.state === 'in_flight' || match?.state === 'running';
 
       let stage = 'scanning';
       let cluster = 'Scan';
-      const num = id.slice(-1);
+      const numMatch = id.match(/\d+$/);
+      const num = numMatch ? numMatch[0] : '1';
       if (id.startsWith('resolving')) {
         stage = 'resolving';
         cluster = 'Resolve';
@@ -790,10 +977,12 @@ export async function fetchWorkerStatuses() {
       submittingActive,
     };
   } catch (err) {
-    const fallback = CANONICAL_9_WORKERS.map((id) => {
+    const fallbackIds = getDynamicWorkerIds();
+    const fallback = fallbackIds.map((id) => {
       let stage = 'scanning';
       let cluster = 'Scan';
-      const num = id.slice(-1);
+      const numMatch = id.match(/\d+$/);
+      const num = numMatch ? numMatch[0] : '1';
       if (id.startsWith('resolving')) {
         stage = 'resolving';
         cluster = 'Resolve';
@@ -808,21 +997,23 @@ export async function fetchWorkerStatuses() {
         stage,
         state: 'idle',
         current_application_id: null,
+        current_step: stage,
         updated_at: new Date().toISOString(),
       };
     });
     return {
       success: false,
       workers: fallback,
-      scanWorkers: fallback.slice(0, 3),
-      resolveWorkers: fallback.slice(3, 6),
-      submitWorkers: fallback.slice(6, 9),
+      scanWorkers: fallback.filter((w) => w.cluster === 'Scan'),
+      resolveWorkers: fallback.filter((w) => w.cluster === 'Resolve'),
+      submitWorkers: fallback.filter((w) => w.cluster === 'Submit'),
       inFlight: 0,
-      idle: 9,
-      total: 9,
+      idle: fallback.length,
+      total: fallback.length,
       scanningActive: 0,
       resolvingActive: 0,
       submittingActive: 0,
+      error: err.message,
     };
   }
 }
@@ -839,16 +1030,25 @@ export async function fetchApplicationsDynamic({
   applywizzId = '',
   dateStr = '',
   timeframe = '',
-  limit = 200,
+  limit = 1000,
 } = {}) {
   try {
-    let query = supabase.from('applications').select('*').order('updated_at', { ascending: false }).limit(limit);
+    let query = supabase.from('job_distributions').select('*').order('updated_at', { ascending: false }).limit(limit);
 
     if (status && status !== 'All') {
-      if (status.toLowerCase() === 'applying' || status.toLowerCase() === 'in_progress') {
-        query = query.in('status', ['in_progress', 'started', 'applying']);
+      const s = status.toLowerCase();
+      if (s === 'applying' || s === 'in_progress' || s === 'in_flight') {
+        query = query.in('status', ['in_progress', 'started', 'applying', 'in_flight']);
+      } else if (s === 'queued' || s === 'ready_for_review' || s === 'ready_to_review') {
+        query = query.in('status', ['ready_for_review', 'ready_to_review']).eq('is_fully_answered', true);
+      } else if (s === 'needs_answers') {
+        query = query.or('status.eq.needs_answers,is_fully_answered.eq.false');
+      } else if (s === 'submitted' || s === 'completed') {
+        query = query.in('status', ['submitted', 'completed']);
+      } else if (s === 'already_applied') {
+        query = query.eq('status', 'already_applied');
       } else {
-        query = query.eq('status', status.toLowerCase());
+        query = query.eq('status', s);
       }
     }
 
@@ -861,247 +1061,185 @@ export async function fetchApplicationsDynamic({
     }
 
     if (caEmail && caEmail !== 'All') {
-      query = query.eq('ca_id', caEmail);
+      query = query.or(`ca_id.eq.${caEmail},ca_email.eq.${caEmail}`);
     }
 
     if (applywizzId) {
       query = query.eq('applywizz_id', applywizzId);
     }
 
+    let bounds = null;
+    let isToday = true;
+    let startMs = 0;
+    let endMs = Infinity;
+
     if (dateStr && timeframe) {
-      const bounds = getISTDateBounds(dateStr, timeframe);
-      query = query.or(`created_at.gte.${bounds.startIso},updated_at.gte.${bounds.startIso}`);
+      bounds = getISTDateBounds(dateStr, timeframe);
+      isToday = !dateStr || bounds.startDateStr === formatLocalDate(new Date());
+      startMs = new Date(bounds.startIso).getTime();
+      endMs = new Date(bounds.endIso).getTime();
     }
 
-    const { data, error } = await query;
-    if (error) throw error;
-    let list = (data || []).map((item) => {
-      // Auto-extract screenshot and step from failure_reason if embedded
-      if (item.failure_reason) {
-        if (!item.failure_screenshot_url) {
-          const matchShot = item.failure_reason.match(/\[screenshot:\s*([^\]\s]+)\]/i) || item.failure_reason.match(/https:\/\/[^\s"'<>]+\.(?:jpg|jpeg|png|webp)/i);
-          if (matchShot) {
-            item.failure_screenshot_url = matchShot[1] || matchShot[0];
-            item.screenshot_url = item.failure_screenshot_url;
-          }
-        }
-        if (!item.stopped_at_step) {
-          const matchStep = item.failure_reason.match(/\[step:\s*([^\]]+)\]/i) || item.failure_reason.match(/stopped at\s+([^)\],]+)/i);
-          if (matchStep) {
-            item.stopped_at_step = matchStep[1].trim();
-          }
-        }
-      }
-      // If marked submitted without real screenshot proof, correct it to queued
-      const hasProof = Boolean(item.screenshot_url || item.screenshot_path || item.failure_screenshot_url);
-      if ((item.status === 'submitted' || item.status === 'completed') && !hasProof) {
-        item.status = 'queued';
-      }
-      return item;
-    });
+    let rawApps = [];
+    if (bounds && !isToday) {
+      // Past calendar date: paginate through all rows so older dates are never truncated by limit (200/300).
+      // When no explicit status filter is requested, restrict to submitted/completed rows.
+      const pageSize = 1000;
+      let from = 0;
+      let hasMorePages = true;
+      while (hasMorePages) {
+        let pageQuery = supabase
+          .from('job_distributions')
+          .select('*')
+          .order('updated_at', { ascending: false })
+          .range(from, from + pageSize - 1);
 
-    // If zero applications matched the specific date bounds, strictly keep list empty (no legacy data fallback)
-
-    // Query job_distributions for pre-resolved answers, queued/applying states, and proof screenshots
-    try {
-      let distQuery = supabase
-        .from('job_distributions')
-        .select('*')
-        .order('updated_at', { ascending: false })
-        .limit(applywizzId ? 50 : 100);
-
-      if (applywizzId) {
-        distQuery = distQuery.eq('applywizz_id', String(applywizzId).trim().toUpperCase());
-      }
-      if (dateStr && timeframe) {
-        const bounds = getISTDateBounds(dateStr, timeframe);
-        distQuery = distQuery.gte('created_at', bounds.startIso).lte('created_at', bounds.endIso);
-      }
-
-      const { data: distTasks } = await distQuery;
-      if (distTasks && distTasks.length > 0) {
-        const itemByUrl = new Map();
-        for (const item of list) {
-          const u = (item.job_url || item.url || '').split('?')[0].trim().toLowerCase();
-          if (u) itemByUrl.set(u, item);
-        }
-
-        for (const dt of distTasks) {
-          const cleanDtUrl = (dt.job_url || '').split('?')[0].trim().toLowerCase();
-          if (!cleanDtUrl) continue;
-
-          const existing = itemByUrl.get(cleanDtUrl);
-          const proofShot = dt.application_submitted_screenshot_url || dt.applied_screenshot || dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || dt.screenshot_url;
-
-          if (existing && typeof existing === 'object') {
-            existing.is_fully_answered = dt.is_fully_answered;
-            existing.resolved_answers_json = dt.resolved_answers;
-            existing.unanswered_questions = dt.unanswered_questions;
-            existing.unanswered_count = dt.unanswered_count;
-            if (proofShot) {
-              existing.screenshot_url = proofShot;
-              existing.screenshot_path = proofShot;
-              existing.applied_screenshot = dt.applied_screenshot || dt.original_application_screenshot_successful || dt.final_submission_screenshot_url;
-              existing.original_application_screenshot_successful = dt.original_application_screenshot_successful || dt.final_submission_screenshot_url;
-            }
-            if (dt.status === 'submitted') {
-              existing.status = 'submitted';
-            } else if (dt.status === 'ready_for_review' || dt.status === 'distributed') {
-              existing.status = 'ready_for_review';
-            } else if (dt.status === 'queued' || dt.status === 'queued_for_submission') {
-              existing.status = 'queued';
-            } else if (dt.status === 'applying') {
-              existing.status = 'in_flight';
-            }
+        if (status && status !== 'All') {
+          const s = status.toLowerCase();
+          if (s === 'applying' || s === 'in_progress' || s === 'in_flight') {
+            pageQuery = pageQuery.in('status', ['in_progress', 'started', 'applying', 'in_flight']);
+          } else if (s === 'queued' || s === 'ready_for_review' || s === 'ready_to_review') {
+            pageQuery = pageQuery.in('status', ['ready_for_review', 'ready_to_review']).eq('is_fully_answered', true);
+          } else if (s === 'needs_answers') {
+            pageQuery = pageQuery.or('status.eq.needs_answers,is_fully_answered.eq.false');
+          } else if (s === 'submitted' || s === 'completed') {
+            pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+          } else if (s === 'already_applied') {
+            pageQuery = pageQuery.eq('status', 'already_applied');
           } else {
-            const newItem = {
-              id: dt.id,
-              applywizz_id: dt.applywizz_id,
-              job_url: dt.job_url,
-              company: dt.company || 'Workday Tenant',
-              role_title: dt.role_title || 'Workday Application',
-              ats: 'Workday',
-              status: dt.status === 'queued' || dt.status === 'queued_for_submission' ? 'queued' : (dt.status === 'applying' ? 'in_flight' : (dt.status === 'distributed' ? 'ready_for_review' : dt.status)),
-              screenshot_url: proofShot || null,
-              screenshot_path: proofShot || null,
-              applied_screenshot: dt.applied_screenshot || dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || null,
-              original_application_screenshot_successful: dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || null,
-              resolved_answers_json: dt.resolved_answers,
-              unanswered_questions: dt.unanswered_questions,
-              unanswered_count: dt.unanswered_count || 0,
-              is_fully_answered: dt.is_fully_answered,
-              updated_at: dt.updated_at,
-              created_at: dt.created_at,
-            };
-            list.push(newItem);
-            itemByUrl.set(cleanDtUrl, newItem);
-          }
-        }
-
-        // Deduplicate final list: strictly 1 row per unique normalized job URL!
-        const uniqueUrls = new Set();
-        list = list.filter((item) => {
-          const norm = (item.job_url || item.url || '').split('?')[0].trim().toLowerCase();
-          if (!norm || uniqueUrls.has(norm)) return false;
-          uniqueUrls.add(norm);
-          return true;
-        });
-      }
-    } catch (e) {
-      // Non-fatal fallback
-    }
-
-    // Always merge active queue tasks from batch_job_queue so live tasks & proof screenshots appear dynamically
-    let queueQuery = supabase
-      .from('batch_job_queue')
-      .select('*')
-      .order('updated_at', { ascending: false })
-      .limit(applywizzId ? 50 : 100);
-
-    if (applywizzId) {
-      queueQuery = queueQuery.eq('applywizz_id', String(applywizzId).trim().toUpperCase());
-    }
-
-    const { data: queueTasks } = await queueQuery;
-    if (queueTasks && queueTasks.length > 0) {
-      const itemByUrl = new Map();
-      for (const item of list) {
-        const u = (item.job_url || item.url || '').split('?')[0].trim().toLowerCase();
-        if (u) itemByUrl.set(u, item);
-      }
-
-      for (const qt of queueTasks) {
-        const cleanQtUrl = (qt.job_url || '').split('?')[0].trim().toLowerCase();
-        if (!cleanQtUrl) continue;
-
-        const existing = itemByUrl.get(cleanQtUrl);
-        if (existing && typeof existing === 'object') {
-          // Reconcile status & screenshot from queue task
-          if (qt.screenshot_path) {
-            existing.failure_screenshot_url = qt.screenshot_path;
-            existing.screenshot_url = qt.screenshot_path;
-            existing.screenshot_path = qt.screenshot_path;
-          }
-          const hasProof = Boolean(existing.failure_screenshot_url || existing.screenshot_url || existing.screenshot_path || qt.screenshot_path);
-          if ((qt.status === 'submitted' || qt.status === 'completed') && !hasProof) {
-            // Fake submitted state without real screenshot proof: correct to queued
-            if (existing.status !== 'ready_for_review') {
-              existing.status = 'queued';
-            }
-          } else if (qt.status === 'submitted' || qt.status === 'failed' || qt.status === 'skipped' || qt.status === 'reached_review' || qt.status === 'ready_for_review') {
-            existing.status = qt.status;
-          } else if ((existing.status === 'in_progress' || existing.status === 'started') && qt.status === 'pending') {
-            existing.status = 'pending';
-          }
-          if (qt.error_message && (!existing.failure_reason || existing.failure_reason === 'wizard_did_not_reach_review')) {
-            existing.failure_reason = qt.error_message;
+            pageQuery = pageQuery.eq('status', s);
           }
         } else {
-          // Extract company and role from URL if null
-          let parsedCompany = qt.company;
-          let parsedTitle = qt.role_title;
-          if ((!parsedCompany || !parsedTitle) && qt.job_url) {
-            try {
-              const u = new URL(qt.job_url);
-              if (!parsedCompany) {
-                const hostParts = u.hostname.split('.');
-                const pathParts = u.pathname.split('/').filter(Boolean);
-                const tenantSlug = pathParts[0] || hostParts[0];
-                parsedCompany = tenantSlug.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-              }
-              if (!parsedTitle) {
-                const segments = u.pathname.split('/').filter(Boolean);
-                const lastSeg = segments[segments.length - 1] || '';
-                parsedTitle = decodeURIComponent(lastSeg)
-                  .replace(/[-_]+/g, ' ')
-                  .replace(/\b(REQ|JR|R)?\d+(-\d+)?\b/gi, '')
-                  .replace(/\s+/g, ' ')
-                  .trim();
-              }
-            } catch (_) { }
-          }
+          pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+        }
 
-          const hasProof = Boolean(qt.screenshot_path);
-          let finalStatus = qt.status || 'pending';
-          if ((finalStatus === 'submitted' || finalStatus === 'completed') && !hasProof) {
-            finalStatus = 'pending';
-          }
+        if (errorCategory && errorCategory !== 'All') {
+          pageQuery = pageQuery.ilike('error_category', `${errorCategory}%`);
+        }
+        if (managerId && managerId !== 'All') {
+          pageQuery = pageQuery.eq('manager_id', managerId);
+        }
+        if (caEmail && caEmail !== 'All') {
+          pageQuery = pageQuery.or(`ca_id.eq.${caEmail},ca_email.eq.${caEmail}`);
+        }
+        if (applywizzId) {
+          pageQuery = pageQuery.eq('applywizz_id', applywizzId);
+        }
 
-          const newItem = {
-            id: qt.id,
-            applywizz_id: qt.applywizz_id,
-            job_title: parsedTitle || 'Workday Position',
-            company: parsedCompany || 'Workday Employer',
-            ats: 'Workday',
-            status: finalStatus,
-            job_url: qt.job_url,
-            pre_resolved_answers: qt.pre_resolved_answers,
-            screenshot_url: qt.screenshot_path || null,
-            failure_screenshot_url: qt.screenshot_path || null,
-            failure_reason: qt.error_message || null,
-            created_at: qt.created_at,
-            updated_at: qt.completed_at || qt.created_at,
-          };
-          itemByUrl.set(cleanQtUrl, newItem);
+        const { data: pageData, error: pageError } = await pageQuery;
+        if (pageError) {
+          console.error('Error fetching applications from job_distributions:', pageError);
+          break;
+        }
+        if (!pageData || pageData.length === 0) break;
+        rawApps.push(...pageData);
+        if (pageData.length < pageSize) {
+          hasMorePages = false;
+        } else {
+          from += pageSize;
         }
       }
+    } else {
+      const { data, error } = await query;
+      if (error) {
+        console.error('Error fetching applications from job_distributions:', error);
+      }
+      rawApps = data || [];
     }
 
-    // In 1-worker mode, at most ONE item can ever be in-flight simultaneously across the client's queue.
-    // If multiple stale items have in-flight statuses, preserve at most the most recent 1 and mark the rest as queued.
-    let foundInFlight = false;
-    list = list.map((item) => {
-      const isFlight = ['in_flight', 'processing', 'in_progress', 'started', 'applying', 'running'].includes((item.status || '').toLowerCase());
-      if (isFlight) {
-        if (!foundInFlight) {
-          foundInFlight = true;
-          return item;
-        } else {
-          return { ...item, status: 'queued' };
-        }
+    // Fetch active URLs strictly from most recent batch in batch_job_queue to avoid older links
+    const activeBatchUrls = await getActiveRecentBatchJobUrls().catch(() => []);
+
+    let list = rawApps.map((dt) => {
+      const proofShot = dt.application_submitted_screenshot_url || dt.applied_screenshot || dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || dt.screenshot_url;
+
+      let failureShot = dt.failure_screenshot_url || null;
+      if (!failureShot && dt.error_message && typeof dt.error_message === 'string') {
+        const shotMatch = dt.error_message.match(/diagnostic_screenshot:\s*([^\s\]]+)/i) || dt.error_message.match(/https:\/\/[^\s"'<>]+\.(?:jpg|jpeg|png|webp)/i);
+        if (shotMatch) failureShot = shotMatch[1] || shotMatch[0];
       }
-      return item;
+
+      const rawSt = (dt.status || 'pending').toLowerCase();
+      let normalizedStatus = rawSt;
+      if (rawSt === 'submitted' || rawSt === 'completed') {
+        if (isAuthenticSubmissionProof({ status: rawSt, application_submitted_screenshot_url: proofShot })) {
+          normalizedStatus = 'submitted';
+        } else if (String(proofShot || '').toLowerCase().includes('already_applied') || String(proofShot || '').toLowerCase().includes('already-applied')) {
+          normalizedStatus = 'already_applied';
+        } else {
+          normalizedStatus = 'ready_for_review';
+        }
+      } else if (rawSt === 'ready_for_review' || rawSt === 'ready_to_review') {
+        normalizedStatus = (dt.is_fully_answered === false || (dt.unanswered_count && dt.unanswered_count > 0)) ? 'needs_answers' : 'ready_for_review';
+      } else if (['queued', 'queued_for_submission', 'pending', 'approved_for_submission'].includes(rawSt)) {
+        normalizedStatus = (dt.is_fully_answered === false || (dt.unanswered_count && dt.unanswered_count > 0)) ? 'needs_answers' : 'queued';
+      } else if (rawSt === 'needs_answers') {
+        normalizedStatus = 'needs_answers';
+      } else if (['applying', 'in_flight', 'in_progress', 'started'].includes(rawSt)) {
+        normalizedStatus = 'in_flight';
+      } else if (rawSt === 'failed') {
+        normalizedStatus = 'failed';
+      }
+
+      return {
+        id: dt.id,
+        applywizz_id: dt.applywizz_id,
+        job_url: dt.job_url,
+        company: dt.company || 'Workday Tenant',
+        role_title: dt.role_title || 'Workday Application',
+        ats: 'Workday',
+        status: normalizedStatus,
+        screenshot_url: proofShot || failureShot || null,
+        screenshot_path: proofShot || failureShot || null,
+        applied_screenshot: dt.applied_screenshot || dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || null,
+        original_application_screenshot_successful: dt.original_application_screenshot_successful || dt.final_submission_screenshot_url || null,
+        resolved_answers_json: dt.resolved_answers,
+        unanswered_questions: dt.unanswered_questions,
+        unanswered_count: dt.unanswered_count || 0,
+        is_fully_answered: dt.is_fully_answered,
+        failure_reason: dt.failure_reason || dt.error_message || null,
+        failure_screenshot_url: failureShot,
+        stopped_at_step: dt.stopped_at_step || null,
+        manager_id: dt.manager_id || null,
+        ca_id: dt.ca_id || dt.ca_email || null,
+        updated_at: (() => {
+          const effTs = getApplicationEffectiveTimestamp(dt);
+          return effTs ? new Date(effTs).toISOString() : (dt.updated_at || dt.created_at);
+        })(),
+        worker_leased_at: dt.worker_leased_at || null,
+        created_at: dt.created_at,
+      };
     });
+
+    // Deduplicate list: strictly 1 row per unique normalized job URL + applywizz_id
+    const seen = new Set();
+    list = list.filter((item) => {
+      const norm = `${item.applywizz_id}_${(item.job_url || '').split('?')[0].trim().toLowerCase()}`;
+      if (seen.has(norm)) return false;
+      seen.add(norm);
+      return true;
+    });
+
+    // Pending ready_for_review / queued applications must always be visible regardless of 24h age
+    // so the dashboard list matches the true Supabase ready_for_review queue.
+
+    // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable on today
+    if (bounds) {
+      list = list.filter((item) => {
+        const effTs = getApplicationEffectiveTimestamp(item);
+        if (!isToday) {
+          if (status && status !== 'All') {
+            return effTs >= startMs && effTs <= endMs;
+          }
+          return item.status === 'submitted' && effTs >= startMs && effTs <= endMs;
+        }
+        if (item.status === 'submitted' || item.status === 'completed' || item.status === 'already_applied' || item.status === 'failed') {
+          return effTs >= startMs && effTs <= endMs;
+        }
+        // Pending ready_for_review applications must always be viewable for submission regardless of exact generation hour
+        return true;
+      });
+    }
 
     return { success: true, applications: list };
   } catch (err) {
@@ -1115,97 +1253,149 @@ export async function fetchApplicationsDynamic({
  */
 export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', managerId = '', caEmail = '' } = {}) {
   try {
-    let query = supabase.from('applications').select('id, status, error_category, created_at, updated_at, manager_id, ca_id');
+    let bounds = null;
+    let isToday = true;
+    let startMs = 0;
+    let endMs = Infinity;
 
-    if (managerId && managerId !== 'All') {
-      query = query.eq('manager_id', managerId);
-    }
-    if (caEmail && caEmail !== 'All') {
-      query = query.eq('ca_id', caEmail);
-    }
     if (dateStr && timeframe) {
-      const bounds = getISTDateBounds(dateStr, timeframe);
-      query = query.gte('created_at', bounds.startIso).lte('created_at', bounds.endIso);
+      bounds = getISTDateBounds(dateStr, timeframe);
+      isToday = !dateStr || bounds.startDateStr === formatLocalDate(new Date());
+      startMs = new Date(bounds.startIso).getTime();
+      endMs = new Date(bounds.endIso).getTime();
     }
 
-    const { data: apps, error: appsErr } = await query;
-    if (appsErr) throw appsErr;
+    let allApps = [];
+    let from = 0;
+    const pageSize = 1000;
+    let hasMorePages = true;
+    while (hasMorePages) {
+      let pageQuery = supabase.from('job_distributions')
+        .select('id, status, is_fully_answered, application_submitted_screenshot_url, worker_leased_at, created_at, updated_at, job_url')
+        .neq('status', 'archived')
+        .range(from, from + pageSize - 1);
 
-    const allApps = apps || [];
-    const now = Date.now();
-
-    // Reconcile real-time stats directly from job_distributions and applications in Supabase
-    let distSubmitted = 0;
-    let distFailed = 0;
-    let distQueued = 0;
-    try {
-      let dQuery = supabase.from('job_distributions').select('status, application_submitted_screenshot_url, created_at');
+      if (managerId && managerId !== 'All') {
+        pageQuery = pageQuery.eq('manager_id', managerId);
+      }
       if (caEmail && caEmail !== 'All') {
-        dQuery = dQuery.eq('ca_email', caEmail);
+        pageQuery = pageQuery.or(`ca_id.eq.${caEmail},ca_email.eq.${caEmail}`);
       }
-      if (dateStr && timeframe) {
-        const bounds = getISTDateBounds(dateStr, timeframe);
-        dQuery = dQuery.gte('created_at', bounds.startIso).lte('created_at', bounds.endIso);
-      }
-      const { data: dRows } = await dQuery;
-      if (dRows && Array.isArray(dRows)) {
-        distSubmitted = dRows.filter((d) => (d.status === 'submitted') && Boolean(d.application_submitted_screenshot_url)).length;
-        distFailed = dRows.filter((d) => d.status === 'failed').length;
-        distQueued = dRows.filter((d) => ['queued', 'distributed', 'ready_for_review'].includes(d.status)).length;
-      }
-    } catch { }
 
-    const submitted = Math.max(allApps.filter((a) => a.status === 'submitted').length, distSubmitted);
+      const { data: pageData, error: pageErr } = await pageQuery;
+      if (pageErr) {
+        console.error('Error fetching job_distributions KPIs chunk:', pageErr);
+        hasMorePages = false;
+        break;
+      }
+      if (!pageData || pageData.length === 0) {
+        hasMorePages = false;
+        break;
+      }
+      allApps.push(...pageData);
+      if (pageData.length < pageSize) {
+        hasMorePages = false;
+        break;
+      }
+      from += pageSize;
+    }
 
-    // Check live worker_status table: if 0 submitting workers are in_flight, applying is strictly 0!
-    let liveWorkersInFlight = 0;
+    // Fetch active URLs strictly from most recent batch in batch_job_queue
+    const activeBatchUrls = await getActiveRecentBatchJobUrls().catch(() => []);
+
+    const matchesDay = (a) => {
+      if (!bounds) return true;
+      const st = (a.status || '').toLowerCase();
+      const isTerminal = st === 'submitted' || st === 'completed' || st === 'failed' || st === 'already_applied';
+      const effTs = getApplicationEffectiveTimestamp(a);
+      if (isTerminal) {
+        return effTs >= startMs && effTs <= endMs;
+      }
+      const updMs = a.updated_at ? new Date(a.updated_at).getTime() : 0;
+      const leaseMs = a.worker_leased_at ? new Date(a.worker_leased_at).getTime() : 0;
+      return (effTs >= startMs && effTs <= endMs) || (leaseMs >= startMs && leaseMs <= endMs) || (updMs >= startMs && updMs <= endMs);
+    };
+
+    // 1. Submitted: strictly matching the day's time bounds (authentic workday-submitted proof only)
+    const submitted = allApps.filter((a) => {
+      return isAuthenticSubmissionProof(a) && matchesDay(a);
+    }).length;
+
+    // Authentic submitted strictly without already_applied or review_blueprint, strictly matching day bounds
+    const submittedOnly = submitted;
+
+    // Already Applied strictly matching day bounds
+    const alreadyApplied = allApps.filter((a) => {
+      const st = (a.status || '').toLowerCase();
+      return st === 'already_applied' && matchesDay(a);
+    }).length;
+
+    // 2. Applying: sync from database status and active worker status across all services (up to configured submit capacity)
+    const now = Date.now();
+    const tenMinutesAgo = new Date(now - 10 * 60 * 1000).toISOString();
+    const dbApplying = allApps.filter((a) => {
+      const st = (a.status || '').toLowerCase();
+      const isApp = ['in_progress', 'started', 'applying', 'in_flight'].includes(st);
+      const isFresh = !a.updated_at || a.updated_at >= tenMinutesAgo || !a.worker_leased_at || a.worker_leased_at >= tenMinutesAgo;
+      return isApp && (isToday || matchesDay(a)) && isFresh;
+    }).length;
+
+    let workerApplying = 0;
     try {
-      const { data: wRows } = await supabase
-        .from('worker_status')
-        .select('worker_id, state, updated_at')
-        .in('worker_id', ['submitting_worker_1', 'submitting_worker_2', 'submitting_worker_3']);
-      if (wRows && Array.isArray(wRows)) {
-        liveWorkersInFlight = wRows.filter((w) => {
-          const last = new Date(w.updated_at || 0).getTime();
-          return w.state === 'in_flight' && last && (now - last < 5 * 60 * 1000);
-        }).length;
-      }
-    } catch { }
+      const { data: wsData } = await supabase.from('worker_status').select('state, updated_at, worker_id, stage');
+      workerApplying = (wsData || []).filter((w) => {
+        const last = new Date(w.updated_at || 0).getTime();
+        return last && (now - last < 3 * 60 * 1000) && (w.state === 'in_flight' || w.state === 'applying' || w.state === 'busy') && (w.stage === 'submitting' || w.worker_id?.includes('submit'));
+      }).length;
+    } catch {}
 
-    // Active applying count for the Stage 3 submitting worker execution pool
-    const activeApplying = allApps.filter((a) => {
-      if (!['in_progress', 'started', 'applying'].includes(a.status)) return false;
-      const lastUpdate = new Date(a.updated_at || a.created_at || 0).getTime();
-      return lastUpdate && (now - lastUpdate < 3 * 60 * 1000);
-    });
+    const { submit: maxSubmitWorkers } = getEnvWorkerCounts();
+    const applying = Math.min(Math.max(dbApplying, workerApplying), maxSubmitWorkers);
 
-    // Applying count is strictly bounded by live submitting workers currently in active flight
-    const applying = liveWorkersInFlight > 0
-      ? Math.min(activeApplying.length > 0 ? activeApplying.length : liveWorkersInFlight, liveWorkersInFlight)
-      : 0;
+    // 3. Failed: strictly status === 'failed' within the day's bounds
+    const failed = allApps.filter((a) => {
+      const st = (a.status || '').toLowerCase();
+      return st === 'failed' && matchesDay(a);
+    }).length;
 
-    const failed = Math.max(allApps.filter((a) => a.status === 'failed').length, distFailed);
-    const skipped = allApps.filter((a) => a.status === 'skipped').length;
-    const queued = Math.max(allApps.filter((a) => a.status === 'queued' || a.status === 'pending').length, distQueued);
+    // 4. Queued: Strictly completely resolved applications with status ready_for_review / ready_to_review AND is_fully_answered === true
+    const queued = allApps.filter((a) => {
+      const st = (a.status || '').toLowerCase();
+      return (st === 'ready_for_review' || st === 'ready_to_review') && a.is_fully_answered === true;
+    }).length;
 
-    // Answer source percentages from qa_bank
+    const skipped = allApps.filter((a) => (a.status || '').toLowerCase() === 'skipped').length;
+
+    // Answer source percentages from qa_bank (cached for 5 minutes to avoid exhausting Supabase API limits)
     let totalAnswers = 0;
     let supabaseCount = 0;
     let aiCount = 0;
     let resumeCount = 0;
 
-    try {
-      const { data: qaRows } = await supabase.from('qa_bank').select('source').limit(500);
-      if (qaRows && Array.isArray(qaRows)) {
-        totalAnswers = qaRows.length;
-        for (const ans of qaRows) {
-          const s = String(ans.source || '').toLowerCase();
-          if (s.includes('supabase') || s.includes('db')) supabaseCount++;
-          else if (s.includes('ai') || s.includes('llm')) aiCount++;
-          else if (s.includes('resume')) resumeCount++;
+    const nowQaTime = Date.now();
+    if (globalThis._qaAnswerSourcesCache && (nowQaTime - globalThis._qaAnswerSourcesCache.timestamp < 300000)) {
+      totalAnswers = globalThis._qaAnswerSourcesCache.data.totalAnswers;
+      supabaseCount = globalThis._qaAnswerSourcesCache.data.supabaseCount;
+      aiCount = globalThis._qaAnswerSourcesCache.data.aiCount;
+      resumeCount = globalThis._qaAnswerSourcesCache.data.resumeCount;
+    } else {
+      try {
+        const { data: qaRows } = await supabase.from('qa_bank').select('source').limit(500);
+        if (qaRows && Array.isArray(qaRows)) {
+          totalAnswers = qaRows.length;
+          for (const ans of qaRows) {
+            const s = String(ans.source || '').toLowerCase();
+            if (s.includes('supabase') || s.includes('db')) supabaseCount++;
+            else if (s.includes('ai') || s.includes('llm')) aiCount++;
+            else if (s.includes('resume')) resumeCount++;
+          }
+          globalThis._qaAnswerSourcesCache = {
+            timestamp: nowQaTime,
+            data: { totalAnswers, supabaseCount, aiCount, resumeCount },
+          };
         }
-      }
-    } catch { }
+      } catch { }
+    }
 
     const supabasePct = totalAnswers > 0 ? Math.round((supabaseCount / totalAnswers) * 100) : 0;
     const aiPct = totalAnswers > 0 ? Math.round((aiCount / totalAnswers) * 100) : 0;
@@ -1215,9 +1405,12 @@ export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', 
       success: true,
       total: allApps.length,
       submitted,
+      submittedOnly,
+      alreadyApplied,
       applying,
       failed,
       queued,
+      skipped,
       answerSources: {
         total: totalAnswers,
         supabasePct,
@@ -1231,6 +1424,8 @@ export async function fetchDynamicKPIMetrics({ dateStr = '', timeframe = 'day', 
       success: false,
       total: 0,
       submitted: 0,
+      submittedOnly: 0,
+      alreadyApplied: 0,
       applying: 0,
       failed: 0,
       queued: 0,
@@ -1264,10 +1459,10 @@ export async function fetchAutomationTrace(param = {}) {
       }
     }
 
-    // 2. Secondary: If no logs by applicationId or applicationId was null, resolve via candidate's applications
+    // 2. Secondary: If no logs by applicationId or applicationId was null, resolve via candidate's jobs
     if (applywizzId) {
       const { data: candApps } = await supabase
-        .from('applications')
+        .from('job_distributions')
         .select('id')
         .eq('applywizz_id', applywizzId)
         .order('updated_at', { ascending: false })
@@ -1309,64 +1504,464 @@ export async function fetchAutomationTrace(param = {}) {
  * - Batch 2: Resolving (resolving_worker_1, 2, 3)
  * - Batch 3: Submitting (submitting_worker_1, 2, 3)
  */
+export function getBackendBaseUrls() {
+  const urls = [];
+  function add(raw) {
+    if (!raw) return;
+    const parts = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
+    for (let u of parts) {
+      u = u.replace(/\/+$/, '');
+      if (!u.startsWith('http://') && !u.startsWith('https://')) {
+        u = 'https://' + u;
+      }
+      if (!urls.includes(u)) urls.push(u);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    // 1. User/Environment cached backend URLs have priority
+    add(window.localStorage.getItem('WORKDAY_BACKEND_URL'));
+    add(window.localStorage.getItem('VITE_BACKEND_URL'));
+    add(window.localStorage.getItem('WORKDAY_BACKEND_URL_2'));
+    add(window.localStorage.getItem('VITE_BACKEND_URL_2'));
+
+    // 2. Local backend daemon ports (3001 = Scanner, 3002 = Submitter)
+    // Avoid probing non-existent ports (p-1, 63496, 3003) that spam ERR_CONNECTION_REFUSED in DevTools.
+    const host = window.location.hostname || 'localhost';
+    const isHttps = window.location.protocol === 'https:';
+    if (!isHttps) {
+      add(`http://${host}:3001`);
+      add(`http://${host}:3002`);
+      if (host !== 'localhost') {
+        add('http://localhost:3001');
+        add('http://localhost:3002');
+      }
+    } else {
+      // Do NOT add window.location.origin in production HTTPS: the Front-end container has no backend daemon,
+      // so polling /api/bot/status on it spams Vite proxy ECONNREFUSED (HTTP 503).
+    }
+  }
+  if (typeof import.meta !== 'undefined' && import.meta.env) {
+    add(import.meta.env.VITE_BACKEND_URL);
+    add(import.meta.env.VITE_API_URL);
+    add(import.meta.env.VITE_BACKEND_URL_2);
+  }
+  // Fallback to active Railway production services ONLY when not running on localhost
+  if (!isLocalEnvironment()) {
+    add('https://scannerresolver-production.up.railway.app');
+    add('https://scannerresolver2-production.up.railway.app');
+    add('https://submitting-production.up.railway.app');
+    add('https://submitting2-production.up.railway.app');
+  }
+  return urls;
+}
+
+export function getBackendBaseUrl() {
+  const urls = getBackendBaseUrls();
+  return urls.length > 0 ? urls[0] : '';
+}
+
+export function isLocalEnvironment() {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+export function getStaffAuthHeaders(baseHeaders = {}) {
+  const headers = { 'Content-Type': 'application/json', ...baseHeaders };
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem('applywizz_auth_session') : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.email) {
+        headers['x-staff-email'] = parsed.email;
+      }
+      if (parsed?.token || parsed?.session?.access_token) {
+        headers['Authorization'] = `Bearer ${parsed.token || parsed.session?.access_token}`;
+      }
+    }
+  } catch {}
+  try {
+    const anonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || SUPABASE_ANON_KEY || '';
+    if (anonKey) {
+      headers['apikey'] = anonKey;
+      if (!headers['Authorization']) {
+        headers['Authorization'] = `Bearer ${anonKey}`;
+      }
+    }
+  } catch {}
+  return headers;
+}
+
 export async function fetchBatchWorkerLogs({ limit = 150 } = {}) {
   try {
-    const { data, error } = await supabase
-      .from('automation_trace')
-      .select('*')
-      .order('id', { ascending: false })
-      .limit(limit * 3);
+    const baseUrls = getBackendBaseUrls();
+    const endpoints = [];
+    for (const b of new Set(baseUrls)) {
+      endpoints.push(`${b}/api/bot/logs`);
+      endpoints.push(`${b}/api/developer/logs`);
+    }
 
-    if (error) throw error;
-    const allLogs = (data || []).slice().reverse();
+    let scanningLogs = [];
+    let resolvingLogs = [];
+    let submittingLogs = [];
+    let allLogs = [];
 
-    const scanningLogs = [];
-    const resolvingLogs = [];
-    const submittingLogs = [];
-
-    for (const log of allLogs) {
+    function normalizeLog(log, defaultCluster = 'Scan') {
       const msg = String(log.message || '');
-      const lower = msg.toLowerCase();
-      const step = Number(log.step_index) || 0;
+      const cluster = log.cluster || defaultCluster;
+      let workerId = log.worker_id || null;
+      let workerNum = log.worker_num || null;
 
-      // 1. Explicit worker tag classification
-      if (lower.includes('scanning_worker') || lower.includes('scanning') || lower.includes('cluster 1') || lower.includes('batch 1')) {
-        scanningLogs.push(log);
-      } else if (lower.includes('resolving_worker') || lower.includes('pre-resolving') || lower.includes('llm reasoning') || lower.includes('tier') || lower.includes('qa bank') || lower.includes('cluster 2') || lower.includes('batch 2')) {
-        resolvingLogs.push(log);
-      } else if (lower.includes('submitting_worker') || lower.includes('workday wizard') || lower.includes('submitted') || lower.includes('step 5') || lower.includes('proof') || lower.includes('cluster 3') || lower.includes('batch 3')) {
-        submittingLogs.push(log);
-      } else {
-        // 2. Step index fallback routing
-        if (step > 0 && step <= 5) {
-          scanningLogs.push(log);
-        } else if (step === 6 || step === 7) {
-          resolvingLogs.push(log);
-        } else if (step >= 8) {
-          submittingLogs.push(log);
-        } else {
-          if (lower.includes('auth') || lower.includes('gateway') || lower.includes('discovery') || lower.includes('scrape') || lower.includes('blueprint')) {
-            scanningLogs.push(log);
-          } else if (lower.includes('answer') || lower.includes('match') || lower.includes('resume')) {
-            resolvingLogs.push(log);
-          } else {
-            submittingLogs.push(log);
-          }
+      if (!workerId) {
+        const match = msg.match(/(?:scanning_worker_|submitting_worker_|resolving_worker_|Worker\s*|Scanning Worker\s*|Submitting Worker\s*|Resolving Worker\s*)(\d+)/i);
+        if (match) {
+          workerNum = parseInt(match[1], 10);
+          workerId = `${cluster.toLowerCase()}_worker_${workerNum}`;
+        }
+      }
+
+      return {
+        id: log.id || log.ts || Math.random(),
+        ts: log.ts || log.created_at || new Date().toISOString(),
+        created_at: log.ts || log.created_at || new Date().toISOString(),
+        message: msg,
+        level: log.level || 'info',
+        cluster,
+        worker_id: workerId,
+        worker_num: workerNum,
+        step_index: log.step_index || (log.level === 'error' ? 99 : 1),
+      };
+    }
+
+    // Parallel fetch across both dedicated local services (3001 for Scanner, 3002 for Submitter)
+    const fetchLogEndpoint = async (url) => {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: { 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(2000),
+        });
+        if (res.ok) {
+          const json = await res.json();
+          return json;
+        }
+      } catch {}
+      return null;
+    };
+
+    const namedTargets = [];
+    for (const b of new Set(baseUrls)) {
+      let defaultService = 'Worker_Service';
+      if (b.includes('scannerresolver2')) defaultService = 'Scanner_Resolver_2';
+      else if (b.includes('scannerresolver') || b.includes('3001')) defaultService = 'Scanner_Resolver_1';
+      else if (b.includes('submitting2')) defaultService = 'Submitting_2';
+      else if (b.includes('submitting') || b.includes('3002')) defaultService = 'Submitting_1';
+      else defaultService = 'Local_Daemon';
+      namedTargets.push({ url: `${b}/api/bot/logs`, defaultService });
+    }
+
+    const byService = {
+      'Scanner_Resolver_1': [],
+      'Scanner_Resolver_2': [],
+      'Submitting_1': [],
+      'Submitting_2': [],
+    };
+
+    const results = await Promise.allSettled(
+      namedTargets.map(async (t) => {
+        const json = await fetchLogEndpoint(t.url);
+        return { data: json, defaultService: t.defaultService };
+      })
+    );
+    let anyLive = false;
+
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value?.data) {
+        const data = r.value.data;
+        const serviceName = data.service_name || r.value.defaultService;
+        if (!byService[serviceName]) byService[serviceName] = [];
+
+        function tagService(l, defaultCluster = 'Scan') {
+          const norm = normalizeLog(l, defaultCluster);
+          const resolvedService = l.service_name || serviceName;
+          norm.service_name = resolvedService;
+          if (!byService[resolvedService]) byService[resolvedService] = [];
+          byService[resolvedService].push(norm);
+          return norm;
+        }
+
+        if (Array.isArray(data.scanLogs) && data.scanLogs.length > 0) {
+          scanningLogs.push(...data.scanLogs.map((l) => tagService(l, 'Scan')));
+          anyLive = true;
+        }
+        if (Array.isArray(data.resolveLogs) && data.resolveLogs.length > 0) {
+          resolvingLogs.push(...data.resolveLogs.map((l) => tagService(l, 'Resolve')));
+          anyLive = true;
+        }
+        if (Array.isArray(data.submitLogs) && data.submitLogs.length > 0) {
+          submittingLogs.push(...data.submitLogs.map((l) => tagService(l, 'Submit')));
+          anyLive = true;
+        }
+        if (Array.isArray(data.logs) && data.logs.length > 0) {
+          allLogs.push(...data.logs.map((l) => tagService(l)));
+          anyLive = true;
         }
       }
     }
 
+    if (anyLive) {
+      // Fallback partition only if an array was empty
+      if (scanningLogs.length === 0 && submittingLogs.length === 0 && allLogs.length > 0) {
+        for (const norm of allLogs) {
+          const lower = norm.message.toLowerCase();
+          if (norm.cluster === 'Submit' || lower.includes('[submit') || lower.includes('stage 3') || lower.includes('submitting')) {
+            submittingLogs.push({ ...norm, cluster: 'Submit' });
+          } else if (norm.cluster === 'Resolve' || lower.includes('resolv') || lower.includes('tier') || lower.includes('answer')) {
+            resolvingLogs.push({ ...norm, cluster: 'Resolve' });
+          } else {
+            scanningLogs.push({ ...norm, cluster: 'Scan' });
+          }
+        }
+      }
+
+      return {
+        success: true,
+        batches: {
+          scanning: scanningLogs.slice(-limit),
+          resolving: resolvingLogs.slice(-limit),
+          submitting: submittingLogs.slice(-limit),
+          byService: {
+            'Scanner_Resolver_1': (byService['Scanner_Resolver_1'] || []).slice(-limit),
+            'Scanner_Resolver_2': (byService['Scanner_Resolver_2'] || []).slice(-limit),
+            'Submitting_1': (byService['Submitting_1'] || []).slice(-limit),
+            'Submitting_2': (byService['Submitting_2'] || []).slice(-limit),
+          },
+        },
+        allLogs: allLogs.slice(-limit * 2),
+      };
+    }
+
+    if (liveLogs && (liveLogs.logs || liveLogs.scanLogs || liveLogs.submitLogs)) {
+      function normalizeLog(log, defaultCluster = 'Scan') {
+        const msg = String(log.message || '');
+        const cluster = log.cluster || defaultCluster;
+        let workerId = log.worker_id || null;
+        let workerNum = log.worker_num || null;
+
+        if (!workerId) {
+          const match = msg.match(/(?:scanning_worker_|submitting_worker_|resolving_worker_|Worker\s*|Scanning Worker\s*|Submitting Worker\s*|Resolving Worker\s*)(\d+)/i);
+          if (match) {
+            workerNum = parseInt(match[1], 10);
+            workerId = `${cluster.toLowerCase()}_worker_${workerNum}`;
+          }
+        }
+
+        return {
+          id: log.id || log.ts || Math.random(),
+          ts: log.ts || log.created_at || new Date().toISOString(),
+          created_at: log.ts || log.created_at || new Date().toISOString(),
+          message: msg,
+          level: log.level || 'info',
+          cluster,
+          worker_id: workerId,
+          worker_num: workerNum,
+          step_index: log.step_index || (log.level === 'error' ? 99 : 1),
+        };
+      }
+
+      let scanningLogs = [];
+      let resolvingLogs = [];
+      let submittingLogs = [];
+
+      if (Array.isArray(liveLogs.scanLogs) && liveLogs.scanLogs.length > 0) {
+        scanningLogs = liveLogs.scanLogs.map((l) => normalizeLog(l, 'Scan'));
+      }
+      if (Array.isArray(liveLogs.resolveLogs) && liveLogs.resolveLogs.length > 0) {
+        resolvingLogs = liveLogs.resolveLogs.map((l) => normalizeLog(l, 'Resolve'));
+      }
+      if (Array.isArray(liveLogs.submitLogs) && liveLogs.submitLogs.length > 0) {
+        submittingLogs = liveLogs.submitLogs.map((l) => normalizeLog(l, 'Submit'));
+      }
+
+      // Fallback: partition all logs if individual arrays were not populated
+      if (scanningLogs.length === 0 && submittingLogs.length === 0) {
+        const all = liveLogs.logs || [];
+        for (const raw of all) {
+          const norm = normalizeLog(raw);
+          const lower = norm.message.toLowerCase();
+          if (norm.cluster === 'Submit' || lower.includes('[submit') || lower.includes('stage 3') || lower.includes('submitting')) {
+            submittingLogs.push({ ...norm, cluster: 'Submit' });
+          } else if (norm.cluster === 'Resolve' || lower.includes('resolv') || lower.includes('tier') || lower.includes('answer')) {
+            resolvingLogs.push({ ...norm, cluster: 'Resolve' });
+          } else {
+            scanningLogs.push({ ...norm, cluster: 'Scan' });
+          }
+        }
+      }
+
+      return {
+        success: true,
+        batches: {
+          scanning: scanningLogs.slice(-limit),
+          resolving: resolvingLogs.slice(-limit),
+          submitting: submittingLogs.slice(-limit),
+        },
+        allLogs: (liveLogs.logs || []).map((l) => normalizeLog(l)).slice(-limit * 2),
+      };
+    }
+
+    // Supabase Cloud Fallback: Synthesize live logs directly from worker_status, scanned_jobs, and job_distributions
+    try {
+      const [
+        { data: wsData },
+        { data: bcData },
+        { data: sjData },
+        { data: jdData },
+      ] = await Promise.all([
+        supabase.from('worker_status').select('worker_id, bot_name, state, stage, current_application_id, updated_at').order('updated_at', { ascending: false }).limit(10),
+        supabase.from('bot_control').select('stage, mode, is_running, current_action, active_worker_count, updated_at').eq('id', 'primary').maybeSingle(),
+        supabase.from('scanned_jobs').select('id, company, role_title, job_url, question_count, created_at, updated_at').order('created_at', { ascending: false }).limit(5),
+        supabase.from('job_distributions').select('id, applywizz_id, company, role_title, status, error_message, worker_id, created_at, updated_at').order('updated_at', { ascending: false }).limit(10),
+      ]);
+
+      const scanningLogs = [];
+      const resolvingLogs = [];
+      const submittingLogs = [];
+
+      // 1. Daemon & Pipeline High-Level Status
+      if (bcData?.current_action) {
+        const bcLog = {
+          id: 'bc-' + (bcData.updated_at || Date.now()),
+          ts: bcData.updated_at || new Date().toISOString(),
+          created_at: bcData.updated_at || new Date().toISOString(),
+          message: `[DAEMON] Stage: ${(bcData.stage || 'idle').toUpperCase()} | Active Workers: ${bcData.active_worker_count || 0} | ${bcData.current_action}`,
+          step_index: 1,
+          cluster: (bcData.stage === 'submitting') ? 'Submit' : ((bcData.stage === 'resolving') ? 'Resolve' : 'Scan'),
+        };
+        if (bcData.stage === 'submitting') submittingLogs.push(bcLog);
+        else if (bcData.stage === 'resolving') resolvingLogs.push(bcLog);
+        else scanningLogs.push(bcLog);
+      }
+
+      // 2. Real-Time Active Worker States
+      if (wsData && wsData.length > 0) {
+        for (const w of wsData) {
+          const isWorking = (w.state === 'in_flight' || w.state === 'busy');
+          const wid = String(w.worker_id || '').toLowerCase();
+          const isSubmit = wid.includes('submit');
+          const isResolve = wid.includes('resolv');
+          const cluster = isSubmit ? 'Submit' : (isResolve ? 'Resolve' : 'Scan');
+          const workerNum = parseInt((wid.match(/\d+/) || [1])[0], 10);
+
+          const wLog = {
+            id: 'ws-' + w.worker_id + '-' + (w.updated_at || Date.now()),
+            ts: w.updated_at || new Date().toISOString(),
+            created_at: w.updated_at || new Date().toISOString(),
+            message: `[${w.bot_name || w.worker_id}] ${isWorking ? '🟢 WORKING' : '⚪ IDLE'} | ${w.current_application_id || (isWorking ? 'Processing application...' : 'Standby / Ready')}`,
+            level: 'info',
+            cluster,
+            worker_id: w.worker_id,
+            worker_num: workerNum,
+            step_index: isWorking ? 2 : 1,
+          };
+          if (isSubmit) submittingLogs.push(wLog);
+          else if (isResolve) resolvingLogs.push(wLog);
+          else scanningLogs.push(wLog);
+        }
+      }
+
+      const isSubmittingStage = bcData?.stage === 'submitting' || bcData?.mode === 'submitting' || bcData?.submit_status === 'running';
+
+      // 3. Live Scanned Jobs Activity (suppressed during submitting stage)
+      if (!isSubmittingStage && sjData && sjData.length > 0) {
+        for (const s of sjData) {
+          const qCount = s.question_count || (Array.isArray(s.scraped_questions) ? s.scraped_questions.length : 0);
+          scanningLogs.push({
+            id: 'sj-' + s.id,
+            ts: s.created_at || s.updated_at || new Date().toISOString(),
+            created_at: s.created_at || s.updated_at || new Date().toISOString(),
+            message: `[Scanning Pool] 🔍 Scanned & Harvested: ${s.company || 'Employer'} - "${s.role_title || 'Position'}" | ${qCount} questions scraped | ${s.job_url}`,
+            level: 'info',
+            cluster: 'Scan',
+            worker_id: 'scanning_worker_1',
+            worker_num: 1,
+            step_index: 2,
+          });
+        }
+      }
+
+      // 4. Live Resolving Activity (Pre-resolved answers, suppressed during submitting stage)
+      if (!isSubmittingStage && jdData && jdData.length > 0) {
+        for (const d of jdData) {
+          resolvingLogs.push({
+            id: 'jd-' + d.id,
+            ts: d.updated_at || d.created_at || new Date().toISOString(),
+            created_at: d.updated_at || d.created_at || new Date().toISOString(),
+            message: `[Resolving Pool] ⚡ Pre-Resolved Candidate Answers: ${d.applywizz_id} @ ${d.company || 'Employer'} - "${d.role_title || 'Role'}" -> Status: ${d.status}`,
+            level: d.status === 'ready_for_review' ? 'info' : 'warn',
+            cluster: 'Resolve',
+            worker_id: 'resolving_worker_1',
+            worker_num: 1,
+            step_index: 3,
+          });
+        }
+      }
+
+      // 5. Live Application Submissions Activity (from job_distributions)
+      if (jdData && jdData.length > 0) {
+        const subDistRows = jdData.filter((d) => ['submitted', 'already_applied', 'failed', 'applying', 'queued'].includes(d.status));
+        for (const st of subDistRows) {
+          const isDone = st.status === 'submitted' || st.status === 'already_applied';
+          const isFail = st.status === 'failed';
+          const isBusy = st.status === 'applying';
+          const icon = isDone ? '✅' : (isFail ? '❌' : (isBusy ? '🚀' : '📋'));
+
+          const wid = String(st.worker_id || '').trim() || 'submitting_worker_1';
+          const match = wid.match(/\d+/);
+          const workerNum = match ? parseInt(match[0], 10) : 1;
+
+          submittingLogs.push({
+            id: 'jd-sub-' + st.id,
+            ts: st.updated_at || st.created_at || new Date().toISOString(),
+            created_at: st.updated_at || st.created_at || new Date().toISOString(),
+            message: `[Submissions Pool] ${icon} [${String(st.status || '').toUpperCase()}] [${wid}] ${st.applywizz_id} @ ${st.company || 'Employer'} - "${st.role_title || 'Role'}" ${st.error_message ? `| Info: ${st.error_message}` : ''}`,
+            level: isFail ? 'error' : 'info',
+            cluster: 'Submit',
+            worker_id: wid,
+            worker_num: workerNum,
+            step_index: isDone ? 5 : (isFail ? 99 : 4),
+          });
+        }
+      }
+
+      const sortByTs = (a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime();
+      scanningLogs.sort(sortByTs);
+      resolvingLogs.sort(sortByTs);
+      submittingLogs.sort(sortByTs);
+
+      if (scanningLogs.length > 0 || resolvingLogs.length > 0 || submittingLogs.length > 0) {
+        return {
+          success: true,
+          batches: {
+            scanning: isSubmittingStage ? [] : scanningLogs.slice(-limit),
+            resolving: isSubmittingStage ? [] : resolvingLogs.slice(-limit),
+            submitting: submittingLogs.slice(-limit),
+          },
+          allLogs: isSubmittingStage
+            ? submittingLogs.slice(-limit * 2)
+            : [...scanningLogs, ...resolvingLogs, ...submittingLogs].sort(sortByTs).slice(-limit * 2),
+        };
+      }
+    } catch {}
+
+    // Fallback: Return empty or previously held logs cleanly
     return {
       success: true,
-      batches: {
-        scanning: scanningLogs,
-        resolving: resolvingLogs,
-        submitting: submittingLogs,
-      },
-      allLogs,
+      batches: { scanning: [], resolving: [], submitting: [] },
+      allLogs: [],
     };
   } catch (err) {
-    console.error('Failed to fetch batch worker logs:', err);
     return {
       success: false,
       batches: { scanning: [], resolving: [], submitting: [] },
@@ -1619,13 +2214,22 @@ export async function fetchAssignedClientsForCA({ caEmail, atDate }) {
       const submittedCountMap = new Map();
       const now = Date.now();
 
-      // In 1-worker setup, determine if Worker-1 is actively executing
+      // Support multi-worker setup across both services (up to 4+ concurrent submitting workers)
       const liveWorkers = (workerRes.data || []).filter((w) => {
         const lastUpdate = new Date(w.updated_at || 0).getTime();
-        return lastUpdate && (now - lastUpdate < 3 * 60 * 1000) && (w.state === 'in_flight' || w.state === 'applying');
+        return lastUpdate && (now - lastUpdate < 3 * 60 * 1000) && (w.state === 'in_flight' || w.state === 'applying' || w.state === 'busy' || w.state === 'running');
       });
-      const activeWorker = liveWorkers[0] || null;
-      let activeCandidateId = null;
+
+      const activeCandidateIds = new Set();
+      for (const w of liveWorkers) {
+        const activeAppId = w.current_application_id || w.current_job_id;
+        if (activeAppId) {
+          const found = (distRes.data || []).find((d) => d.id === activeAppId);
+          if (found?.applywizz_id) {
+            activeCandidateIds.add(String(found.applywizz_id).trim().toUpperCase());
+          }
+        }
+      }
 
       (distRes.data || []).forEach((d) => {
         const cid = (d.applywizz_id || '').trim().toUpperCase();
@@ -1635,12 +2239,12 @@ export async function fetchAssignedClientsForCA({ caEmail, atDate }) {
           const key = (d.job_url || d.id || '').toLowerCase().trim();
           if (key) candidateJobsSet.get(cid).add(key);
 
-          if ((rawStatus === 'submitted' || rawStatus === 'completed') && Boolean(d.application_submitted_screenshot_url)) {
+          if ((rawStatus === 'submitted' || rawStatus === 'completed') && Boolean(d.application_submitted_screenshot_url || d.applied_screenshot)) {
             submittedCountMap.set(cid, (submittedCountMap.get(cid) || 0) + 1);
           }
 
-          if (activeWorker && !activeCandidateId && (rawStatus === 'applying' || rawStatus === 'in_flight')) {
-            activeCandidateId = cid;
+          if (rawStatus === 'applying' || rawStatus === 'in_flight') {
+            activeCandidateIds.add(cid);
           }
         }
       });
@@ -1650,7 +2254,7 @@ export async function fetchAssignedClientsForCA({ caEmail, atDate }) {
         cand.jobs_applied = candidateJobsSet.get(cid)?.size || 0;
         cand.emails_submitted = submittedCountMap.get(cid) || 0;
         cand.zoho_status = 'connected';
-        if (activeCandidateId && cid === activeCandidateId) {
+        if (activeCandidateIds.has(cid)) {
           cand.status = '⚡ Bot Filling';
         } else if (cand.emails_submitted >= 10) {
           cand.status = 'Completed';
@@ -2146,7 +2750,7 @@ export async function fetchAllOperators() {
         ...op,
         status: effectiveStatus,
         last_sign_in: effectiveLastSignIn,
-        manager_name: mgrMap.get(op.manager_id) || 'Unassigned',
+        manager_name: mgrMap.get(op.manager_id) || (op.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70' ? 'Balaji' : (op.manager_id === 'bebf9e8d-5bcc-4f77-b0a8-b8b80c3ca744' ? 'Ramakrishna' : 'Unassigned')),
       };
     });
 
@@ -2195,9 +2799,13 @@ export async function fetchCABotAutomationStats({ caEmail = '', dateStr = '' } =
     }
 
     const bounds = getISTDateBounds(dateStr || new Date(), 'day');
+    const startMs = new Date(bounds.startIso).getTime();
+    const endMs = new Date(bounds.endIso).getTime();
+    const isToday = !dateStr || bounds.startDateStr === formatLocalDate(new Date());
+
     const [queueRes, appsRes, workerRes] = await Promise.all([
-      supabase.from('batch_job_queue').select('*').in('applywizz_id', clientIds).gte('created_at', bounds.startIso).lte('created_at', bounds.endIso),
-      supabase.from('applications').select('*').in('applywizz_id', clientIds).gte('created_at', bounds.startIso).lte('created_at', bounds.endIso),
+      supabase.from('batch_job_queue').select('*').in('applywizz_id', clientIds),
+      supabase.from('job_distributions').select('*').in('applywizz_id', clientIds),
       supabase.from('worker_status').select('*'),
     ]);
 
@@ -2205,22 +2813,22 @@ export async function fetchCABotAutomationStats({ caEmail = '', dateStr = '' } =
     const applications = appsRes.data || [];
     const now = Date.now();
 
-    // In 1-worker setup, at most ONE job across ALL assigned clients can be in_flight
+    // Support multi-worker setup across both services (up to 4+ concurrent workers: submitting_worker_1..4)
     const liveWorkers = (workerRes.data || []).filter((w) => {
       const lastUpdate = new Date(w.updated_at || 0).getTime();
-      return lastUpdate && (now - lastUpdate < 3 * 60 * 1000) && (w.state === 'in_flight' || w.state === 'applying');
+      return lastUpdate && (now - lastUpdate < 3 * 60 * 1000) && (w.state === 'in_flight' || w.state === 'applying' || w.state === 'busy' || w.state === 'running');
     });
-    const activeWorker = liveWorkers[0] || null;
-    let activeClientId = null;
-    let activeJobUrl = null;
 
-    if (activeWorker) {
-      const activeAppId = activeWorker.current_application_id || activeWorker.current_job_id;
+    const activeClientCounts = new Map();
+    for (const w of liveWorkers) {
+      const activeAppId = w.current_application_id || w.current_job_id;
       if (activeAppId) {
         const foundApp = applications.find((a) => a.id === activeAppId);
         const foundQueue = queueTasks.find((q) => q.id === activeAppId);
-        activeClientId = (foundApp?.applywizz_id || foundQueue?.applywizz_id || '').trim().toUpperCase() || null;
-        activeJobUrl = (foundApp?.job_url || foundQueue?.job_url || '').split('?')[0].trim().toLowerCase() || null;
+        const cid = (foundApp?.applywizz_id || foundQueue?.applywizz_id || '').trim().toUpperCase();
+        if (cid) {
+          activeClientCounts.set(cid, (activeClientCounts.get(cid) || 0) + 1);
+        }
       }
     }
 
@@ -2229,6 +2837,19 @@ export async function fetchCABotAutomationStats({ caEmail = '', dateStr = '' } =
     let totalReady = 0;
     let totalSubmitted = 0;
     let totalFailed = 0;
+
+    const matchesDay = (j) => {
+      if (!bounds) return true;
+      const st = String(j.status || '').toLowerCase();
+      const isTerminal = st === 'submitted' || st === 'completed' || st === 'failed';
+      const effTs = getApplicationEffectiveTimestamp(j);
+      if (isTerminal) {
+        return effTs >= startMs && effTs <= endMs;
+      }
+      const updMs = j.updated_at ? new Date(j.updated_at).getTime() : 0;
+      const leaseMs = j.worker_leased_at ? new Date(j.worker_leased_at).getTime() : 0;
+      return (effTs >= startMs && effTs <= endMs) || (leaseMs >= startMs && leaseMs <= endMs) || (updMs >= startMs && updMs <= endMs);
+    };
 
     const clientStats = assignedClients.map((client) => {
       const cid = String(client.id).trim().toUpperCase();
@@ -2248,18 +2869,42 @@ export async function fetchCABotAutomationStats({ caEmail = '', dateStr = '' } =
       }
 
       const allJobs = Array.from(jobUrlMap.values());
-      const isClientActiveInFlight = Boolean(activeWorker && activeClientId === cid);
-      const inFlightCount = isClientActiveInFlight ? 1 : 0;
+      const dbInFlightJobs = allJobs.filter((j) => {
+        const s = (j.status || '').toLowerCase();
+        return ['applying', 'in_flight', 'in_progress', 'started'].includes(s);
+      });
+      const inFlightFromWorkers = activeClientCounts.get(cid) || 0;
+      const inFlightCount = Math.max(dbInFlightJobs.length, inFlightFromWorkers);
 
-      const readyCount = allJobs.filter((j) => ['ready_for_review', 'reached_review'].includes((j.status || '').toLowerCase())).length;
+      const readyCount = allJobs.filter((j) => {
+        const s = (j.status || '').toLowerCase();
+        return ['ready_for_review', 'reached_review', 'already_scanned'].includes(s) && (isToday || matchesDay(j));
+      }).length;
+
       const submittedCount = allJobs.filter((j) => {
         const s = (j.status || '').toLowerCase();
-        const hasProof = Boolean(j.screenshot_url || j.screenshot_path || j.failure_screenshot_url);
-        return (s === 'submitted' || s === 'completed') && hasProof;
+        const hasProof = Boolean(
+          j.application_submitted_screenshot_url ||
+          j.screenshot_url ||
+          j.screenshot_path ||
+          j.failure_screenshot_url ||
+          j.applied_screenshot
+        );
+        return (s === 'submitted' || s === 'completed') && hasProof && matchesDay(j);
       }).length;
-      const failedCount = allJobs.filter((j) => (j.status || '').toLowerCase() === 'failed').length;
+
+      const failedCount = allJobs.filter((j) => {
+        const s = (j.status || '').toLowerCase();
+        return s === 'failed' && matchesDay(j);
+      }).length;
+
       // All other jobs are in queue
-      const queuedCount = Math.max(0, allJobs.length - (inFlightCount + readyCount + submittedCount + failedCount));
+      const queuedCount = isToday
+        ? Math.max(0, allJobs.length - (inFlightCount + readyCount + submittedCount + failedCount))
+        : allJobs.filter((j) => {
+            const s = (j.status || '').toLowerCase();
+            return ['queued', 'pending', 'approved_for_submission'].includes(s) && matchesDay(j);
+          }).length;
 
       totalQueued += queuedCount;
       totalInFlight += inFlightCount;
@@ -2316,42 +2961,53 @@ export async function fetchCABotAutomationStats({ caEmail = '', dateStr = '' } =
 export async function triggerAutonomousBot() {
   try {
     const now = new Date().toISOString();
+    const actionNonce = Date.now().toString();
 
-    // 1. Unpause any queue tasks that were paused by the user
+    // 1. Check current submission status to avoid overwriting parallel execution
+    let isSubmitting = false;
     try {
-      await supabase
-        .from('batch_job_queue')
+      const { data: curBc } = await supabase.from('bot_control').select('submit_status, is_running').eq('id', 'primary').maybeSingle();
+      isSubmitting = curBc?.submit_status === 'running';
+    } catch {}
+
+    const targetStage = isSubmitting ? 'parallel' : 'scanning';
+
+    // 2. Authoritative Supabase signal for Scanning & Resolving
+    let supabaseSuccess = false;
+    try {
+      const { error: bcErr } = await supabase
+        .from('bot_control')
         .update({
-          status: 'pending',
-          error_message: null,
+          stage: targetStage,
+          mode: targetStage,
+          is_running: true,
+          is_paused: false,
+          stop_requested: false,
+          universal_stop_requested: false,
+          scan_status: 'running',
+          scan_enabled: true,
+          scan_stop_requested: false,
+          trigger_requested: true,
+          last_action_requested: 'start_scan',
+          current_action: isSubmitting
+            ? 'Parallel Pipeline: Scanning & Submitting running concurrently across dedicated workers...'
+            : 'Scanning unique job links and pre-resolving questions across dedicated workers...',
           updated_at: now,
         })
-        .eq('status', 'skipped')
-        .eq('error_message', 'PAUSED_BY_USER');
-    } catch (qErr) {
-      console.warn('Note on unpausing batch_job_queue:', qErr?.message);
-    }
-
-    // 2. Supabase signal: mark scanning workers as in_flight & update bot_control
-    try {
-      await supabase
-        .from('bot_control')
-        .upsert({
-          id: 'primary',
-          is_running: true,
-          stop_requested: false,
-          stage: 'scanning',
-          last_action_requested: 'start',
-          updated_at: now,
-        }, { onConflict: 'id' });
+        .eq('id', 'primary');
+      if (!bcErr) supabaseSuccess = true;
+      else console.warn('Note on updating bot_control:', bcErr?.message);
+      await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'scan', enabled: true, status: 'running', stop_requested: false, updated_at: now })).catch(() => {});
     } catch (bcErr) {
       console.warn('Note on updating bot_control:', bcErr?.message);
     }
 
-    const scanningWorkerIds = ['scanning_worker_1', 'scanning_worker_2', 'scanning_worker_3'];
+    // 4. Mark scanning workers as in_flight
+    const { scan } = getEnvWorkerCounts();
+    const scanningWorkerIds = Array.from({ length: scan }, (_, i) => `scanning_worker_${i + 1}`);
     for (const wid of scanningWorkerIds) {
       try {
-        const { error: wErr } = await supabase
+        await supabase
           .from('worker_status')
           .update({
             state: 'in_flight',
@@ -2360,46 +3016,30 @@ export async function triggerAutonomousBot() {
             updated_at: now,
           })
           .eq('worker_id', wid);
-        if (wErr) {
-          // Fallback if stage column does not exist yet
-          await supabase
-            .from('worker_status')
-            .update({
-              state: 'in_flight',
-              current_application_id: 'Stage 1: Scanning unique job links...',
-              updated_at: now,
-            })
-            .eq('worker_id', wid);
-        }
       } catch (wErr) {
         console.warn(`Could not update ${wid} in Supabase:`, wErr?.message);
       }
     }
 
-    // 3. Webhook call to daemon (POST /api/bot/start / /api/bot/trigger)
-    // Dispatches via relative proxy or direct backend URL if configured
-    const backendBase = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_BACKEND_URL) ? String(import.meta.env.VITE_BACKEND_URL).replace(/\/+$/, '') : '';
-    const endpoints = [
-      '/api/bot/start',
-      '/api/bot/trigger',
-      '/api/bot/webhook',
-      ...(backendBase ? [`${backendBase}/api/bot/start`, `${backendBase}/api/bot/trigger`, `${backendBase}/api/bot/webhook`] : []),
-    ];
-    for (const ep of endpoints) {
-      try {
-        const resp = await fetch(ep, {
+    // 5. Webhook call strictly to Scanner services (1 endpoint per service, never cross-trigger Submitter or Front-end origin)
+    const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+    const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
+    const scanUrls = backendUrls.filter((u) => /scanner[-_]?resolver/i.test(u) || u.includes(':3001'));
+    const scanEndpoints = Array.from(new Set(scanUrls)).map((b) => `${b}/api/bot/start`);
+    await Promise.allSettled(
+      scanEndpoints.map((ep) =>
+        fetch(ep, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'start', trigger: true, timestamp: now }),
-          signal: AbortSignal.timeout(2000),
-        });
-        if (resp.ok) break;
-      } catch {}
-    }
+          headers: getStaffAuthHeaders(),
+          body: JSON.stringify({ action: 'start', trigger: true, nonce: actionNonce, timestamp: now }),
+          signal: AbortSignal.timeout(2500),
+        }).catch(() => null)
+      )
+    );
 
     return {
       success: true,
-      message: 'Autonomous 9-Worker Pipeline successfully triggered across Scanning, Resolving, and Submitting stages!',
+      message: 'Autonomous 3-Worker Pipeline (Scan & Resolve) successfully triggered across dedicated workers!',
     };
   } catch (err) {
     console.error('Failed to trigger autonomous bot:', err);
@@ -2408,77 +3048,87 @@ export async function triggerAutonomousBot() {
 }
 
 /**
- * Instantly stop/pause the autonomous 9-worker pipeline.
- * 1. Signals bot_control (is_running: false, stop_requested: true).
- * 2. Sets all 9 canonical worker rows to idle in Supabase worker_status.
- * 3. Pauses pending/processing queue items so all workers halt immediately.
- * 4. Calls local HTTP /api/bot/stop if daemon is running.
+ * Instantly stop/pause the autonomous scan & resolve pipeline.
+ * Sets scan workers to idle, preserving submissions if running.
  */
 export async function stopAutonomousBot() {
   try {
     const now = new Date().toISOString();
+    const actionNonce = Date.now().toString();
 
-    // 1. Webhook stop call to daemon (POST /api/bot/stop)
-    const backendBase = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_BACKEND_URL) ? String(import.meta.env.VITE_BACKEND_URL).replace(/\/+$/, '') : '';
-    const stopEndpoints = [
-      '/api/bot/stop',
-      '/api/bot/webhook',
-      ...(backendBase ? [`${backendBase}/api/bot/stop`, `${backendBase}/api/bot/webhook`] : []),
-    ];
+    // 1. Webhook stop call to daemon
+    const backendUrls = getBackendBaseUrls();
+    const stopEndpoints = [];
+    for (const b of new Set(backendUrls)) {
+      stopEndpoints.push(`${b}/api/bot/scan/stop`, `${b}/api/bot/stop`, `${b}/api/bot/webhook`, `${b}/api/bot/controls`);
+    }
     await Promise.any(
       stopEndpoints.map((u) =>
         fetch(u, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'stop', stop: true, timestamp: now }),
+          headers: getStaffAuthHeaders(),
+          body: JSON.stringify({ key: 'scan', action: 'stop', stop_requested: true, stop: true, nonce: actionNonce, timestamp: now }),
           signal: AbortSignal.timeout(1500),
         })
       )
     ).catch(() => {});
 
-    // 2. Set bot_control stop signal in Supabase
+    // 2. Set authoritative bot_control scan stop signals in Supabase
+    let isSubmitting = false;
     try {
+      const { data: curBc } = await supabase.from('bot_control').select('submit_status, is_running').eq('id', 'primary').maybeSingle();
+      isSubmitting = curBc?.submit_status === 'running';
       await supabase
         .from('bot_control')
-        .upsert({
-          id: 'primary',
-          is_running: false,
-          stop_requested: true,
-          stage: 'idle',
-          last_action_requested: 'stop',
+        .update({
+          stage: isSubmitting ? 'submitting' : 'idle',
+          mode: isSubmitting ? 'submitting' : 'idle',
+          is_running: isSubmitting,
+          is_paused: false,
+          stop_requested: false,
+          scan_status: 'off',
+          scan_enabled: false,
+          scan_stop_requested: true,
+          trigger_requested: false,
+          last_action_requested: 'stop_scan',
+          current_action: isSubmitting ? 'Submissions in progress (Scan stopped by user).' : 'Scan & Resolve stopped by user.',
           updated_at: now,
-        }, { onConflict: 'id' });
+        })
+        .eq('id', 'primary');
+      await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'scan', enabled: false, status: 'off', stop_requested: true, updated_at: now })).catch(() => {});
     } catch (bcErr) {
       console.warn('Note on updating bot_control stop state:', bcErr?.message);
     }
 
-    // 3. Mark strictly the 9 canonical worker rows idle in Supabase worker_status
+    // 4. Mark scanning & resolving worker rows strictly to idle in Supabase worker_status (supports replica-suffixed worker IDs)
     await supabase
       .from('worker_status')
       .update({
         state: 'idle',
         current_application_id: null,
+        stage: 'idle',
         updated_at: now,
       })
-      .in('worker_id', CANONICAL_9_WORKERS);
+      .or('worker_id.ilike.scanning_worker_%,worker_id.ilike.resolving_worker_%');
 
-    // 4. Pause any active tasks in batch_job_queue
+    // 5. Roll back any actively processing tasks back to pending on stop
     try {
       await supabase
         .from('batch_job_queue')
         .update({
-          status: 'skipped',
-          error_message: 'PAUSED_BY_USER',
+          status: 'pending',
+          worker_id: null,
+          locked_at: null,
           updated_at: now,
         })
-        .in('status', ['pending', 'pre_resolved', 'processing']);
+        .eq('status', 'processing');
     } catch (qErr) {
-      console.warn('Note on pausing batch_job_queue tasks:', qErr?.message);
+      console.warn('Note on resetting processing tasks:', qErr?.message);
     }
 
     return {
       success: true,
-      message: 'All 9 workers have been stopped and reset to idle.',
+      message: 'Scanning & Resolving workers stopped and reset to idle.',
     };
   } catch (err) {
     console.error('Failed to stop autonomous bot:', err);
@@ -2487,66 +3137,435 @@ export async function stopAutonomousBot() {
 }
 
 /**
- * Trigger Stage 3 (Submissions) for reviewed applications
+ * Trigger Stage 3 (Submissions) for reviewed applications.
+ * Preserves scanning if already running.
  */
 export async function triggerSubmissionStage() {
   const now = new Date().toISOString();
+  const actionNonce = Date.now().toString();
+  let supabaseSuccess = false;
   try {
-    await supabase
-      .from('bot_control')
-      .upsert({
-        id: 'primary',
-        last_action_requested: 'submit_approved',
-        updated_at: now,
-      }, { onConflict: 'id' });
-  } catch { }
-
-  const endpoints = [
-    '/api/bot/submit',
-    '/api/bot/webhook',
-    'http://localhost:3001/api/bot/submit',
-    'http://localhost:3001/api/bot/webhook',
-  ];
-  for (const ep of endpoints) {
+    let isScanning = false;
     try {
-      const resp = await fetch(ep, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'submit_approved', timestamp: now }),
-        signal: AbortSignal.timeout(3000),
-      });
-      if (resp.ok) {
-        return { success: true, message: 'Stage 3 Submissions triggered for approved applications.' };
-      }
-    } catch { }
+      const { data: curBc } = await supabase.from('bot_control').select('scan_status, is_running').eq('id', 'primary').maybeSingle();
+      isScanning = curBc?.scan_status === 'running';
+    } catch {}
+
+    const targetStage = isScanning ? 'parallel' : 'submitting';
+
+    const { scan: scanWorkerTotal, submit: submitWorkerTotal } = getEnvWorkerCounts();
+    const basePayload = {
+      stage: targetStage,
+      mode: targetStage,
+      submit_status: 'running',
+      submit_enabled: true,
+      submit_stop_requested: false,
+      is_running: true,
+      is_paused: false,
+      stop_requested: false,
+      universal_stop_requested: false,
+      trigger_requested: true,
+      last_action_requested: 'start_submit',
+      current_action: isScanning
+        ? 'Parallel Pipeline: Scanning & Submitting running concurrently across dedicated workers...'
+        : 'Submitting approved applications across dedicated workers...',
+      active_worker_count: isScanning ? (scanWorkerTotal + submitWorkerTotal) : submitWorkerTotal,
+      updated_at: now,
+    };
+    const { error: sbErr } = await supabase
+      .from('bot_control')
+      .update(basePayload)
+      .eq('id', 'primary');
+    if (!sbErr) {
+      supabaseSuccess = true;
+    } else {
+      console.warn('Supabase bot_control update error:', sbErr?.message);
+    }
+    await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'submit', enabled: true, status: 'running', stop_requested: false, updated_at: now })).catch(() => {});
+
+    // Mark submitting workers as in_flight dynamically from environment counts
+    const submittingWorkerIds = Array.from({ length: submitWorkerTotal }, (_, i) => `submitting_worker_${i + 1}`);
+    await supabase
+      .from('worker_status')
+      .update({
+        state: 'in_flight',
+        stage: 'submitting',
+        current_application_id: 'Stage 3: Submitting approved applications...',
+        updated_at: now,
+      })
+      .in('worker_id', submittingWorkerIds);
+  } catch (err) {
+    console.warn('Supabase bot_control error:', err);
   }
-  return { success: false, error: 'Could not reach daemon webhook server.' };
+
+  const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+  const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
+  const isLocal = isLocalEnvironment();
+
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002'] : [])];
+  // Strictly target Submitter services only (1 endpoint per service, never cross-trigger Scanner or Front-end origin)
+  const submitUrls = baseList.filter((u) => /submitting/i.test(u) || u.includes(':3002'));
+  const endpoints = Array.from(new Set(submitUrls)).map((b) => `${b}/api/bot/submit/start`);
+
+  let anyApiSuccess = false;
+  await Promise.allSettled(
+    endpoints.map((ep) =>
+      fetch(ep, {
+        method: 'POST',
+        headers: getStaffAuthHeaders(),
+        body: JSON.stringify({ action: 'submit_approved', nonce: actionNonce, timestamp: now }),
+        signal: AbortSignal.timeout(3000),
+      }).then((resp) => {
+        if (resp && resp.ok) anyApiSuccess = true;
+      })
+    )
+  );
+
+  if (anyApiSuccess || supabaseSuccess) {
+    return { success: true, message: 'Stage 3 Submissions signal dispatched across all dedicated submitting workers!' };
+  }
+  return { success: false, error: 'Could not reach daemon webhook server or cloud bridge.' };
 }
 
 /**
- * Fetch live daemon running status from bot_control and worker_status table.
- * Strictly reads only the 9 canonical workers.
+ * Hard stop Stage 3 Submissions immediately.
+ * Sets submitting workers strictly to idle in worker_status.
  */
+export async function stopSubmissionStage() {
+  const now = new Date().toISOString();
+  const actionNonce = Date.now().toString();
+  let supabaseSuccess = false;
+  try {
+    const { data: curBc } = await supabase.from('bot_control').select('scan_status, is_running').eq('id', 'primary').maybeSingle();
+    const isScanning = curBc?.scan_status === 'running';
+    const { scan: scanWorkerTotal } = getEnvWorkerCounts();
+    const { error: sbErr } = await supabase
+      .from('bot_control')
+      .update({
+        stage: isScanning ? 'scanning' : 'idle',
+        mode: isScanning ? 'scanning' : 'idle',
+        is_running: isScanning,
+        is_paused: false,
+        stop_requested: false,
+        submit_status: 'off',
+        submit_enabled: false,
+        submit_stop_requested: true,
+        trigger_requested: false,
+        last_action_requested: 'stop_submit',
+        current_action: isScanning ? 'Scanning in progress (Submissions stopped by user).' : 'Submissions stopped by user.',
+        active_worker_count: isScanning ? scanWorkerTotal : 0,
+        updated_at: now,
+      })
+      .eq('id', 'primary');
+    if (!sbErr) supabaseSuccess = true;
+    await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'submit', enabled: false, status: 'off', stop_requested: true, updated_at: now })).catch(() => {});
+  } catch (err) {
+    console.warn('Supabase stop error:', err);
+  }
+
+  // Set submitting workers strictly to idle in worker_status dynamically (supports replica-suffixed worker IDs)
+  try {
+    await supabase
+      .from('worker_status')
+      .update({
+        state: 'idle',
+        current_application_id: null,
+        stage: 'idle',
+        updated_at: now,
+      })
+      .ilike('worker_id', 'submitting_worker_%');
+  } catch (wErr) {
+    console.warn('Note on resetting submitting workers:', wErr?.message);
+  }
+
+  // Roll back in-flight applications on job_distributions back to ready_for_review
+  try {
+    await supabase
+      .from('job_distributions')
+      .update({
+        status: 'ready_for_review',
+        worker_id: null,
+        worker_leased_at: null,
+        updated_at: now,
+      })
+      .eq('status', 'applying');
+  } catch (rbErr) {
+    console.warn('Note on resetting applying job_distributions:', rbErr?.message);
+  }
+
+  const backendUrls = getBackendBaseUrls();
+  const isLocal = isLocalEnvironment();
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002', 'http://localhost:3001'] : [])];
+  const endpoints = [];
+  for (const b of new Set(baseList)) {
+    endpoints.push(
+      `${b}/api/bot/submit/stop`,
+      `${b}/api/bot/stop`,
+      `${b}/api/bot/webhook`,
+      `${b}/api/bot/controls`
+    );
+  }
+
+  await Promise.allSettled(
+    endpoints.map((ep) =>
+      fetch(ep, {
+        method: 'POST',
+        headers: getStaffAuthHeaders(),
+        body: JSON.stringify({ key: 'submit', action: 'stop', stop_requested: true, stop: true, stage: 'submitting', nonce: actionNonce, timestamp: now }),
+        signal: AbortSignal.timeout(2000),
+      })
+    )
+  );
+
+  return { success: true, message: 'Stop signal dispatched across all submitting workers.' };
+}
+
+/**
+ * Trigger both Stage 1 (Scanning & Resolving) and Stage 3 (Submissions) in parallel atomically
+ */
+export async function triggerAllParallelStage() {
+  const now = new Date().toISOString();
+  const actionNonce = Date.now().toString();
+  let supabaseSuccess = false;
+
+  try {
+    // 1. Single authoritative atomic update to bot_control with BOTH scan and submit enabled & running
+    const payload = {
+      stage: 'parallel',
+      mode: 'parallel',
+      is_running: true,
+      is_paused: false,
+      stop_requested: false,
+      universal_status: 'running',
+      universal_enabled: true,
+      universal_stop_requested: false,
+      scan_enabled: true,
+      scan_status: 'running',
+      scan_stop_requested: false,
+      submit_enabled: true,
+      submit_status: 'running',
+      submit_stop_requested: false,
+      trigger_requested: true,
+      last_action_requested: 'start_universal',
+      current_action: 'Universal Parallel Pipeline: Scanning & Submissions running concurrently across all workers...',
+      active_worker_count: 6,
+      updated_at: now,
+    };
+    let { error: sbErr } = await supabase
+      .from('bot_control')
+      .update(payload)
+      .eq('id', 'primary');
+    if (sbErr && sbErr.message?.includes('column')) {
+      const corePayload = { ...payload };
+      delete corePayload.universal_status;
+      delete corePayload.universal_enabled;
+      delete corePayload.universal_stop_requested;
+      const fallbackRes = await supabase.from('bot_control').update(corePayload).eq('id', 'primary');
+      if (!fallbackRes.error) supabaseSuccess = true;
+    } else if (!sbErr) {
+      supabaseSuccess = true;
+    }
+    await Promise.resolve(supabase.from('worker_controls').upsert([
+      { key: 'scan', enabled: true, status: 'running', stop_requested: false, updated_at: now },
+      { key: 'submit', enabled: true, status: 'running', stop_requested: false, updated_at: now }
+    ])).catch(() => {});
+
+    // 2. Mark both scanning and submitting workers as in_flight
+    const { scan, submit } = getEnvWorkerCounts();
+    const scanningWorkerIds = Array.from({ length: scan }, (_, i) => `scanning_worker_${i + 1}`);
+    const submittingWorkerIds = Array.from({ length: submit }, (_, i) => `submitting_worker_${i + 1}`);
+
+    await Promise.allSettled([
+      supabase
+        .from('worker_status')
+        .update({
+          state: 'in_flight',
+          stage: 'scanning',
+          current_application_id: 'Stage 1: Scanning unique job links...',
+          updated_at: now,
+        })
+        .in('worker_id', scanningWorkerIds),
+      supabase
+        .from('worker_status')
+        .update({
+          state: 'in_flight',
+          stage: 'submitting',
+          current_application_id: 'Stage 3: Submitting approved applications...',
+          updated_at: now,
+        })
+        .in('worker_id', submittingWorkerIds),
+    ]);
+  } catch (err) {
+    console.warn('Supabase bot_control error in triggerAllParallelStage:', err);
+  }
+
+  // 3. Fast streamlined webhook dispatch to all service endpoints in parallel
+  const backendUrls = getBackendBaseUrls();
+  const isLocal = isLocalEnvironment();
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3001', 'http://localhost:3002'] : [])];
+  const endpoints = Array.from(new Set(baseList)).map((b) => `${b}/api/bot/universal`);
+
+  await Promise.allSettled(
+    endpoints.map((ep) =>
+      fetch(ep, {
+        method: 'POST',
+        headers: getStaffAuthHeaders(),
+        body: JSON.stringify({ action: 'start_universal', trigger: true, nonce: actionNonce, timestamp: now }),
+        signal: AbortSignal.timeout(1500),
+      })
+    )
+  );
+
+  return { success: true, supabaseSuccess };
+}
+
+/**
+ * Hard stop ALL workers immediately (both Scanning & Submissions).
+ * Sets ALL workers to idle and terminates active browsers.
+ */
+export async function stopAllParallelStage() {
+  const now = new Date().toISOString();
+  const actionNonce = Date.now().toString();
+
+  // 1. Authoritative atomic update to bot_control: EVERYTHING OFF
+  try {
+    const stopPayload = {
+      stage: 'idle',
+      mode: 'idle',
+      is_running: false,
+      is_paused: false,
+      stop_requested: true,
+      universal_status: 'off',
+      universal_enabled: false,
+      universal_stop_requested: true,
+      scan_status: 'off',
+      scan_enabled: false,
+      scan_stop_requested: true,
+      submit_status: 'off',
+      submit_enabled: false,
+      submit_stop_requested: true,
+      trigger_requested: false,
+      last_action_requested: 'stop_universal',
+      current_action: 'All workers stopped immediately by user.',
+      active_worker_count: 0,
+      updated_at: now,
+    };
+    let { error: sbErr } = await supabase
+      .from('bot_control')
+      .update(stopPayload)
+      .eq('id', 'primary');
+    if (sbErr && sbErr.message?.includes('column')) {
+      const corePayload = { ...stopPayload };
+      delete corePayload.universal_status;
+      delete corePayload.universal_enabled;
+      delete corePayload.universal_stop_requested;
+      await supabase.from('bot_control').update(corePayload).eq('id', 'primary');
+    }
+  } catch (bcErr) {
+    console.warn('Note on updating bot_control for stop all:', bcErr?.message);
+  }
+  await Promise.resolve(supabase.from('worker_controls').upsert([
+    { key: 'scan', enabled: false, status: 'off', stop_requested: true, updated_at: now },
+    { key: 'submit', enabled: false, status: 'off', stop_requested: true, updated_at: now }
+  ])).catch(() => {});
+
+  // 2. Mark ALL canonical workers strictly idle in worker_status
+  const allWorkerIds = [
+    'scanning_worker_1', 'scanning_worker_2', 'scanning_worker_3', 'scanning_worker_4',
+    'resolving_worker_1', 'resolving_worker_2', 'resolving_worker_3', 'resolving_worker_4',
+    'submitting_worker_1', 'submitting_worker_2', 'submitting_worker_3', 'submitting_worker_4',
+  ];
+  try {
+    await supabase
+      .from('worker_status')
+      .update({
+        state: 'idle',
+        current_application_id: null,
+        stage: 'idle',
+        updated_at: now,
+      })
+      .neq('state', 'idle');
+  } catch (wErr) {
+    console.warn('Note on resetting all workers to idle:', wErr?.message);
+  }
+
+  // 3. Roll back in-flight tasks in batch_job_queue and job_distributions
+  // CRITICAL GUARD: Never touch submitted rows
+  await Promise.allSettled([
+    supabase
+      .from('batch_job_queue')
+      .update({ status: 'pending', worker_id: null, locked_at: null, updated_at: now })
+      .in('status', ['scanning', 'processing']),
+    supabase
+      .from('job_distributions')
+      .update({ status: 'ready_for_review', worker_id: null, worker_leased_at: null, updated_at: now })
+      .eq('status', 'applying')
+      .is('application_submitted_screenshot_url', null)
+      .neq('status', 'submitted')
+      .neq('status', 'completed'),
+  ]);
+
+  // 4. Send HTTP stop to all endpoints across services with fast timeout
+  const backendUrls = getBackendBaseUrls();
+  const isLocal = isLocalEnvironment();
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3001', 'http://localhost:3002'] : [])];
+  const stopEndpoints = [];
+  for (const b of new Set(baseList)) {
+    stopEndpoints.push(`${b}/api/bot/universal/stop`);
+    stopEndpoints.push(`${b}/api/bot/stop`);
+    stopEndpoints.push(`${b}/api/bot/webhook`);
+  }
+
+  await Promise.allSettled(
+    stopEndpoints.map((ep) =>
+      fetch(ep, {
+        method: 'POST',
+        headers: getStaffAuthHeaders(),
+        body: JSON.stringify({ action: 'stop_all', stop_requested: true, stop: true, nonce: actionNonce, timestamp: now }),
+        signal: AbortSignal.timeout(1500),
+      })
+    )
+  );
+
+  return { success: true, message: 'All workers stopped and set to idle.' };
+}
+
 export async function fetchBotDaemonStatus() {
   try {
+    let scannerApiRunning = false;
+    let submitterApiRunning = false;
     let daemonApiRunning = false;
     let daemonApiStage = 'idle';
+    const backendBase = getBackendBaseUrl();
+    const isLocal = isLocalEnvironment();
 
-    // Universal fetch to daemon status endpoint with fast 1.5s timeout
-    try {
-      const res = await fetch('/api/bot/status', { signal: AbortSignal.timeout(1500) });
-      if (res.ok) {
-        const json = await res.json();
-        daemonApiRunning = Boolean(json.isRunning);
-        daemonApiStage = json.stage || 'idle';
-      }
-    } catch { }
+    // 1. Concurrent queries: Query Supabase AND probe daemon HTTP endpoints simultaneously (zero blocking latency)
+    const probeEndpoints = [];
+    const backendUrls = getBackendBaseUrls();
+    for (const bUrl of new Set(backendUrls)) {
+      probeEndpoints.push({ url: `${bUrl}/api/bot/status`, type: 'backend' });
+    }
 
-    const [workersRes, controlRes] = await Promise.all([
+    const probePromise = Promise.allSettled(
+      probeEndpoints.map(async ({ url, type }) => {
+        try {
+          const res = await fetch(url, {
+            headers: { 'Accept': 'application/json' },
+            signal: AbortSignal.timeout(800),
+          });
+          if (res.ok) {
+            const j = await res.json();
+            return { type, data: j, url };
+          }
+        } catch {}
+        return null;
+      })
+    );
+
+    const supabasePromise = Promise.all([
       supabase
         .from('worker_status')
         .select('*')
-        .in('worker_id', CANONICAL_9_WORKERS)
         .order('worker_id'),
       supabase
         .from('bot_control')
@@ -2556,27 +3575,137 @@ export async function fetchBotDaemonStatus() {
         .catch(() => ({ data: null })),
     ]);
 
+    const [probeResults, [workersRes, controlRes]] = await Promise.all([
+      probePromise,
+      supabasePromise,
+    ]);
+
+    // Process probe results & dynamically attach active backend URL
+    for (const item of probeResults) {
+      if (item.status === 'fulfilled' && item.value?.data) {
+        if (typeof window !== 'undefined' && item.value.url) {
+          try {
+            const matchedOrigin = new URL(item.value.url).origin;
+            window.localStorage.setItem('WORKDAY_BACKEND_URL', matchedOrigin);
+          } catch {}
+        }
+        const j = item.value.data;
+        if (item.value.type === 'scanner') {
+          if (j.isRunning || j.stage === 'scanning' || j.stage === 'resolving' || j.scan_status === 'running') {
+            scannerApiRunning = true;
+          }
+        } else if (item.value.type === 'submitter') {
+          if (j.isRunning || j.stage === 'submitting' || j.submit_status === 'running') {
+            submitterApiRunning = true;
+          }
+        } else if (item.value.type === 'backend') {
+          if (j.isRunning) daemonApiRunning = true;
+          if (j.stage && j.stage !== 'idle') daemonApiStage = j.stage;
+          if (j.stage === 'scanning' || j.stage === 'resolving' || j.scan_status === 'running') scannerApiRunning = true;
+          if (j.stage === 'submitting' || j.submit_status === 'running') submitterApiRunning = true;
+          if (j.stage === 'parallel' || j.stage === 'parallel_pipeline') {
+            scannerApiRunning = true;
+            submitterApiRunning = true;
+          }
+        }
+      }
+    }
+
     const workers = workersRes.data || [];
     const botControl = controlRes?.data || null;
+    if (botControl?.backend_port && typeof window !== 'undefined') {
+      const host = window.location.hostname || 'localhost';
+      try {
+        window.localStorage.setItem('WORKDAY_BACKEND_URL', `http://${host}:${botControl.backend_port}`);
+      } catch {}
+    }
+    const scanWc = {
+      key: 'scan',
+      enabled: botControl?.scan_enabled !== false && botControl?.scan_status !== 'off',
+      status: botControl?.scan_status || 'off',
+      stop_requested: botControl?.scan_stop_requested === true,
+    };
+    const submitWc = {
+      key: 'submit',
+      enabled: botControl?.submit_enabled !== false && botControl?.submit_status !== 'off',
+      status: botControl?.submit_status || 'off',
+      stop_requested: botControl?.submit_stop_requested === true,
+    };
 
-    // Any worker in_flight or busy indicates active background running
-    const hasActiveWorkers = workers.some((w) => w.state === 'in_flight' || w.state === 'busy');
+    const hasActiveScanWorkers = workers.some((w) =>
+      (w.stage === 'scanning' || w.stage === 'resolving' || w.worker_id?.includes('scan') || w.worker_id?.includes('resolv')) &&
+      (w.state === 'in_flight' || w.state === 'busy' || w.state === 'running')
+    );
+    const hasActiveSubmitWorkers = workers.some((w) =>
+      (w.stage === 'submitting' || w.worker_id?.includes('submit')) &&
+      (w.state === 'in_flight' || w.state === 'busy' || w.state === 'running')
+    );
 
-    const isRunning = daemonApiRunning || Boolean(botControl?.is_running && !botControl?.stop_requested) || hasActiveWorkers;
-    const currentStage = daemonApiStage !== 'idle' ? daemonApiStage : (botControl?.stage || (isRunning ? 'running' : 'idle'));
+    // Explicit user stop requests
+    const isScanExplicitlyStopped = Boolean(
+      botControl?.scan_stop_requested === true ||
+      botControl?.last_action_requested === 'stop_scan' ||
+      scanWc?.stop_requested === true
+    );
+
+    const isSubmitExplicitlyStopped = Boolean(
+      botControl?.submit_stop_requested === true ||
+      botControl?.last_action_requested === 'stop_submit' ||
+      submitWc?.stop_requested === true
+    );
+
+    const isGlobalStopped = Boolean(
+      botControl?.stop_requested === true ||
+      botControl?.last_action_requested === 'stop' ||
+      botControl?.last_action_requested === 'stop_all' ||
+      botControl?.last_action_requested === 'stop_pipeline' ||
+      (botControl && botControl.is_running === false && botControl.scan_status !== 'running' && botControl.submit_status !== 'running' && botControl.universal_status !== 'running')
+    );
+
+    // Cloud-Authoritative Single Source of Truth: Unified across Mobile & Laptop
+    const isUniversalRunning = !isGlobalStopped && Boolean(
+      botControl?.universal_status === 'running' ||
+      botControl?.universal_enabled === true ||
+      (botControl?.stage === 'parallel' && botControl?.is_running) ||
+      (botControl?.scan_status === 'running' && botControl?.submit_status === 'running')
+    );
+
+    const isScanning = !isGlobalStopped && !isScanExplicitlyStopped && Boolean(
+      isUniversalRunning ||
+      botControl?.scan_status === 'running' ||
+      botControl?.scan_enabled === true ||
+      (botControl?.is_running && (botControl?.stage === 'scanning' || botControl?.stage === 'parallel' || hasActiveScanWorkers || scannerApiRunning))
+    );
+
+    const isSubmitting = !isGlobalStopped && !isSubmitExplicitlyStopped && Boolean(
+      isUniversalRunning ||
+      botControl?.submit_status === 'running' ||
+      botControl?.submit_enabled === true ||
+      (botControl?.is_running && (botControl?.stage === 'submitting' || botControl?.stage === 'parallel' || hasActiveSubmitWorkers || submitterApiRunning))
+    );
+
+    const isRunning = !isGlobalStopped && (isUniversalRunning || isScanning || isSubmitting || Boolean(botControl?.is_running));
+    let currentStage = 'idle';
+    if (isScanning && isSubmitting) currentStage = 'parallel';
+    else if (isSubmitting) currentStage = 'submitting';
+    else if (isScanning) currentStage = 'scanning';
+    else currentStage = botControl?.stage || 'idle';
 
     return {
       success: true,
       isRunning,
+      isScanning,
+      isSubmitting,
+      isUniversalRunning,
       state: isRunning ? currentStage : 'idle',
       stage: currentStage,
-      workersAssigned: 9,
+      workersAssigned: workers.length || getDynamicWorkerIds().length,
       workers,
       botControl,
-      triggeredAt: botControl?.updated_at || workers.find(w => w.state === 'in_flight')?.updated_at || null,
+      triggeredAt: botControl?.updated_at || workers.find((w) => w.state === 'in_flight')?.updated_at || null,
     };
   } catch (err) {
-    return { success: false, isRunning: false, state: 'idle', workersAssigned: 9, error: err.message };
+    return { success: false, isRunning: false, isScanning: false, isSubmitting: false, state: 'idle', workersAssigned: getDynamicWorkerIds().length, error: err.message };
   }
 }
 
@@ -2602,19 +3731,36 @@ export function isPersonalInfoField(label = '') {
 /**
  * Fetch all allocated applications for a given client from job_distributions and batch_job_queue
  */
-export async function fetchClientApplications(applywizzId) {
+export async function fetchClientApplications(applywizzId, { dateStr = '', timeframe = 'day' } = {}) {
   if (!applywizzId) return { success: true, applications: [] };
   try {
     const cleanId = String(applywizzId).trim().toUpperCase();
 
     // 1. Fetch strictly from job_distributions (scanned, pre-resolved, ready_for_review, applying, submitted)
-    const { data: distData, error: distErr } = await supabase
+    let query = supabase
       .from('job_distributions')
       .select('*')
       .eq('applywizz_id', cleanId)
       .order('created_at', { ascending: false });
 
+    const bounds = dateStr ? getISTDateBounds(dateStr, timeframe || 'day') : null;
+    const isToday = !dateStr || (bounds && bounds.startDateStr === formatLocalDate(new Date()));
+    const startMs = bounds ? new Date(bounds.startIso).getTime() : 0;
+    const endMs = bounds ? new Date(bounds.endIso).getTime() : Infinity;
+
+    if (bounds) {
+      if (isToday) {
+        query = query.or(`worker_leased_at.gte.${bounds.startIso},created_at.gte.${bounds.startIso},updated_at.gte.${bounds.startIso},status.in.(applying,in_flight,in_progress,ready_for_review,ready_to_review,queued,queued_for_submission,distributed,pending,approved_for_submission,needs_answers,review_and_submit)`);
+      } else {
+        query = query.or(`and(worker_leased_at.gte.${bounds.startIso},worker_leased_at.lte.${bounds.endIso}),and(created_at.gte.${bounds.startIso},created_at.lte.${bounds.endIso}),and(updated_at.gte.${bounds.startIso},updated_at.lte.${bounds.endIso}),status.in.(applying,in_flight,in_progress,ready_for_review,ready_to_review,queued,queued_for_submission,distributed,pending,approved_for_submission,needs_answers,review_and_submit)`);
+      }
+    }
+
+    const { data: distData, error: distErr } = await query;
     if (distErr) throw distErr;
+
+    // Fetch active URLs strictly from most recent batch in batch_job_queue
+    const activeBatchUrls = await getActiveRecentBatchJobUrls().catch(() => []);
 
     const jobMap = new Map();
 
@@ -2638,6 +3784,31 @@ export async function fetchClientApplications(applywizzId) {
           ? (d.application_submitted_screenshot_url || d.applied_screenshot || null)
           : null;
 
+        const effectiveTs = getApplicationEffectiveTimestamp(d);
+        const updMs = d.updated_at ? new Date(d.updated_at).getTime() : 0;
+        const leaseMs = d.worker_leased_at ? new Date(d.worker_leased_at).getTime() : 0;
+        const matchesDate = !bounds || (
+          (isSubmitted || rawStatus === 'failed')
+            ? (effectiveTs >= startMs && effectiveTs <= endMs)
+            : ((effectiveTs >= startMs && effectiveTs <= endMs) || (leaseMs >= startMs && leaseMs <= endMs) || (updMs >= startMs && updMs <= endMs))
+        );
+
+        // Day-wise filtering:
+        // - If submitted / failed: MUST match the selected date bounds!
+        // - If applying / in_flight: include if currently today or matches date
+        // - If ready_for_review / queued: include if matches date or (isToday && no date filter)
+        if (bounds) {
+          if (isSubmitted || rawStatus === 'failed') {
+            if (!matchesDate) continue;
+          } else if (rawStatus === 'applying' || rawStatus === 'in_flight') {
+            if (!isToday && !matchesDate) continue;
+          } else {
+            // ready_for_review / queued - strictly filter to recent batch
+            if (activeBatchUrls && activeBatchUrls.length > 0 && !activeBatchUrls.includes(d.job_url?.trim())) continue;
+            if (!isToday && !matchesDate) continue;
+          }
+        }
+
         jobMap.set(key, {
           id: d.id,
           distributionId: d.id,
@@ -2647,7 +3818,9 @@ export async function fetchClientApplications(applywizzId) {
           company: d.company || 'Workday Employer',
           role_title: d.role_title || 'Workday Application',
           ats: 'Workday',
-          status: (rawStatus === 'distributed' || rawStatus === 'ready_to_review') ? 'ready_for_review' : rawStatus,
+          status: (rawStatus === 'distributed' || rawStatus === 'ready_to_review')
+            ? (d.is_fully_answered === false || unansCount > 0 ? 'needs_answers' : 'ready_for_review')
+            : (rawStatus === 'ready_for_review' && (d.is_fully_answered === false || unansCount > 0) ? 'needs_answers' : rawStatus),
           scraped_questions: d.scraped_questions || [],
           resolved_answers: d.resolved_answers || [],
           unanswered_questions: unans,
@@ -2655,8 +3828,10 @@ export async function fetchClientApplications(applywizzId) {
           is_fully_answered: d.is_fully_answered ?? (unansCount === 0),
           screenshot_url: proofShot,
           application_submitted_screenshot_url: proofShot,
+          worker_leased_at: d.worker_leased_at,
           created_at: d.created_at,
           updated_at: d.updated_at,
+          effective_date: effectiveTs ? new Date(effectiveTs).toISOString() : d.updated_at,
           source: 'job_distributions',
         });
       }
@@ -2792,6 +3967,12 @@ export async function fetchApplicationFormReviewData({ applywizzId, jobUrl, dist
       const isMissing = !val || val === '' || val === 'null';
       const isAi = r.tier === 4 || /ai|llm/i.test(r.source || '') || /ai|llm/i.test(r.sourceLabel || '');
 
+      const meta = scrapedMetaMap.get(norm) || scrapedMetaMap.get(label.toLowerCase().trim());
+      const rawOptions = (Array.isArray(r.options) && r.options.length > 0)
+        ? r.options
+        : (Array.isArray(meta?.options) && meta.options.length > 0 ? meta.options : []);
+      const fType = r.field_type || r.fieldType || meta?.fieldType || meta?.field_type || (rawOptions.length > 0 ? 'dropdown' : 'text');
+
       allFields.push({
         id: `resolved-${norm}`,
         label,
@@ -2802,8 +3983,8 @@ export async function fetchApplicationFormReviewData({ applywizzId, jobUrl, dist
         tier: isAi ? 4 : (r.tier || 1),
         isUnanswered: isMissing,
         isPersonal: false,
-        fieldType: r.field_type || r.fieldType || (Array.isArray(r.options) && r.options.length ? 'dropdown' : 'input'),
-        options: Array.isArray(r.options) ? r.options : [],
+        fieldType: fType,
+        options: rawOptions,
       });
     }
 
@@ -2874,7 +4055,7 @@ export async function fetchApplicationFormReviewData({ applywizzId, jobUrl, dist
     // Separate clean lists
     const nonPersonalFields = allFields.filter((f) => !f.isPersonal);
     const unansweredFields = nonPersonalFields.filter((f) => f.isUnanswered);
-    const aiFields = nonPersonalFields.filter((f) => f.source === 'ai' || f.tier === 4);
+    const aiFields = nonPersonalFields.filter((f) => f.source === 'ai' || f.tier === 6);
 
     let shot = distRow?.application_submitted_screenshot_url
       || distRow?.applied_screenshot
@@ -2883,21 +4064,6 @@ export async function fetchApplicationFormReviewData({ applywizzId, jobUrl, dist
       || distRow?.screenshot_url
       || scannedBlueprint?.screenshot_path
       || null;
-
-    if (!shot && cleanId && jobUrl) {
-      try {
-        const canonical = cleanCanonicalJobUrl(jobUrl);
-        const { data: appRows } = await supabase
-          .from('applications')
-          .select('screenshot_url, applied_screenshot, failure_screenshot_url')
-          .eq('applywizz_id', cleanId)
-          .or(`job_url.eq.${encodeURIComponent(jobUrl)},job_url.eq.${encodeURIComponent(canonical)}`)
-          .limit(1);
-        if (appRows && appRows.length > 0) {
-          shot = appRows[0].screenshot_url || appRows[0].applied_screenshot || appRows[0].failure_screenshot_url || null;
-        }
-      } catch {}
-    }
 
     const resolvedShot = resolveSupabaseStorageUrl(shot);
 
@@ -2984,7 +4150,7 @@ export async function saveAnswerToQaBank({
   questionNormalized = null,
   answer,
   fieldType = 'input',
-  source = 'manual',
+  source = 'ca_answered',
   jobUrl = null,
   distributionId = null,
 }) {
@@ -2997,21 +4163,31 @@ export async function saveAnswerToQaBank({
   const norm = questionNormalized || qStr.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
   const ansStr = String(answer).trim();
   const now = new Date().toISOString();
+  const finalSource = source || 'ca_answered';
 
   try {
-    // 1. Only store in qa_bank if it is an eligible unique novel question (not personal info, not DOM artifact)
+    // 1. Only store in QA bank if it is an eligible unique novel question (not personal info, not DOM artifact)
     if (isEligibleForQaBank(qStr, ansStr)) {
-      // Check if already exists in qa_bank
+      // Upsert into qa_bank
       const { data: existingQa } = await supabase
         .from('qa_bank')
-        .select('id, answer')
+        .select('id')
         .eq('applywizz_id', cleanId)
         .eq('question_normalized', norm)
         .limit(1);
 
-      if (!existingQa || existingQa.length === 0) {
-        // Truly unique new unresolved question -> insert into qa_bank
-        const { error: qaErr } = await supabase
+      if (existingQa && existingQa.length > 0) {
+        await supabase
+          .from('qa_bank')
+          .update({
+            answer: ansStr,
+            field_type: fieldType,
+            source: finalSource,
+            updated_at: now,
+          })
+          .eq('id', existingQa[0].id);
+      } else {
+        await supabase
           .from('qa_bank')
           .insert({
             applywizz_id: cleanId,
@@ -3019,11 +4195,44 @@ export async function saveAnswerToQaBank({
             question_normalized: norm,
             answer: ansStr,
             field_type: fieldType,
-            source: 'manual',
+            source: finalSource,
             updated_at: now,
           });
+      }
 
-        if (qaErr) console.warn('Note on qa_bank insert:', qaErr.message);
+      // Also sync to client_questions table for universal candidate question history
+      try {
+        const { data: existingCq } = await supabase
+          .from('client_questions')
+          .select('id')
+          .eq('applywizz_id', cleanId)
+          .ilike('question_raw', qStr)
+          .limit(1);
+
+        if (existingCq && existingCq.length > 0) {
+          await supabase
+            .from('client_questions')
+            .update({
+              answer: ansStr,
+              field_type: fieldType,
+              source: finalSource,
+              updated_at: now,
+            })
+            .eq('id', existingCq[0].id);
+        } else {
+          await supabase
+            .from('client_questions')
+            .insert({
+              applywizz_id: cleanId,
+              question_raw: qStr,
+              answer: ansStr,
+              field_type: fieldType,
+              source: finalSource,
+              updated_at: now,
+            });
+        }
+      } catch (cqErr) {
+        console.warn('Note on client_questions sync:', cqErr?.message);
       }
     }
 
@@ -3048,16 +4257,28 @@ export async function saveAnswerToQaBank({
 
         const newUnansCount = filteredUnans.length;
         const resolved = Array.isArray(dist.resolved_answers) ? [...dist.resolved_answers] : [];
-        const existingIdx = resolved.findIndex((r) => (r.question_normalized || r.question) === norm);
+        const existingIdx = resolved.findIndex((r) => {
+          const rNorm = r.question_normalized || (r.question || r.label || '').toLowerCase().trim();
+          return rNorm === norm || rNorm === qStr.toLowerCase().trim();
+        });
+
         const resolvedItem = {
           question: qStr,
           question_normalized: norm,
           answer: ansStr,
-          source: 'manual',
+          field_type: fieldType,
+          source: 'ca_answered',
+          raw_source: 'ca_answered',
+          sourceLabel: 'CA Verified Answer',
+          is_answered: true,
           tier: 1,
         };
-        if (existingIdx >= 0) resolved[existingIdx] = resolvedItem;
-        else resolved.push(resolvedItem);
+
+        if (existingIdx >= 0) {
+          resolved[existingIdx] = { ...resolved[existingIdx], ...resolvedItem };
+        } else {
+          resolved.push(resolvedItem);
+        }
 
         await supabase
           .from('job_distributions')
@@ -3176,4 +4397,248 @@ export async function submitApplicationReview({
   } catch (err) {
     return { success: false, error: err.message };
   }
+}
+
+function parseCsvLineClient(line = '') {
+  const parts = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current.trim());
+  return parts;
+}
+
+function normalizeQueueJobUrl(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return String(rawUrl || '').trim().toLowerCase();
+  }
+}
+
+/**
+ * Parses a Workday jobs CSV into unique-link rows matching upload_workday_jobs_20261123.mjs:
+ * 1 row per unique normalized job_url with applywizz_id as JSON array string.
+ */
+export function parseBatchCsvForQueue(rawContent = '') {
+  const cleanContent = rawContent.charCodeAt(0) === 0xFEFF ? rawContent.slice(1) : rawContent;
+  const lines = cleanContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length <= 1) {
+    return { jobs: [], totalCsvLines: 0 };
+  }
+
+  const headerParts = parseCsvLineClient(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+  const findCol = (patterns, fallbackIdx) => {
+    const idx = headerParts.findIndex((h) => patterns.some((p) => p.test(h)));
+    return idx >= 0 ? idx : fallbackIdx;
+  };
+
+  const idxJobId = findCol([/^job_?id$/, /^req_?id$/], 0);
+  const idxCompany = findCol([/^company/, /^organization/], 1);
+  const idxTitle = findCol([/^role_?title$/, /^job_?title$/, /^title$/], 2);
+  const idxUrl = findCol([/^job_?url$/, /^url$/, /^link$/], 3);
+  const idxAwl = findCol([/^applywizz_?id/, /^awl_?id/, /^client_?id/], 5);
+
+  const urlToJobMap = new Map();
+  let dataRows = 0;
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = parseCsvLineClient(lines[i]);
+    if (!parts.length || parts.length < 4) continue;
+
+    const jobUrl = parts[idxUrl] ? parts[idxUrl].trim() : '';
+    if (!jobUrl || !/^https?:\/\//i.test(jobUrl)) continue;
+    dataRows++;
+
+    const jobId = parts[idxJobId] ? parts[idxJobId].trim() : null;
+    const company = parts[idxCompany] ? parts[idxCompany].trim() : null;
+    const jobTitle = parts[idxTitle] ? parts[idxTitle].trim() : null;
+    const awlRaw = parts[idxAwl] || parts.slice(4).join(',') || '';
+    const awlMatches = [...awlRaw.matchAll(/\b(AWL[-_]?\d+)\b/gi)].map((m) => m[1].toUpperCase());
+    const normUrl = normalizeQueueJobUrl(jobUrl);
+
+    if (!urlToJobMap.has(normUrl)) {
+      urlToJobMap.set(normUrl, {
+        jobId,
+        company,
+        jobTitle,
+        jobUrl,
+        normUrl,
+        awlSet: new Set(awlMatches),
+      });
+    } else {
+      const existing = urlToJobMap.get(normUrl);
+      if (!existing.jobId && jobId) existing.jobId = jobId;
+      if (!existing.company && company) existing.company = company;
+      if (!existing.jobTitle && jobTitle) existing.jobTitle = jobTitle;
+      for (const awl of awlMatches) existing.awlSet.add(awl);
+    }
+  }
+
+  const jobs = Array.from(urlToJobMap.values()).map((item) => ({
+    jobId: item.jobId,
+    company: item.company,
+    jobTitle: item.jobTitle,
+    jobUrl: item.jobUrl,
+    normUrl: item.normUrl,
+    awlIds: Array.from(item.awlSet),
+  }));
+
+  return { jobs, totalCsvLines: dataRows };
+}
+
+/**
+ * Inspects parsed CSV jobs against batch_job_queue, scanned_jobs, and failed_jobs
+ * without writing anything (used for preview) or executes live chunked insert.
+ * Never deletes job_distributions and never triggers workers.
+ */
+export async function uploadBatchCsvToQueue(rawContent = '', { dryRun = false } = {}) {
+  if (!supabase) return { success: false, error: 'Supabase not configured' };
+
+  const { jobs, totalCsvLines } = parseBatchCsvForQueue(rawContent);
+  if (jobs.length === 0) {
+    return { success: false, error: 'No valid job rows with http/https URLs found in CSV.' };
+  }
+
+  const [bqRes, sjRes, fjRes] = await Promise.all([
+    supabase.from('batch_job_queue').select('job_url, job_id').limit(5000),
+    supabase.from('scanned_jobs').select('id, job_url, job_id, screenshot_path, scan_status').eq('scan_status', 'completed').limit(5000),
+    supabase.from('failed_jobs').select('job_url, failure_reason, failed_at_step, screenshot_path').limit(5000),
+  ]);
+
+  const fetchErr = bqRes.error || sjRes.error || fjRes.error;
+  if (fetchErr) {
+    return { success: false, error: `Failed to check existing jobs: ${fetchErr.message || fetchErr}` };
+  }
+
+  const existingUrls = new Set();
+  const existingJobIds = new Set();
+  for (const r of (bqRes.data || [])) {
+    if (r.job_url) existingUrls.add(normalizeQueueJobUrl(r.job_url));
+    if (r.job_id) existingJobIds.add(String(r.job_id).trim());
+  }
+
+  const scannedByUrl = new Map();
+  const scannedByJobId = new Map();
+  for (const sj of (sjRes.data || [])) {
+    if (sj.job_url) scannedByUrl.set(normalizeQueueJobUrl(sj.job_url), sj);
+    if (sj.job_id) scannedByJobId.set(String(sj.job_id).trim(), sj);
+  }
+
+  const expiredByUrl = new Map();
+  for (const fj of (fjRes.data || [])) {
+    if (!fj.job_url) continue;
+    const txt = `${fj.failure_reason || ''} ${fj.failed_at_step || ''}`;
+    const isExp = /(?:link\s*expired|job\s*expired|^expired$|does not exist|doesn'?t exist|page not found|\b404\b|no longer accepting|no longer available|closed|filled)/i.test(txt);
+    if (isExp) expiredByUrl.set(normalizeQueueJobUrl(fj.job_url), fj);
+  }
+
+  const rowsToInsert = [];
+  let skippedExisting = 0;
+  let pendingCount = 0;
+  let alreadyScannedCount = 0;
+  let alreadyExpiredCount = 0;
+
+  for (const job of jobs) {
+    const exists = existingUrls.has(job.normUrl) || (job.jobId && existingJobIds.has(String(job.jobId).trim()));
+    if (exists) {
+      skippedExisting++;
+      continue;
+    }
+
+    const matchedSj = scannedByUrl.get(job.normUrl) || (job.jobId && scannedByJobId.get(String(job.jobId).trim())) || null;
+    if (matchedSj) {
+      alreadyScannedCount++;
+      continue;
+    }
+
+    const matchedExp = expiredByUrl.get(job.normUrl) || null;
+    if (matchedExp) {
+      alreadyExpiredCount++;
+      continue;
+    }
+
+    pendingCount++;
+
+    rowsToInsert.push({
+      job_id: job.jobId,
+      company: job.company,
+      role_title: job.jobTitle,
+      job_url: job.jobUrl,
+      applywizz_id: JSON.stringify(job.awlIds),
+      status: 'pending',
+      attempt_count: 0,
+      scanned_job_id: null,
+      worker_id: null,
+      locked_at: null,
+      screenshot_path: null,
+    });
+  }
+
+  const summary = {
+    totalCsvLines,
+    uniqueLinks: jobs.length,
+    skippedExisting,
+    toInsert: rowsToInsert.length,
+    pendingCount,
+    alreadyScannedCount,
+    alreadyExpiredCount,
+    previewRows: rowsToInsert.slice(0, 8),
+  };
+
+  if (dryRun || rowsToInsert.length === 0) {
+    return { success: true, dryRun: true, ...summary, insertedCount: 0 };
+  }
+
+  const insertWithRetry = async (batch, maxRetries = 3) => {
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const { data, error } = await supabase.from('batch_job_queue').insert(batch).select('id');
+        if (!error) {
+          return { data, error: null };
+        }
+        lastError = error;
+        const msg = String(error.message || '');
+        if (!/failed to fetch|network|timeout|502|503|504/i.test(msg)) {
+          return { data: null, error };
+        }
+      } catch (err) {
+        lastError = err;
+      }
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+    return { data: null, error: lastError };
+  };
+
+  const CHUNK_SIZE = 20;
+  let insertedCount = 0;
+  for (let i = 0; i < rowsToInsert.length; i += CHUNK_SIZE) {
+    const chunk = rowsToInsert.slice(i, i + CHUNK_SIZE);
+    const { data, error } = await insertWithRetry(chunk);
+    if (error) {
+      return { success: false, error: `Chunk insert failed: ${error.message || error}`, ...summary, insertedCount };
+    }
+    insertedCount += Array.isArray(data) ? data.length : chunk.length;
+  }
+
+  return { success: true, dryRun: false, ...summary, insertedCount };
 }

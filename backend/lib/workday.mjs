@@ -13,6 +13,7 @@
 
 import {
   discoverApplicationForm,
+  dismissAuthPopupIfInPageExists,
   isInNavOrHeader,
   isSignInFormVisible,
   clickGatewaySignIn,
@@ -23,6 +24,11 @@ import {
   clickContinueApplicationIfPresent,
   ensureWorkdayApplicationWizard,
   extractWorkdayCompanyName,
+  isWorkdayAlreadyApplied,
+  isForbiddenSocialSsoElement,
+  humanAuthPause,
+  humanAuthClick,
+  humanAuthType,
 } from './discovery.mjs';
 import {
   resolveWorkdayVerification,
@@ -69,8 +75,16 @@ async function detectLoginFailureReason(page) {
       (text.includes('verification email') && text.includes('sent')) ||
       text.includes('check your spam folder') ||
       text.includes('check your email') ||
+      text.includes('account may need verification') ||
+      text.includes('resend account verification') ||
+      text.includes("still can't sign in") ||
       text.includes('we sent a verification link') ||
       text.includes('we sent a verification code') ||
+      text.includes('we have sent you a verification') ||
+      text.includes('we have sent a verification') ||
+      text.includes("we've sent a verification") ||
+      text.includes('sent you a verification') ||
+      text.includes('verification link') ||
       text.includes('need to be verified') ||
       text.includes('needs to be verified') ||
       text.includes('need to be activated') ||
@@ -115,6 +129,12 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
   await page.waitForTimeout(3000);
   try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
 
+  // 0. Detect if candidate has already applied to this position on Workday post-login
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ [finishSuccessfulLogin] Post-login check: Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
+  }
+
   // 1. Recover immediately if Workday displays transient "Something went wrong"
   let bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
   if (/something went wrong|please refresh the page|error code:\s*i\|/i.test(bodyText)) {
@@ -122,6 +142,10 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
     await page.waitForTimeout(4000);
     try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log('   ℹ️ [finishSuccessfulLogin] Post-reload check: Candidate has ALREADY APPLIED to this job.');
+      return 'already_applied';
+    }
   }
 
   if (await isWorkdayWizardVisible(page)) {
@@ -130,6 +154,10 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
   }
 
   const continued = await clickContinueApplicationIfPresent(page);
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
+  }
   if (continued && await isWorkdayWizardVisible(page)) {
     console.log('   Logged in — resumed draft via Continue Application.');
     return true;
@@ -149,27 +177,62 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
   if (hasApplyBtn && await hasApplyBtn.isVisible().catch(() => false)) {
     console.log('   Logged in, on JD page — entering application wizard...');
     await ensureWorkdayApplicationWizard(page, { mode, profile });
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+      return 'already_applied';
+    }
   } else if (!continued) {
     await clickContinueApplicationIfPresent(page);
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+      return 'already_applied';
+    }
   }
 
-  if (await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Successfully verified on application wizard.');
-    return true;
+  // Wait dynamically for post-login form/wizard hydration before checking wizard visibility
+  const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+  await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
+
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
   }
 
-  // 2. Final recovery attempt: reload if still not confirmed (e.g. stalled hydration)
+  if (await isWorkdayWizardVisible(page) || await waitForWorkdayFormRender(page, { timeoutMs: 5000, triggerHydration: false }).catch(() => false)) {
+    if (await isWorkdayWizardVisible(page)) {
+      console.log('   ✅ Successfully verified on application wizard.');
+      return true;
+    }
+  }
+
+  // 2. Final recovery attempt: reload only if genuine transient error or blank page (never destroy active login modal)
   bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
-  if (/something went wrong|please refresh the page|error code:\s*i\|/i.test(bodyText) || !await isWorkdayWizardVisible(page)) {
-    console.log('   🔄 Wizard not confirmed post-login — refreshing page once to trigger hydration...');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-    await page.waitForTimeout(4000);
-    try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+  const isOnAuth = await isWorkdayLogin(page);
+  const hasModal = await page.$('[role="dialog"], .modal, [data-automation-id*="modal" i]').catch(() => null);
+  const isTransientError = /something went wrong|please refresh the page|error code:\s*i\|/i.test(bodyText);
+
+  if (isTransientError || (!await isWorkdayWizardVisible(page) && !isOnAuth && !hasModal)) {
+    console.log('   🔄 Wizard not confirmed post-login — refreshing page once and waiting for full form hydration...');
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
+
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log('   ℹ️ [finishSuccessfulLogin] Post-reload check: Candidate has ALREADY APPLIED to this job.');
+      return 'already_applied';
+    }
+
+    await clickContinueApplicationIfPresent(page).catch(() => {});
+    await waitForWorkdayFormRender(page, { timeoutMs: 20000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayWizardVisible(page)) {
       console.log('   ✅ Successfully verified on application wizard after reload.');
       return true;
     }
+  }
+
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ [finishSuccessfulLogin] Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
   }
 
   const onWizard = await isWorkdayWizardVisible(page);
@@ -189,76 +252,40 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
  * @returns {Promise<boolean>}
  */
 async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'signin', profile = null }) {
-  console.log('   No account on this tenant — clicking Create Account and registering...');
+  const effectivePassword = password || process.env.WORKDAY_PASSWORD || 'Applywizz@2026789';
+  console.log(`   No account on this tenant — registering new account for ${email}...`);
   const company = extractWorkdayCompanyName(page.url());
-  let createdPassword = await workdayCreateAccount(page, email, password);
+  let createdPassword = await workdayCreateAccount(page, email, effectivePassword);
 
-  if (!createdPassword) {
-    console.log('   ⚠️ Account creation could not complete or looped back. Evaluating page state...');
-    await page.waitForTimeout(2000);
+  await page.waitForTimeout(2000);
+  try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
 
-    // 1. Check if application wizard already appeared
-    if (await isWorkdayWizardVisible(page)) {
-      console.log('   ✅ Application wizard active despite account creation submit note!');
-      return finishSuccessfulLogin(page, mode, profile);
-    }
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
+  }
 
-    // 2. Check if email verification is requested
-    if (await isWorkdayVerificationPage(page)) {
-      console.log('   📩 Workday reports account requires email verification. Polling Zoho Mail Reader...');
-      const verified = await resolveWorkdayVerification(page, {
-        email,
-        password,
-        company,
-        startTime: page._lastRegistrationTime || (Date.now() - 60000),
-        timeoutMs: 60000,
-      }).catch(() => null);
+  // 1. Check if application wizard is already active
+  if (await isWorkdayWizardVisible(page)) {
+    console.log('   ✅ Successfully entered application wizard post-registration!');
+    return finishSuccessfulLogin(page, mode, profile);
+  }
 
-      if (verified?.onWizard || await isWorkdayWizardVisible(page)) {
-        return finishSuccessfulLogin(page, mode, profile);
-      }
-      if (verified?.success) {
-        await handleAdaptiveGateway(page, 'signin');
-        const loginAfterVerif = await workdayLogin(page, email, password);
-        if (loginAfterVerif === true || await isWorkdayWizardVisible(page)) {
-          return finishSuccessfulLogin(page, mode, profile);
-        }
-      }
-    }
-
-    // 3. Return to Sign In page and retry login or trigger Forgot Password
-    console.log('   🔁 Looped or failed on Create Account — navigating back to Sign In...');
-    await handleAdaptiveGateway(page, 'signin');
-    const retryLogin = await workdayLogin(page, email, password);
-    if (retryLogin === true || await isWorkdayWizardVisible(page)) {
-      return finishSuccessfulLogin(page, mode, profile);
-    }
-
-    if (retryLogin === 'needs-verification' || await isWorkdayVerificationPage(page)) {
-      console.log('   📩 Verification required on Sign In — polling Zoho Mail Reader...');
-      const verified = await resolveWorkdayVerification(page, {
-        email,
-        password,
-        company,
-        startTime: Date.now() - 60000,
-        timeoutMs: 60000,
-      }).catch(() => null);
-      if (verified?.onWizard || await isWorkdayWizardVisible(page)) {
-        return finishSuccessfulLogin(page, mode, profile);
-      }
-    }
-
-    // 4. Trigger automated Forgot Password via Zoho Mail
-    console.log('   🔑 Login still failing or looped — triggering automated Forgot Password recovery via Zoho Mail...');
+  // 2. If account already exists on this tenant, check verification first, then trigger Forgot Password
+  if (page._accountAlreadyExists && !(await isWorkdayVerificationPage(page).catch(() => false))) {
+    console.log('   🔐 Account already exists on this tenant — initiating automated Forgot Password recovery via Zoho Mail...');
     const forgotResult = await executeWorkdayForgotPassword(page, {
       email,
-      password: password || process.env.WORKDAY_PASSWORD,
+      password: effectivePassword,
       company,
-      timeoutMs: 75000,
-    }).catch(() => null);
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+      applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+      jobUrl: page.url(),
+      distributionId: profile?._distributionId || '',
+    });
 
-    if (forgotResult?.reason === 'mailbox_not_connected') {
-      return 'mailbox_not_connected';
+    if (forgotResult?.reason === 'mailbox_not_connected' || forgotResult?.reason === 'zoho mail not connected' || forgotResult?.isZohoNotConnected) {
+      return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
     }
 
     if (forgotResult?.success) {
@@ -266,216 +293,172 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
         return finishSuccessfulLogin(page, mode, profile);
       }
       await handleAdaptiveGateway(page, 'signin');
-      const postResetLogin = await workdayLogin(page, email, password);
+      const postResetLogin = await workdayLogin(page, email, effectivePassword);
       if (postResetLogin === true || await isWorkdayWizardVisible(page)) {
         return finishSuccessfulLogin(page, mode, profile);
       }
     }
 
-    if (await isWorkdayWizardVisible(page)) {
-      return finishSuccessfulLogin(page, mode, profile);
+    // STRICT RESUMPTION GUARD: If password reset was requested and is waiting for Zoho delivery, return immediately!
+    if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
+      return forgotResult;
     }
-
-    console.log('   ❌ Auth recovery via Create Account and Forgot Password exhausted.');
-    return false;
   }
 
-  await page.waitForTimeout(3000);
-  try { await page.waitForLoadState('networkidle', { timeout: 20000 }); } catch {}
-  await page.waitForTimeout(2000);
-
-  // 1. Check if already entered wizard
-  if (await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Successfully entered application wizard after account creation.');
-    return true;
-  }
-
-  // 2. If the account was detected as already existing, attempt sign in or trigger forgot password
-  if (page._accountAlreadyExists) {
-    console.log('   🔐 Account already exists on this tenant — attempting sign in with credentials...');
-    await handleAdaptiveGateway(page, 'signin');
-    const directLogin = await workdayLogin(page, email, createdPassword);
-    if (directLogin === true) {
-      return finishSuccessfulLogin(page, mode, profile);
-    }
-    if (await isWorkdayWizardVisible(page)) {
-      return true;
-    }
-
-    // Login on existing account failed (wrong password or locked) -> launch automated Forgot Password flow
-    console.log('   📩 Existing account password mismatched or locked — launching automated Forgot Password recovery via Zoho Mail...');
-    const effectivePassword = createdPassword || password || process.env.WORKDAY_PASSWORD;
-    const forgotResult = await executeWorkdayForgotPassword(page, {
+  // 3. Check if email verification is requested
+  if (await isWorkdayVerificationPage(page)) {
+    console.log('   📩 Workday reports account requires email verification. Polling Zoho Mail Reader for verification link...');
+    const verified = await resolveWorkdayVerification(page, {
       email,
       password: effectivePassword,
-      company,
-      timeoutMs: 75000,
-    });
-
-    if (forgotResult?.reason === 'mailbox_not_connected') {
-      console.log('   ⚠️ Zoho mail connection unverified/offline for client — skipping recovery.');
-      return 'mailbox_not_connected';
-    }
-
-    if (forgotResult?.success) {
-      console.log('   ✅ Forgot Password recovery succeeded! Logging in / verifying wizard entry...');
-      await page.waitForTimeout(3000);
-      try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
-
-      if (forgotResult.onWizard || await isWorkdayWizardVisible(page)) {
-        console.log('   ✅ Application wizard active post-password reset!');
-        return true;
-      }
-      await handleAdaptiveGateway(page, 'signin');
-      const postResetLogin = await workdayLogin(page, email, effectivePassword);
-      if (postResetLogin === true) {
-        return finishSuccessfulLogin(page, mode, profile);
-      }
-      if (await isWorkdayWizardVisible(page)) {
-        return true;
-      }
-    }
-  }
-
-  // 3. Resolve email verification
-  if (await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Already on application form wizard after account creation — skipping email verification.');
-    return finishSuccessfulLogin(page, mode, profile);
-  }
-
-  // Workday account creation sends an activation link or OTP to the applicant's email.
-  const isVerifPage = await isWorkdayVerificationPage(page);
-  console.log(`   ${isVerifPage ? '📩 Workday page requires email verification.' : '⏳ Newly registered Workday account — polling Zoho Mail Reader for verification link/OTP...'}`);
-  const verified = await resolveWorkdayVerification(page, {
-    email,
-    password: createdPassword,
-    company,
-    startTime: page._lastRegistrationTime || (Date.now() - 60000),
-    timeoutMs: 60000,
-  }).catch((err) => {
-    console.warn(`   ⚠️  [WorkdayBot] Verification poll note: ${err.message}`);
-    return null;
-  });
-
-  if (verified?.reason === 'mailbox_not_connected') {
-    return 'mailbox_not_connected';
-  }
-
-  if (verified?.type === 'direct_wizard' || verified?.onWizard || await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Application wizard active — proceeding directly to form fill!');
-    return finishSuccessfulLogin(page, mode, profile);
-  }
-
-  if (verified?.success) {
-    console.log('   ✅ Email verification resolved! Proceeding to application / login...');
-    await page.waitForTimeout(3000);
-    try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
-
-    if (await isWorkdayWizardVisible(page)) {
-      console.log('   ✅ Successfully entered application wizard after verification.');
-      return true;
-    }
-
-    await handleAdaptiveGateway(page, 'signin');
-    const loggedIn = await workdayLogin(page, email, createdPassword);
-    if (loggedIn === true) {
-      return finishSuccessfulLogin(page, mode, profile);
-    }
-    if (await isWorkdayWizardVisible(page)) {
-      return true;
-    }
-  }
-
-  // 4. If verification was not needed/pending or redirected to Sign In, attempt login
-  console.log('   Workday redirected to Sign In / Gateway — logging in with registered credentials...');
-  await handleAdaptiveGateway(page, 'signin');
-  const loggedIn = await workdayLogin(page, email, createdPassword);
-  if (loggedIn === true) {
-    return finishSuccessfulLogin(page, mode, profile);
-  }
-
-  if (loggedIn === 'needs-verification') {
-    console.log('   📩 Workday reports account requires email verification. Polling Zoho Mail Reader...');
-    const retryVerified = await resolveWorkdayVerification(page, {
-      email,
-      password: createdPassword,
       company,
       startTime: page._lastRegistrationTime || (Date.now() - 60000),
-      timeoutMs: 60000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+      applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+      jobUrl: page.url(),
+      distributionId: profile?._distributionId || '',
     }).catch(() => null);
 
-    if (retryVerified?.success) {
-      console.log('   ✅ Email verification completed on retry! Logging in...');
+    if (verified?.reason === 'mailbox_not_connected' || verified?.reason === 'zoho mail not connected' || verified?.isZohoNotConnected) {
+      return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+    }
+
+    if (verified?.type === 'direct_wizard' || verified?.onWizard || await isWorkdayWizardVisible(page)) {
+      return finishSuccessfulLogin(page, mode, profile);
+    }
+
+    if (verified?.success) {
       await handleAdaptiveGateway(page, 'signin');
-      const retryLogin = await workdayLogin(page, email, createdPassword);
-      if (retryLogin === true) {
+      const loginAfterVerif = await workdayLogin(page, email, effectivePassword);
+      if (loginAfterVerif === true || await isWorkdayWizardVisible(page)) {
         return finishSuccessfulLogin(page, mode, profile);
       }
     }
-  }
 
-  // 5. If login failed due to wrong password, mismatched credentials, or account lockout:
-  const isWrongOrLocked = (loggedIn === 'wrong-password-or-locked' || loggedIn === 'locked' || page._accountAlreadyExists || await detectWrongPasswordOrLocked(page));
-  if (isWrongOrLocked) {
-    console.log('   🔐 Password invalid or account locked after registration/switch — initiating automated Forgot Password recovery via Zoho Mail...');
-    const effectivePassword = createdPassword || password || process.env.WORKDAY_PASSWORD;
+    // STRICT RESUMPTION GUARD: Do NOT fail over an unverified account into Forgot Password!
+    // Release the browser so a free worker can pick up the verification link after the 2-minute cooldown.
+    if (verified?.verificationPending || verified?.reason === 'verification_pending' || verified?.status === 'ready_for_review') {
+      return verified;
+    }
+
+    // Only if verification itself returned a non-pending hard error -> failover to Forgot Password
+    console.log('   🔑 Verification email not received or timed out — failing over to Forgot Password recovery via Zoho Mail...');
     const forgotResult = await executeWorkdayForgotPassword(page, {
       email,
       password: effectivePassword,
       company,
-      timeoutMs: 75000,
-    });
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+      applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+      jobUrl: page.url(),
+      distributionId: profile?._distributionId || '',
+    }).catch(() => null);
 
-    if (forgotResult?.reason === 'mailbox_not_connected') {
-      return 'mailbox_not_connected';
+    if (forgotResult?.reason === 'mailbox_not_connected' || forgotResult?.reason === 'zoho mail not connected' || forgotResult?.isZohoNotConnected) {
+      return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
     }
 
     if (forgotResult?.success) {
-      console.log('   ✅ Forgot Password recovery succeeded! Verifying entry into application wizard...');
-      await page.waitForTimeout(3000);
-      try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
-
       if (forgotResult.onWizard || await isWorkdayWizardVisible(page)) {
-        console.log('   ✅ Application wizard active post-password reset!');
-        return true;
+        return finishSuccessfulLogin(page, mode, profile);
       }
       await handleAdaptiveGateway(page, 'signin');
       const postResetLogin = await workdayLogin(page, email, effectivePassword);
-      if (postResetLogin === true) {
+      if (postResetLogin === true || await isWorkdayWizardVisible(page)) {
         return finishSuccessfulLogin(page, mode, profile);
       }
-      if (await isWorkdayWizardVisible(page)) {
-        return true;
+    }
+
+    // STRICT RESUMPTION GUARD: If password reset was requested and is waiting for Zoho delivery, return immediately!
+    if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
+      return forgotResult;
+    }
+  }
+
+  // Wait briefly for post-registration transition into Autofill with Resume / My Information wizard
+  try {
+    const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    await waitForWorkdayFormRender(page, { timeoutMs: 8000 });
+  } catch {}
+  if (await isWorkdayWizardVisible(page)) {
+    console.log('   ✅ Successfully entered application wizard post-registration!');
+    return finishSuccessfulLogin(page, mode, profile);
+  }
+
+  // 4. Return to Sign In page and attempt login with registered credentials
+  console.log('   🔁 Navigating to Sign In page to log in with registered credentials...');
+  await handleAdaptiveGateway(page, 'signin');
+  const retryLogin = await workdayLogin(page, email, effectivePassword);
+  if (retryLogin === true || await isWorkdayWizardVisible(page)) {
+    return finishSuccessfulLogin(page, mode, profile);
+  }
+
+  // 5. If login required email verification:
+  if (retryLogin === 'needs-verification' || await isWorkdayVerificationPage(page)) {
+    console.log('   📩 Verification required on Sign In — polling Zoho Mail Reader for verification link...');
+    const verified = await resolveWorkdayVerification(page, {
+      email,
+      password: effectivePassword,
+      company,
+      startTime: Date.now() - 60000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+      applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+      jobUrl: page.url(),
+      distributionId: profile?._distributionId || '',
+    }).catch(() => null);
+
+    if (verified?.reason === 'mailbox_not_connected' || verified?.reason === 'zoho mail not connected' || verified?.isZohoNotConnected) {
+      return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+    }
+
+    if (verified?.onWizard || await isWorkdayWizardVisible(page)) {
+      return finishSuccessfulLogin(page, mode, profile);
+    }
+    if (verified?.success) {
+      await handleAdaptiveGateway(page, 'signin');
+      const postVerifLogin = await workdayLogin(page, email, effectivePassword);
+      if (postVerifLogin === true || await isWorkdayWizardVisible(page)) {
+        return finishSuccessfulLogin(page, mode, profile);
       }
     }
   }
 
-  // Final recovery: try Forgot Password before failing auth
-  console.log('   🔄 Attempting automated Forgot Password recovery via Zoho Mail before ending auth...');
-  const effectivePassword = createdPassword || password || process.env.WORKDAY_PASSWORD;
+  // 6. If login still fails (wrong password or lockout), trigger automated Forgot Password as final guarantee
+  console.log('   🔑 Login still failing on tenant — triggering automated Forgot Password recovery via Zoho Mail...');
   const finalForgot = await executeWorkdayForgotPassword(page, {
     email,
     password: effectivePassword,
     company,
-    timeoutMs: 75000,
+    timeoutMs: 55000,
+    applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+    jobUrl: page.url(),
+    distributionId: profile?._distributionId || '',
   }).catch(() => null);
+
+  if (finalForgot?.reason === 'mailbox_not_connected' || finalForgot?.reason === 'zoho mail not connected' || finalForgot?.isZohoNotConnected) {
+    return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+  }
 
   if (finalForgot?.success) {
     if (finalForgot.onWizard || await isWorkdayWizardVisible(page)) {
       return finishSuccessfulLogin(page, mode, profile);
     }
     await handleAdaptiveGateway(page, 'signin');
-    const postLogin = await workdayLogin(page, email, effectivePassword);
-    if (postLogin === true || await isWorkdayWizardVisible(page)) {
+    const postResetLogin = await workdayLogin(page, email, effectivePassword);
+    if (postResetLogin === true || await isWorkdayWizardVisible(page)) {
       return finishSuccessfulLogin(page, mode, profile);
     }
   }
 
-  if (await isWorkdayWizardVisible(page)) {
-    return true;
+  // STRICT RESUMPTION GUARD: If password reset was requested and is waiting for Zoho delivery, return immediately!
+  if (finalForgot?.passwordResetPending || finalForgot?.status === 'ready_for_review' || finalForgot?.reason === 'password_reset_pending') {
+    return finalForgot;
   }
 
-  console.log('   ❌ Unable to enter application form after account creation and login attempt.');
+  if (await isWorkdayWizardVisible(page)) {
+    return finishSuccessfulLogin(page, mode, profile);
+  }
+
+  console.log('   ❌ Auth recovery via Create Account and Forgot Password exhausted.');
   return false;
 }
 
@@ -498,19 +481,26 @@ export async function isWorkdayLogin(page) {
 
   if (await isWorkdayWizardVisible(page)) return false;
 
+  // Patiently wait for form fields or stepper to render if page is loading
+  try {
+    const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    await waitForWorkdayFormRender(page, { timeoutMs: 30000 });
+  } catch {}
+
   const scan = await prescanGatewayElements(page);
   if (scan.hasWizardFields) return false;
-  if (scan.hasApplyBtn && !scan.hasPasswordInput && !scan.hasVerifyPassword && !scan.hasEmailInput) return false;
+  if (scan.hasApplyBtn && !scan.hasPasswordInput && !scan.hasVerifyPassword && !scan.hasStepperAuth) return false;
 
+  // A page is a login / auth gateway if genuine authentication controls exist OR stepper is on Create Account/Sign In:
   return !!(
-    scan.hasEmailInput ||
     scan.hasPasswordInput ||
     scan.hasVerifyPassword ||
     scan.hasSignInWithEmailBtn ||
     scan.hasCreateAccountBtn ||
     scan.hasSignInUnderCreateAccount ||
-    scan.hasForgotPasswordBtn ||
-    scan.hasResetPasswordBtn
+    scan.hasSocialSSO ||
+    scan.hasStepperAuth ||
+    (scan.hasEmailInput && (scan.hasForgotPasswordBtn || scan.hasResetPasswordBtn))
   );
 }
 
@@ -520,6 +510,13 @@ export async function isWorkdayLogin(page) {
  */
 export async function workdayLogin(page, email, password) {
   console.log('   Logging into Workday...');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+
+  // Wait dynamically for sign-in or create account form to finish rendering
+  try {
+    const { waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    await waitForWorkdayFormRender(page, { timeoutMs: 30000 });
+  } catch {}
 
   // 0. Safety Net: If on Password Reset Form, complete password reset first
   if (typeof isWorkdayPasswordResetSetPage === 'function' && await isWorkdayPasswordResetSetPage(page)) {
@@ -536,14 +533,15 @@ export async function workdayLogin(page, email, password) {
 
   // Adaptively ensure we are on the sign-in form (handles SSO "Sign in with email" and "Sign In" link below Create Account)
   await handleAdaptiveGateway(page, 'signin');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
 
   // Wait for signin form to appear (email + password inputs)
   try {
     await page.waitForSelector('input[data-automation-id="password"], input[type="password"]', { timeout: 8000 });
   } catch {}
 
-  // 3. Fill visible email
-  const emailInputs = await page.$$([
+  // 3. Fill visible email (prefer active modal/popup inputs first so we never hit a background/nav input)
+  const emailSelectors = [
     'input[data-automation-id*="email" i]',
     'input[data-automation-id*="user" i]',
     'input[type="email"]',
@@ -554,29 +552,57 @@ export async function workdayLogin(page, email, password) {
     'input[aria-label*="email" i]',
     'input[aria-label*="username" i]',
     'input[placeholder*="email" i]'
-  ].join(', '));
+  ].join(', ');
+  const modalEmailSelectors = [
+    '[role="dialog"]',
+    '.modal',
+    '[data-automation-id*="modal" i]',
+    '[data-automation-id*="dialog" i]'
+  ].map(m => emailSelectors.split(', ').map(s => `${m} ${s}`)).flat().join(', ');
+
+  const fillAuthInput = async (inp, value) => {
+    await humanAuthType(page, inp, value);
+  };
+
+  const emailInputs = [
+    ...(await page.$$(modalEmailSelectors).catch(() => [])),
+    ...(await page.$$(emailSelectors).catch(() => [])),
+  ];
   let emailFilled = false;
   for (const inp of emailInputs) {
     if (await inp.isVisible().catch(() => false)) {
-      await inp.fill(email);
-      await page.waitForTimeout(200);
+      if (await isInNavOrHeader(inp)) continue;
+      await fillAuthInput(inp, email);
+      await page.waitForTimeout(150);
       emailFilled = true;
       break;
     }
   }
 
-  // 4. Fill visible password
-  const passwordInputs = await page.$$([
+  // 4. Fill visible password (prefer active modal/popup inputs first)
+  const passwordSelectors = [
     'input[data-automation-id*="password" i]:not([data-automation-id*="verify" i])',
     'input[type="password"]',
     'input[name*="password" i]:not([name*="verify" i])',
     'input[id*="password" i]:not([id*="verify" i])'
-  ].join(', '));
+  ].join(', ');
+  const modalPasswordSelectors = [
+    '[role="dialog"]',
+    '.modal',
+    '[data-automation-id*="modal" i]',
+    '[data-automation-id*="dialog" i]'
+  ].map(m => passwordSelectors.split(', ').map(s => `${m} ${s}`)).flat().join(', ');
+
+  const passwordInputs = [
+    ...(await page.$$(modalPasswordSelectors).catch(() => [])),
+    ...(await page.$$(passwordSelectors).catch(() => [])),
+  ];
   let passwordFilled = false;
   for (const inp of passwordInputs) {
     if (await inp.isVisible().catch(() => false)) {
-      await inp.fill(password);
-      await page.waitForTimeout(200);
+      if (await isInNavOrHeader(inp)) continue;
+      await fillAuthInput(inp, password);
+      await page.waitForTimeout(150);
       passwordFilled = true;
       break;
     }
@@ -593,9 +619,10 @@ export async function workdayLogin(page, email, password) {
       'button:has-text("Sign In"):visible',
     ].join(', ')).catch(() => null);
 
-    if (advanceBtn && !await isInNavOrHeader(advanceBtn)) {
-      await advanceBtn.click({ force: true }).catch(() => advanceBtn.evaluate(el => el.click()));
+    if (advanceBtn && !await isInNavOrHeader(advanceBtn) && !await isForbiddenSocialSsoElement(advanceBtn)) {
+      await humanAuthClick(page, advanceBtn, { postDelayMin: 600, postDelayMax: 1100 });
     } else {
+      await humanAuthPause(page, 300, 600);
       await page.keyboard.press('Enter');
     }
 
@@ -604,6 +631,56 @@ export async function workdayLogin(page, email, password) {
 
     const newPasswordInputs = await page.$$('input[data-automation-id="password"], input[type="password"], input[name="password"]');
     for (const inp of newPasswordInputs) {
+      if (await inp.isVisible().catch(() => false)) {
+        await humanAuthType(page, inp, password);
+        passwordFilled = true;
+        break;
+      }
+    }
+  }
+
+  if (!emailFilled || !passwordFilled) {
+    const { isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    const wasBlank = await isPageBlankOrHydrating(page).catch(() => false);
+    if (wasBlank) {
+      console.log('    ⏳ [WorkdayLogin] Sign-in inputs not visible yet — page is still blank / hydrating. Waiting dynamically up to 30s...');
+      await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+    } else {
+      // Non-blank gateway (e.g. Create Account tab active): switch to Sign In tab/link once before re-scanning
+      const switchBtn = page.locator('button[data-automation-id="signInLink"], a[data-automation-id="signInLink"], button[data-automation-id="signInWithEmailButton"], button:has-text("Sign In"):not([data-automation-id="signInSubmitButton"])').first();
+      if (await switchBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await switchBtn.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(800).catch(() => {});
+      }
+    }
+    // Re-scan inputs after hydration or Sign In tab switch
+    const freshEmailInputs = await page.$$([
+      'input[data-automation-id*="email" i]',
+      'input[data-automation-id*="user" i]',
+      'input[type="email"]',
+      'input[name*="email" i]',
+      'input[name*="user" i]',
+      'input[id*="email" i]',
+      'input[id*="user" i]',
+      'input[aria-label*="email" i]',
+      'input[aria-label*="username" i]',
+      'input[placeholder*="email" i]'
+    ].join(', '));
+    for (const inp of freshEmailInputs) {
+      if (await inp.isVisible().catch(() => false)) {
+        await inp.fill(email);
+        await page.waitForTimeout(200);
+        emailFilled = true;
+        break;
+      }
+    }
+    const freshPwdInputs = await page.$$([
+      'input[data-automation-id*="password" i]:not([data-automation-id*="verify" i])',
+      'input[type="password"]',
+      'input[name*="password" i]:not([name*="verify" i])',
+      'input[id*="password" i]:not([id*="verify" i])'
+    ].join(', '));
+    for (const inp of freshPwdInputs) {
       if (await inp.isVisible().catch(() => false)) {
         await inp.fill(password);
         await page.waitForTimeout(200);
@@ -618,27 +695,92 @@ export async function workdayLogin(page, email, password) {
     return false;
   }
 
-  // 5. Click visible Sign In submit button with force: true (excluding nav header)
-  const signInButtons = await page.$$([
+  // Dismiss cookie notice if present
+  try {
+    const cookieBtn = await page.$('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Accept Cookies"), button:has-text("Accept all"), button:has-text("Accept"), button:has-text("Decline")');
+    if (cookieBtn && await cookieBtn.isVisible().catch(() => false)) {
+      await cookieBtn.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(300);
+    }
+  } catch {}
+
+  // 5. Click visible Sign In submit button (prefer inside active modal/popup first, excluding nav header)
+  const signInBtnSelectors = [
     'button[data-automation-id="signInSubmitButton"]',
     'button[type="submit"]',
-    'button:has-text("Sign In")'
-  ].join(', '));
+    'button:has-text("Sign In")',
+    'button:has-text("Sign in")',
+    'button:has-text("Log In")',
+    'button:has-text("Log in")',
+  ];
+  const modalSignInSelectors = [
+    '[role="dialog"]',
+    '.modal',
+    '[data-automation-id*="modal" i]',
+    '[data-automation-id*="dialog" i]'
+  ].flatMap(m => signInBtnSelectors.map(s => `${m} ${s}`));
+
+  const signInButtons = [
+    ...(await page.$$(modalSignInSelectors.join(', ')).catch(() => [])),
+    ...(await page.$$(signInBtnSelectors.join(', ')).catch(() => [])),
+  ];
+  let clickedSignIn = false;
   for (const btn of signInButtons) {
     if (await btn.isVisible().catch(() => false)) {
       if (await isInNavOrHeader(btn)) continue;
+      if (await isForbiddenSocialSsoElement(btn)) continue;
+      const text = (await btn.textContent().catch(() => '')).trim();
       const autoId = await btn.getAttribute('data-automation-id').catch(() => '');
       const type = await btn.getAttribute('type').catch(() => '');
-      if (autoId === 'signInSubmitButton' || type === 'submit') {
-        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+      if (autoId === 'signInSubmitButton' || type === 'submit' || /^(sign\s*in|log\s*in)(\s+with\s+e?mail)?$/i.test(text)) {
+        await humanAuthPause(page, 350, 750);
+        await humanAuthClick(page, btn, { postDelayMin: 900, postDelayMax: 1500 });
+        clickedSignIn = true;
         break;
       }
     }
   }
 
-  await page.waitForTimeout(4000);
-  try { await page.waitForLoadState('networkidle', { timeout: 20000 }); } catch {}
-  await page.waitForTimeout(2000);
+  if (!clickedSignIn) {
+    await humanAuthPause(page, 350, 700);
+    await page.keyboard.press('Enter');
+  }
+
+  // Dynamic post-login wait (up to 12s): exit as soon as wizard loads, modal closes, or explicit error appears
+  const loginWaitStart = Date.now();
+  let detectedReason = 'unknown';
+  while (Date.now() - loginWaitStart < 12000) {
+    await page.waitForTimeout(500);
+    if (await isWorkdayWizardVisible(page).catch(() => false)) {
+      console.log('   Workday login successful (wizard visible).');
+      return true;
+    }
+    if (await isWorkdayAlreadyApplied(page).catch(() => false)) {
+      console.log('   Workday login successful (already applied visible).');
+      return true;
+    }
+    if (!(await isStillOnSignInForm(page).catch(() => true))) {
+      break;
+    }
+    const quickReason = await detectLoginFailureReason(page).catch(() => 'unknown');
+    if (quickReason === 'needs-verification' || quickReason === 'locked' || quickReason === 'wrong-password-or-locked') {
+      detectedReason = quickReason;
+      break;
+    }
+  }
+  try { await page.waitForLoadState('networkidle', { timeout: 8000 }); } catch {}
+
+  if (detectedReason === 'unknown' && await isStillOnSignInForm(page)) {
+    // Retry pressing Enter on password field ONLY if no explicit failure reason was detected yet
+    const pwdInput = await page.$('input[data-automation-id="password"]:visible, input[type="password"]:visible');
+    if (pwdInput) {
+      await humanAuthPause(page, 400, 700);
+      await pwdInput.focus().catch(() => {});
+      await page.keyboard.press('Enter').catch(() => {});
+      await page.waitForTimeout(3000);
+      try { await page.waitForLoadState('networkidle', { timeout: 10000 }); } catch {}
+    }
+  }
 
   if (await isStillOnSignInForm(page)) {
     const reason = await detectLoginFailureReason(page);
@@ -676,6 +818,11 @@ export async function workdayLogin(page, email, password) {
     return false;
   }
 
+  if (await isWorkdayVerificationPage(page).catch(() => false)) {
+    console.log('    ⚠️  Workday transitioned to email verification screen.');
+    return 'needs-verification';
+  }
+
   console.log('   Workday login successful.');
   return true;
 }
@@ -683,70 +830,148 @@ export async function workdayLogin(page, email, password) {
 // ─── Create Workday account ─────────────────────────────────────────────────
 export async function workdayCreateAccount(page, email, givenPassword) {
   console.log('   Creating Workday account...');
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+  await humanAuthPause(page, 400, 800);
 
   // 1. If on two-button page, Social SSO, or Sign In tab, click "Create Account" button/link (not nav bar)
   await clickGatewayCreateAccount(page);
 
+  const verifyPwdSelectors = [
+    'input[data-automation-id="verifyPassword"]:visible',
+    'input[data-automation-id="confirmPassword"]:visible',
+    'input[name="verifyPassword"]:visible',
+    'input[name="confirmPassword"]:visible',
+    'input[placeholder*="verify" i]:visible',
+    'input[placeholder*="confirm" i]:visible',
+    'input[aria-label*="verify" i]:visible',
+  ].join(', ');
+
   // 2. Wait explicitly for create account form (verifyPassword input) to appear
   try {
-    await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible', { timeout: 8000 });
+    await page.waitForSelector(verifyPwdSelectors, { timeout: 8000 });
   } catch {}
 
-  const verifyVisible = await page.$('input[data-automation-id="verifyPassword"]:visible').catch(() => null);
+  const verifyVisible = await page.$(verifyPwdSelectors).catch(() => null);
   if (!verifyVisible) {
+    await humanAuthPause(page, 350, 700);
     await clickGatewayCreateAccount(page);
     try {
-      await page.waitForSelector('input[data-automation-id="verifyPassword"]:visible', { timeout: 5000 });
+      await page.waitForSelector(verifyPwdSelectors, { timeout: 5000 });
     } catch {}
   }
 
-  const emailInputs = await page.$$('input[data-automation-id="email"], input[type="email"], input[name="email"]');
+  const finalVerifyVisible = await page.$(verifyPwdSelectors).catch(() => null);
+  if (!finalVerifyVisible) {
+    const reason = await detectLoginFailureReason(page).catch(() => 'unknown');
+    // Only mark _accountAlreadyExists on explicit account lock; never infer it from a Sign In error banner when Create Account never opened
+    if (reason === 'locked') {
+      page._accountAlreadyExists = true;
+    }
+    console.log('   ℹ️  Create Account form not available on this screen — skipping registration submit.');
+    return null;
+  }
+
+  const fillCreateInput = async (inp, value) => {
+    await humanAuthType(page, inp, value);
+  };
+
+  const modalScope = '[role="dialog"], .modal, [data-automation-id*="modal" i], [data-automation-id*="dialog" i]';
+  const emailSel = 'input[data-automation-id="email"], input[type="email"], input[name="email"], input[aria-label*="email" i]';
+  const emailInputs = [
+    ...(await page.$$(modalScope.split(', ').map(m => emailSel.split(', ').map(s => `${m} ${s}`)).flat().join(', ')).catch(() => [])),
+    ...(await page.$$(emailSel).catch(() => [])),
+  ];
   for (const inp of emailInputs) {
     if (await inp.isVisible().catch(() => false)) {
-      await inp.fill(email);
+      if (await isInNavOrHeader(inp)) continue;
+      await fillCreateInput(inp, email);
+      await page.waitForTimeout(150);
       break;
     }
   }
 
-  const password = givenPassword || generatePassword();
-  const pwdInputs = await page.$$('input[data-automation-id="password"], input[type="password"]');
+  const password = givenPassword || process.env.WORKDAY_PASSWORD || 'Applywizz@2026789';
+  const pwdSel = 'input[data-automation-id="password"], input[type="password"]';
+  const pwdInputs = [
+    ...(await page.$$(modalScope.split(', ').map(m => pwdSel.split(', ').map(s => `${m} ${s}`)).flat().join(', ')).catch(() => [])),
+    ...(await page.$$(pwdSel).catch(() => [])),
+  ];
   for (const inp of pwdInputs) {
     if (await inp.isVisible().catch(() => false)) {
-      const autoId = await inp.getAttribute('data-automation-id').catch(() => '');
-      if (autoId === 'verifyPassword') continue;
-      await inp.fill(password);
+      if (await isInNavOrHeader(inp)) continue;
+      const autoId = (await inp.getAttribute('data-automation-id').catch(() => '') || '').toLowerCase();
+      if (autoId.includes('verify') || autoId.includes('confirm')) continue;
+      await fillCreateInput(inp, password);
+      await page.waitForTimeout(150);
       break;
     }
   }
 
-  const verifyPwdInput = await page.$('input[data-automation-id="verifyPassword"]');
+  const verifyPwdInput = await page.$('input[data-automation-id="verifyPassword"]:visible, input[data-automation-id="confirmPassword"]:visible, input[name="verifyPassword"]:visible, input[name="confirmPassword"]:visible, input[placeholder*="verify" i]:visible, input[placeholder*="confirm" i]:visible, input[aria-label*="verify" i]:visible');
   if (verifyPwdInput && await verifyPwdInput.isVisible().catch(() => false)) {
-    await verifyPwdInput.fill(password);
+    await fillCreateInput(verifyPwdInput, password);
+    await page.waitForTimeout(150);
   }
 
-  const termsCheckbox = await page.$('input[type="checkbox"][data-automation-id*="createAccountCheckbox"], input[type="checkbox"][data-automation-id*="agree"], input[type="checkbox"][name*="agree"], label:has-text("agree") input[type="checkbox"]');
-  if (termsCheckbox) {
-    const isChecked = await termsCheckbox.isChecked().catch(() => false);
-    if (!isChecked) await termsCheckbox.click({ force: true }).catch(() => termsCheckbox.evaluate(el => el.click()));
+  // Check all consent/terms checkboxes on Create Account form so submit button is enabled
+  const allCheckboxes = (await page.$$('input[type="checkbox"]')) || [];
+  for (const cb of allCheckboxes) {
+    try {
+      if (await cb.isVisible().catch(() => false)) {
+        const isChecked = await cb.isChecked().catch(() => false);
+        if (!isChecked) {
+          await humanAuthClick(page, cb, { postDelayMin: 250, postDelayMax: 450 });
+        }
+      }
+    } catch {}
   }
 
-  const submitBtns = await page.$$([
+  const submitBtns = (await page.$$([
     'button[data-automation-id="createAccountSubmitButton"]',
+    '[data-automation-id="createAccountSubmitButton"]',
     'button:has-text("Create Account")',
     'button[type="submit"]'
-  ].join(', '));
+  ].join(', '))) || [];
 
   let submitted = false;
   for (const btn of submitBtns) {
     if (await btn.isVisible().catch(() => false)) {
       if (await isInNavOrHeader(btn)) continue;
+      if (await isForbiddenSocialSsoElement(btn)) continue;
       const registrationTime = Date.now();
       page._lastRegistrationTime = registrationTime - 30000;
-      await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+      await humanAuthPause(page, 400, 800);
+      await humanAuthClick(page, btn, { postDelayMin: 1000, postDelayMax: 1600 });
       submitted = true;
-      await page.waitForTimeout(4000);
+      await page.waitForTimeout(3000);
       try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
       break;
+    }
+  }
+
+  if (!submitted) {
+    const { isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
+    if (await isPageBlankOrHydrating(page).catch(() => false)) {
+      console.log('   ⏳ [WorkdayCreateAccount] Create Account form still hydrating. Waiting dynamically up to 25s...');
+      await waitForWorkdayFormRender(page, { timeoutMs: 25000 }).catch(() => {});
+      const retrySubmitBtns = (await page.$$([
+        'button[data-automation-id="createAccountSubmitButton"]',
+        '[data-automation-id="createAccountSubmitButton"]',
+        'button:has-text("Create Account")',
+        'button[type="submit"]'
+      ].join(', '))) || [];
+      for (const btn of retrySubmitBtns) {
+        if (await btn.isVisible().catch(() => false)) {
+          if (await isInNavOrHeader(btn)) continue;
+          if (await isForbiddenSocialSsoElement(btn)) continue;
+          page._lastRegistrationTime = Date.now() - 30000;
+          await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+          submitted = true;
+          await page.waitForTimeout(4000);
+          try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+          break;
+        }
+      }
     }
   }
 
@@ -755,16 +980,26 @@ export async function workdayCreateAccount(page, email, givenPassword) {
     return null;
   }
 
-  // Check if an error banner or message explicitly states the account already exists
+  // Check if an error banner or message explicitly states the account already exists or is locked
   const alreadyExists = await page.evaluate(() => {
-    const errorEl = document.querySelector('.error-message, [data-automation-id*="error" i], [role="alert"]');
-    if (!errorEl) return false;
-    const text = (errorEl.textContent || '').toLowerCase();
+    const errorText = Array.from(
+      document.querySelectorAll('.error-message, [data-automation-id*="error" i], [role="alert"], [aria-live="assertive"], [aria-live="polite"]')
+    )
+      .map((el) => el.textContent || '')
+      .join(' ')
+      .toLowerCase();
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    const combined = `${errorText} ${bodyText}`;
     return (
-      text.includes('already exists') ||
-      text.includes('already registered') ||
-      text.includes('an account with this email') ||
-      text.includes('user already exists')
+      combined.includes('already exists') ||
+      combined.includes('already registered') ||
+      combined.includes('already in use') ||
+      combined.includes('already associated') ||
+      combined.includes('an account with this email') ||
+      combined.includes('user already exists') ||
+      combined.includes('account has been locked') ||
+      combined.includes('account is locked') ||
+      combined.includes('temporarily locked')
     );
   }).catch(() => false);
 
@@ -805,16 +1040,36 @@ export async function isWorkdaySignInPage(page) {
   const pwdInput = await page.$('input[type="password"]:visible, input[data-automation-id="password"]:visible, input[name="password"]:visible').catch(() => null);
   const emailInput = await page.$('input[data-automation-id="email"]:visible, input[data-automation-id="userName"]:visible, input[type="email"]:visible').catch(() => null);
   const signInSubmitBtn = await page.$('button[data-automation-id="signInSubmitButton"]:visible').catch(() => null);
-  const ssoBtn = await page.$('button[data-automation-id="SignInWithEmailButton"]:visible, button:has-text("Sign in with email"):visible').catch(() => null);
+  const ssoBtn = await page.$([
+    'button[data-automation-id="SignUpWithEmailButton"]:visible',
+    'button[data-automation-id="SignInWithEmailButton"]:visible',
+    'button:has-text("Sign up with email"):visible',
+    'button:has-text("Sign up with mail"):visible',
+    'button:has-text("Sign in with email"):visible',
+    'button:has-text("Sign in with mail"):visible',
+  ].join(', ')).catch(() => null);
 
   return !!((pwdInput && emailInput) || (pwdInput && signInSubmitBtn) || ssoBtn);
 }
 
 // ─── Full Workday flow ──────────────────────────────────────────────────────
 export async function handleWorkday(page, { email, password, mode = 'signin', profile = null } = {}) {
+  console.log(`   🔒 [STRICT AUTH] Target candidate email: "${email || 'NONE'}" (mode: ${mode})`);
+  if (!email || !String(email).trim()) {
+    console.error('   ❌ [STRICT AUTH GUARD] handleWorkday called with NO EMAIL. Aborting auth to protect candidate accounts.');
+    return false;
+  }
+
+  await dismissAuthPopupIfInPageExists(page).catch(() => false);
+
   if (await isWorkdayWizardVisible(page)) {
     console.log('   Already on Workday application form wizard — skipping discovery.');
     return true;
+  }
+
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
   }
 
   if (!await isWorkdayLogin(page)) {
@@ -824,6 +1079,11 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
     }
   }
 
+  if (await isWorkdayAlreadyApplied(page)) {
+    console.log('   ℹ️ Candidate has ALREADY APPLIED to this job.');
+    return 'already_applied';
+  }
+
   if (await isWorkdayWizardVisible(page)) {
     console.log('   Already authenticated on Workday application form.');
     return true;
@@ -831,16 +1091,59 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
 
   if (!await isWorkdayLogin(page)) {
     await handleAdaptiveGateway(page, mode);
+    if (await isWorkdayAlreadyApplied(page)) {
+      console.log('   ℹ️ Candidate has ALREADY APPLIED to this job.');
+      return 'already_applied';
+    }
     if (await isWorkdayWizardVisible(page)) {
       console.log('   Already authenticated on Workday application form.');
       return true;
     }
     if (!await isWorkdayLogin(page)) {
-      console.log('   ⚠️  Neither Workday login nor application wizard detected after gateway scan.');
-      return false;
+      try {
+        const { waitForWorkdayFormRender, isPageBlankOrHydrating } = await import('./stateDetector.mjs');
+        if (await isPageBlankOrHydrating(page).catch(() => false)) {
+          console.log('   ⏳ [handleWorkday] Page shell mounted but content blank / hydrating. Waiting dynamically up to 30s...');
+          await waitForWorkdayFormRender(page, { timeoutMs: 30000 });
+        }
+      } catch {}
+      if (!await isWorkdayLogin(page)) {
+        // Recovery pass: re-try wizard entry / Continue Application / single reload before ever declaring auth failure
+        const retryEntry = await ensureWorkdayApplicationWizard(page, { mode, profile }).catch(() => ({ entered: false }));
+        if (retryEntry?.entered || await isWorkdayWizardVisible(page)) {
+          console.log(`   ✅ Recovered application wizard via ${retryEntry?.method || 'wizard_check'}.`);
+          return true;
+        }
+        if (await isWorkdayAlreadyApplied(page)) {
+          return 'already_applied';
+        }
+        if (!await isWorkdayLogin(page)) {
+          console.log('   🔄 [handleWorkday] Gateway state unclear — reloading once to hydrate auth/wizard...');
+          await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+          await page.waitForTimeout(3000).catch(() => {});
+          if (await isWorkdayWizardVisible(page)) return true;
+          if (await isWorkdayAlreadyApplied(page)) return 'already_applied';
+          await handleAdaptiveGateway(page, mode).catch(() => {});
+        }
+        if (!await isWorkdayLogin(page)) {
+          console.log('   ⚠️  Neither Workday login nor application wizard detected after gateway recovery.');
+          return false;
+        }
+      }
     }
   }
 
+  return await authenticateWorkdayForm(page, { email, password, mode, profile });
+}
+
+/**
+ * Shared Workday Sign-In / Create-Account / Email-Verification / Forgot-Password flow.
+ * Used by both pre-login (`handleWorkday`) and attached post-submit auth (`postSubmitAuth.mjs`).
+ */
+export async function authenticateWorkdayForm(page, { email, password, mode = 'signin', profile = null } = {}) {
+  if (!email || !String(email).trim()) {
+    return false;
+  }
   console.log(`   Workday auth mode: "${mode}"`);
 
   // Mode: "signin" — try login first; on wrong-password / no-account, create account then sign in
@@ -848,33 +1151,45 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
   //        if account already existed (_accountAlreadyExists) → Forgot Password → continue
   //        if fresh account created → verify + login normally
   if (mode === 'signin') {
-    if (email && password) {
+    const effectivePassword = password || process.env.WORKDAY_PASSWORD || 'Applywizz@2026789';
+    if (email && effectivePassword) {
       console.log(`   Logging in to Workday as ${email}...`);
-      const loginResult = await workdayLogin(page, email, password);
+      const loginResult = await workdayLogin(page, email, effectivePassword);
 
       if (loginResult === true) {
         return finishSuccessfulLogin(page, mode, profile);
       }
 
-      if (loginResult === 'needs-verification') {
+      if (await isWorkdayAlreadyApplied(page)) {
+        console.log('   ℹ️ Candidate has ALREADY APPLIED to this job post-login attempt.');
+        return 'already_applied';
+      }
+
+      const company = extractWorkdayCompanyName(page.url());
+
+      // Case 1: Workday reports email verification needed
+      if (loginResult === 'needs-verification' || await isWorkdayVerificationPage(page)) {
         if (await isWorkdayWizardVisible(page)) {
           console.log('   ✅ Already on application form wizard — skipping verification.');
           return finishSuccessfulLogin(page, mode, profile);
         }
         console.log('   📩 Workday reports account requires email verification. Resolving via Zoho Mail Reader...');
-        const company = extractWorkdayCompanyName(page.url());
         const verified = await resolveWorkdayVerification(page, {
           email,
-          password,
+          password: effectivePassword,
           company,
-          startTime: Date.now() - 300000,
+          startTime: page._lastLoginAttemptTime || (Date.now() - 45000),
+          timeoutMs: 50000,
+          applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+          jobUrl: page.url(),
+          distributionId: profile?._distributionId || '',
         }).catch((err) => {
           console.warn(`   ⚠️  [WorkdayBot] Verification failed: ${err.message}`);
           return null;
         });
 
-        if (verified?.reason === 'mailbox_not_connected') {
-          return 'mailbox_not_connected';
+        if (verified?.reason === 'mailbox_not_connected' || verified?.reason === 'zoho mail not connected' || verified?.isZohoNotConnected) {
+          return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
         }
 
         if (verified?.type === 'direct_wizard' || verified?.onWizard || await isWorkdayWizardVisible(page)) {
@@ -885,23 +1200,85 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
         if (verified?.success) {
           console.log('   ✅ Email verification resolved! Logging in...');
           await handleAdaptiveGateway(page, 'signin');
-          const relogin = await workdayLogin(page, email, password);
-          if (relogin === true) {
+          const relogin = await workdayLogin(page, email, effectivePassword);
+          if (relogin === true || await isWorkdayWizardVisible(page)) {
             return finishSuccessfulLogin(page, mode, profile);
           }
         }
+
+        // Failover: if verification link was not received or failed, trigger Forgot Password recovery
+        console.log('   🔑 Verification email not received or timed out — failing over to Forgot Password recovery via Zoho Mail...');
+        const forgotResult = await executeWorkdayForgotPassword(page, {
+          email,
+          password: effectivePassword,
+          company,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+          applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+          jobUrl: page.url(),
+          distributionId: profile?._distributionId || '',
+        });
+
+        if (forgotResult?.reason === 'mailbox_not_connected' || forgotResult?.reason === 'zoho mail not connected' || forgotResult?.isZohoNotConnected) {
+          return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+        }
+
+        if (forgotResult?.success) {
+          if (forgotResult.onWizard || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+          await handleAdaptiveGateway(page, 'signin');
+          const postForgotLogin = await workdayLogin(page, email, effectivePassword);
+          if (postForgotLogin === true || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+        }
+
+        // STRICT RESUMPTION GUARD: If password reset was requested and is waiting for Zoho delivery, return immediately!
+        if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
+          return forgotResult;
+        }
       }
 
-      // For ALL other failures (wrong-password, locked, needs-signup, unknown):
-      // Step 1 — Attempt Create Account on this tenant first.
-      //   • If account did NOT exist yet → fresh account is created → verify + login (handled inside fallback)
-      //   • If account ALREADY existed on this tenant → page._accountAlreadyExists is set →
-      //     fallbackCreateAccountAndLogin will detect this and run Forgot Password automatically.
-      // This guarantees we never run Forgot Password on a tenant where the account doesn't exist yet.
-      console.log(`   ℹ️  Login failed (result="${loginResult}") — running Create Account first to ensure account exists on this tenant, then will use Forgot Password if needed...`);
+      // Case 2: Account explicitly locked — skip Create Account and go directly to Forgot Password recovery
+      if (loginResult === 'locked') {
+        console.log('   🔐 Account is locked on this tenant — triggering Forgot Password recovery via Zoho Mail...');
+        const forgotResult = await executeWorkdayForgotPassword(page, {
+          email,
+          password: effectivePassword,
+          company,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
+          applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+          jobUrl: page.url(),
+          distributionId: profile?._distributionId || '',
+        }).catch(() => null);
+
+        if (forgotResult?.reason === 'mailbox_not_connected' || forgotResult?.reason === 'zoho mail not connected' || forgotResult?.isZohoNotConnected) {
+          return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+        }
+
+        if (forgotResult?.success) {
+          if (forgotResult.onWizard || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+          await handleAdaptiveGateway(page, 'signin');
+          const postForgotLogin = await workdayLogin(page, email, effectivePassword);
+          if (postForgotLogin === true || await isWorkdayWizardVisible(page)) {
+            return finishSuccessfulLogin(page, mode, profile);
+          }
+        }
+
+        if (forgotResult?.passwordResetPending || forgotResult?.status === 'ready_for_review' || forgotResult?.reason === 'password_reset_pending') {
+          return forgotResult;
+        }
+      }
+
+      // Login did not succeed (Workday returns "Invalid user name or password" for both non-existent accounts and wrong passwords).
+      // Attempt Create Account FIRST: If account is new on this tenant (most common), it registers cleanly.
+      // If account already exists, Workday explicitly notifies us, and fallbackCreateAccountAndLogin automatically triggers Forgot Password!
+      console.log(`   ℹ️  Login failed (result="${loginResult}") — attempting Create Account fallback for this Workday tenant...`);
       return fallbackCreateAccountAndLogin(page, {
         email,
-        password,
+        password: effectivePassword,
         mode,
         profile,
       });
@@ -927,36 +1304,47 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
         }
 
         const isVerif = await isWorkdayVerificationPage(page);
-        console.log(`   ${isVerif ? '📩 Workday account created, tenant requires email verification.' : '⏳ Newly registered Workday account — polling Zoho Mail Reader for verification link/OTP...'}`);
-        const company = extractWorkdayCompanyName(page.url());
-        const verified = await resolveWorkdayVerification(page, {
-          email,
-          company,
-          startTime: page._lastRegistrationTime || (Date.now() - 30000),
-          timeoutMs: isVerif ? 60000 : 35000,
-        }).catch((err) => {
-          console.warn(`   ⚠️  [WorkdayBot] Verification poll note: ${err.message}`);
-          return null;
-        });
+        if (isVerif) {
+          console.log('   📩 Workday account created, tenant requires email verification.');
+          const company = extractWorkdayCompanyName(page.url());
+          const verified = await resolveWorkdayVerification(page, {
+            email,
+            company,
+            startTime: page._lastRegistrationTime || (Date.now() - 30000),
+            timeoutMs: 60000,
+            applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+            jobUrl: page.url(),
+            distributionId: profile?._distributionId || '',
+          }).catch((err) => {
+            console.warn(`   ⚠️  [WorkdayBot] Verification poll note: ${err.message}`);
+            return null;
+          });
 
-        if (verified?.success) {
-          console.log('   ✅ Email verification resolved! Proceeding to application / login...');
-          await page.waitForTimeout(3000);
-          try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
-
-          if (await isWorkdayWizardVisible(page)) {
-            console.log('   ✅ Already on application form wizard after verification.');
-            return true;
+          if (verified?.reason === 'mailbox_not_connected' || verified?.reason === 'zoho mail not connected' || verified?.isZohoNotConnected) {
+            return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
 
-          await handleAdaptiveGateway(page, 'signin');
-          const loggedIn = await workdayLogin(page, email, newPassword);
-          if (loggedIn === true) {
-            return finishSuccessfulLogin(page, mode);
+          if (verified?.success) {
+            console.log('   ✅ Email verification resolved! Proceeding to application / login...');
+            await page.waitForTimeout(3000);
+            try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+
+            if (await isWorkdayWizardVisible(page)) {
+              console.log('   ✅ Already on application form wizard after verification.');
+              return true;
+            }
+
+            await handleAdaptiveGateway(page, 'signin');
+            const loggedIn = await workdayLogin(page, email, newPassword);
+            if (loggedIn === true) {
+              return finishSuccessfulLogin(page, mode, profile);
+            }
+            if (await isWorkdayWizardVisible(page)) {
+              return true;
+            }
           }
-          if (await isWorkdayWizardVisible(page)) {
-            return true;
-          }
+        } else {
+          console.log('   ℹ️ No email verification required by Workday after account creation. Proceeding directly with application.');
         }
 
         console.log('   Workday redirected to Sign In / Gateway — logging in with new credentials...');
@@ -978,10 +1366,13 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
             company,
             startTime: page._lastRegistrationTime || (Date.now() - 60000),
             timeoutMs: 60000,
+            applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+            jobUrl: page.url(),
+            distributionId: profile?._distributionId || '',
           }).catch(() => null);
 
-          if (retryVerified?.reason === 'mailbox_not_connected') {
-            return 'mailbox_not_connected';
+          if (retryVerified?.reason === 'mailbox_not_connected' || retryVerified?.reason === 'zoho mail not connected' || retryVerified?.isZohoNotConnected) {
+            return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
 
           if (retryVerified?.type === 'direct_wizard' || retryVerified?.onWizard || await isWorkdayWizardVisible(page)) {
@@ -1010,8 +1401,8 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
             timeoutMs: 75000,
           });
 
-          if (forgotSuccess?.reason === 'mailbox_not_connected') {
-            return 'mailbox_not_connected';
+          if (forgotSuccess?.reason === 'mailbox_not_connected' || forgotSuccess?.reason === 'zoho mail not connected' || forgotSuccess?.isZohoNotConnected) {
+            return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
 
           if (forgotSuccess?.success) {
@@ -1035,6 +1426,11 @@ export async function handleWorkday(page, { email, password, mode = 'signin', pr
 
         if (await isWorkdayWizardVisible(page)) {
           return true;
+        }
+
+        if (await isWorkdayAlreadyApplied(page)) {
+          console.log('   ℹ️ Candidate has ALREADY APPLIED to this job.');
+          return 'already_applied';
         }
 
         console.log('   ❌ Unable to enter application form after account creation.');

@@ -59,13 +59,14 @@ export default function DevDashboard() {
       } else if (selectedEndpoint === 'client_details') {
         url = `https://www.apply-wizz.me/api/get-client-details?applywizz_id=${encodeURIComponent(apiParam || 'AWL-34133')}`;
       } else if (selectedEndpoint === 'supabase_schema') {
-        url = 'https://rltnrnqqmufeeqaodsif.supabase.co/rest/v1/job_form_schemas?select=*&limit=3';
+        url = 'https://yuppxmwrztbirsnzgfjh.supabase.co/rest/v1/job_form_schemas?select=*&limit=3';
       }
 
-      const headers = selectedEndpoint === 'supabase_schema'
+      const anonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
+      const headers = selectedEndpoint === 'supabase_schema' && anonKey
         ? {
-            apikey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJsdG5ybnFxbXVmZWVxYW9kc2lmIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4ODMyOTU1NSwiZXhwIjoyMTAzOTA1NTU1fQ.eNtTpBT0xWtZzySiR_9OnHZVRxSmHgEZJL_pzvyfGwg',
-            Authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJsdG5ybnFxbXVmZWVxYW9kc2lmIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4ODMyOTU1NSwiZXhwIjoyMTAzOTA1NTU1fQ.eNtTpBT0xWtZzySiR_9OnHZVRxSmHgEZJL_pzvyfGwg',
+            apikey: anonKey,
+            Authorization: `Bearer ${anonKey}`,
           }
         : {};
 

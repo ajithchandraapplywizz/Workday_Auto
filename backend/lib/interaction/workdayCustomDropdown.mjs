@@ -88,6 +88,20 @@ export function matchDemographicOption(answer, options = []) {
   const exactStripped = cleaned.find((o) => stripLeadingYesNoPhrase(o) === stripped);
   if (exactStripped) return exactStripped;
 
+  // Gender matching: "Male" ↔ "Male", "Female" ↔ "Female"
+  if (/^(male|female|non-binary|decline)\b/i.test(wanted)) {
+    const isFemale = /^female/i.test(wanted);
+    const isMale = /^male/i.test(wanted) && !isFemale;
+    if (isMale) {
+      const maleHit = cleaned.find((o) => /^male\b/i.test(normalizeDemoText(o)) && !/female/i.test(normalizeDemoText(o)));
+      if (maleHit) return maleHit;
+    }
+    if (isFemale) {
+      const femaleHit = cleaned.find((o) => /^female\b/i.test(normalizeDemoText(o)));
+      if (femaleHit) return femaleHit;
+    }
+  }
+
   const wantVet = veteranStatusKind(wanted);
   if (wantVet) {
     const same = cleaned.filter((o) => veteranStatusKind(o) === wantVet);
@@ -111,6 +125,31 @@ export function matchDemographicOption(answer, options = []) {
     if (hits.length === 1) return hits[0];
   }
 
+  // Visa type matching: H-1B <-> H1B, OPT <-> F-1 Foreign Student with OPT, etc.
+  if (/h-?1b|opt|cpt|stem/i.test(wanted)) {
+    const wantNorm = wanted.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (wantNorm.includes('stem') || wantNorm.includes('stemopt') || wantNorm.includes('optstem')) {
+      const stemHit = cleaned.find((o) => /stem/i.test(o));
+      if (stemHit) return stemHit;
+    }
+    if (wantNorm.includes('opt')) {
+      const optHit = cleaned.find((o) => /opt\b/i.test(o) && !/stem/i.test(o)) || cleaned.find((o) => /opt/i.test(o));
+      if (optHit) return optHit;
+    }
+    if (wantNorm.includes('cpt')) {
+      const cptHit = cleaned.find((o) => /cpt/i.test(o));
+      if (cptHit) return cptHit;
+    }
+    if (wantNorm.includes('h1b1')) {
+      const h1b1Hit = cleaned.find((o) => /h1b1/i.test(o.replace(/[^a-zA-Z0-9]/g, '')));
+      if (h1b1Hit) return h1b1Hit;
+    }
+    if (wantNorm.includes('h1b')) {
+      const h1bHit = cleaned.find((o) => /^h-?1b\b/i.test(o) || /h1b/i.test(o.replace(/[^a-zA-Z0-9]/g, '')));
+      if (h1bHit) return h1bHit;
+    }
+  }
+
   const uniquePrefix = cleaned.filter((o) => {
     const n = normalizeDemoText(o);
     return n === wanted || n === stripped
@@ -119,6 +158,30 @@ export function matchDemographicOption(answer, options = []) {
       || n.startsWith(`${wanted},`) || n.startsWith(`${stripped},`);
   });
   if (uniquePrefix.length === 1) return uniquePrefix[0];
+
+  // Aggressive single-token / root-word match (e.g. "Asian" ↔ "Asian (Not Hispanic or Latino)")
+  const significantTokens = (wanted || '')
+    .split(/[\s,()/-]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.length >= 3 && !['not', 'and', 'the', 'for', 'are', 'you'].includes(t));
+
+  for (const tok of significantTokens) {
+    const tokenHits = cleaned.filter((o) => {
+      const n = normalizeDemoText(o);
+      const optTokens = n.split(/[\s,()/-]+/).map((x) => x.trim().toLowerCase());
+      return optTokens.includes(tok) || n.startsWith(tok);
+    });
+    if (tokenHits.length === 1) return tokenHits[0];
+  }
+
+  // Reverse match: if an option itself is a single root word present in wanted
+  for (const opt of cleaned) {
+    const n = normalizeDemoText(opt);
+    if (n.length >= 3 && wanted.includes(n)) {
+      return opt;
+    }
+  }
+
   return null;
 }
 
@@ -180,6 +243,19 @@ export async function markDropdownByLabel(page, targetArg = '') {
       return widget.closest('[data-automation-id="selectOne"]')
         && widget.getAttribute('data-automation-id') === 'selectWidget';
     }
+    function isCountryPhoneCodeWidget(widget) {
+      const bits = [
+        widget.getAttribute('aria-label') || '',
+        widget.getAttribute('data-automation-id') || '',
+        widget.getAttribute('id') || '',
+        widget.getAttribute('name') || '',
+        widget.textContent || '',
+      ].join(' ').toLowerCase();
+      if (bits.includes('countryphonecode') || bits.includes('country-phone-code') || (bits.includes('country') && bits.includes('code'))) return true;
+      const parent = widget.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || widget.parentElement;
+      const pText = (parent?.textContent || '').toLowerCase();
+      return /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(pText);
+    }
     function readValue(widget) {
       const selected = widget.querySelector('[data-automation-id="selectedItem"], [data-automation-id="promptSelectedItem"]');
       if (selected?.textContent?.trim()) {
@@ -224,7 +300,7 @@ export async function markDropdownByLabel(page, targetArg = '') {
     // Direct match: find container by label text first (only if container has a single widget)
     const containers = Array.from(document.querySelectorAll('[data-automation-id*="formField"], [data-automation-id*="question"], [data-automation-id*="secondaryQuestionnaire"], [data-wd-q-id], fieldset, [role="group"]'));
     for (const c of containers) {
-      const widgetsInC = Array.from(c.querySelectorAll('[data-automation-id="selectOne"], [data-automation-id="selectWidget"], [data-automation-id="select-one"], button[aria-haspopup="listbox"], button[aria-haspopup], [role="combobox"]')).filter((w) => !isNestedSelectWidget(w));
+      const widgetsInC = Array.from(c.querySelectorAll('[data-automation-id="selectOne"], [data-automation-id="selectWidget"], [data-automation-id="select-one"], button[aria-haspopup="listbox"], button[aria-haspopup], [role="combobox"]')).filter((w) => !isNestedSelectWidget(w) && !isCountryPhoneCodeWidget(w));
       if (widgetsInC.length === 1) {
         const cText = norm(c.textContent);
         if (wantNorm && (cText.includes(wantNorm.slice(0, 40)) || wantNorm.includes(cText.slice(0, 40)))) {
@@ -237,7 +313,7 @@ export async function markDropdownByLabel(page, targetArg = '') {
 
     const widgets = Array.from(document.querySelectorAll(
       '[data-automation-id="selectOne"], [data-automation-id="selectWidget"], [data-automation-id="select-one"], [data-automation-id="multiSelectContainer"], button[aria-haspopup="listbox"], [role="combobox"]',
-    )).filter((w) => !isNestedSelectWidget(w));
+    )).filter((w) => !isNestedSelectWidget(w) && !isCountryPhoneCodeWidget(w));
 
     const questions = [];
     const labelEls = Array.from(document.querySelectorAll(
@@ -489,6 +565,11 @@ export async function fillWorkdayCustomDropdown(page, field, answer) {
   const widgetKind = inferWidgetKind(field._raw || field);
   const wanted = String(answer || '').trim();
   const label = String(field.label || field._raw?.label || '').replace(/\*+/g, '').trim();
+  if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(label)
+    || /countryphonecode|country-phone-code/i.test(field.automationId || field.id || '')) {
+    console.log(`    ⏭️ [No-Touch Country Code Policy] fillWorkdayCustomDropdown skipping "${label}" — auto-populated by Country.`);
+    return { success: true, verifiedValue: wanted, options: [], widgetKind: 'skipped' };
+  }
   const targetObj = { label, questionId: field.questionId || field._raw?.wdQId || '' };
   if (!wanted) {
     return { success: false, verifiedValue: '', options: [], reason: 'missing_answer', widgetKind };
@@ -517,7 +598,24 @@ export async function fillWorkdayCustomDropdown(page, field, answer) {
       await page.waitForTimeout(150);
       lastOptions = await collectOpenOptions(page);
     }
-    const pick = matchDemographicOption(wanted, lastOptions);
+    let pick = matchDemographicOption(wanted, lastOptions);
+    if (!pick && lastOptions.length > 0) {
+      try {
+        const { resolveAnswerFromLiveOptions } = await import('../workdayQuestionFill.mjs');
+        pick = resolveAnswerFromLiveOptions({
+          liveOptions: lastOptions,
+          labelText: label,
+          profile: field._profile || field.profile || {},
+          preferredAnswer: wanted,
+        });
+      } catch (err) {
+        // Gracefully ignore dynamic option resolution error and fall back to standard option selection
+        if (process.env.DEBUG_DROPDOWNS) console.warn('[WorkdayCustomDropdown] Option match note:', err?.message);
+      }
+    }
+    if (!pick && lastOptions.length > 0 && (field.required || /\*/.test(label) || /please\s*select/i.test(label))) {
+      pick = lastOptions[0];
+    }
     if (!pick) {
       await page.keyboard.press('Escape').catch(() => {});
       return {

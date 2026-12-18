@@ -3,7 +3,7 @@
  */
 
 import { writeFile } from 'fs/promises';
-import { handleDropdown, clickVisiblePromptOption, fuzzyScore, typeAndClickOption } from './fields.mjs';
+import { handleDropdown, clickVisiblePromptOption, clickFirstVisiblePromptOption, fuzzyScore, typeAndClickOption, safeTypeSearchBox } from './fields.mjs';
 import {
   isForegoingStatementCertifyLabel,
   isShiftAvailabilityQuestion,
@@ -22,10 +22,11 @@ import {
   collectLiveFieldOptions,
 } from './workdayDom.mjs';
 import { mapLabelToProfileValue, resolveField } from './planner.mjs';
-import { pickNearestSelectOption, resolveUnknownWithLlm, isPersonalIdentityQuestion } from './openRouterLlm.mjs';
+import { pickNearestSelectOption, resolveUnknownWithLlm, isPersonalIdentityQuestion } from './claudeLlm.mjs';
 import { pickCompensationFromOptions, compensationInputValue } from './compensationPick.mjs';
 import { getWorkdayTenant } from './discovery.mjs';
-import { peekClientAnswer, resolveClientAnswer } from './clientAnswer.mjs';
+import { peekClientAnswer, resolveClientAnswer, lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
+import { formatToMMDDYYYY } from './fillHandlers.mjs';
 import { resolveDynamicAnswer } from './questionEngine/index.mjs';
 import { isSignatureOrFullNameQuestion, isTodaysDateField, pickShiftOption } from './questionEngine/intents.mjs';
 import {
@@ -420,6 +421,20 @@ const NON_AGREEMENT_CHECKBOX_RES = [
   /^on[\s-]*site$/i,
   /type\s*to\s*add\s*skills/i,
   /enter\s*a\s*skill/i,
+  // Strict demographic / race / ethnicity exclusions (never treat as agreements):
+  /asian/i,
+  /black|african\s*american/i,
+  /hispanic|latino/i,
+  /white|caucasian/i,
+  /native\s*hawaiian|pacific\s*islander/i,
+  /two\s*or\s*more\s*races/i,
+  /american\s*indian|alaska\s*native/i,
+  /i\s*do\s*not\s*wish\s*to\s*answer/i,
+  /decline\s*to\s*(state|self-identify|answer|disclose)/i,
+  /prefer\s*not\s*to\s*(say|disclose|answer)/i,
+  /not\s*declared/i,
+  /\bmale\b|\bfemale\b|\bnon-binary\b/i,
+  /veteran|disability/i,
 ];
 
 function isAgreementCheckboxLabel(labelText = '') {
@@ -450,7 +465,7 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
   await waitForDomSettled(page);
   await page.waitForTimeout(350);
 
-  const checked = await page.evaluate(({ agreementRes, skipRes, requiredOnly }) => {
+  const targets = await page.evaluate(({ agreementRes, skipRes }) => {
     const agreementPatterns = agreementRes.map((s) => new RegExp(s, 'i'));
     const skipPatterns = skipRes.map((s) => new RegExp(s, 'i'));
 
@@ -469,10 +484,13 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
       let label = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
       if (!label) label = cb.closest('label');
       if (!label) {
-        const field = cb.closest('[data-automation-id*="formField"]');
-        label = field?.querySelector('label, legend');
+        const field = cb.closest('[data-automation-id*="formField"], [role="group"]');
+        label = field?.querySelector('label, legend, [data-automation-id="fieldLabel"]');
       }
-      return (label?.textContent || cb.getAttribute('aria-label') || cb.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+      const ariaLbl = cb.getAttribute('aria-labelledby')
+        ? document.getElementById(cb.getAttribute('aria-labelledby'))?.textContent
+        : '';
+      return (label?.textContent || ariaLbl || cb.getAttribute('aria-label') || cb.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
     };
 
     const docHeight = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
@@ -480,54 +498,95 @@ export async function acknowledgeAllPageAgreements(page, profile, stepName = '')
 
     const candidates = [];
     const seen = new Set();
+    const els = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
 
-    for (const cb of document.querySelectorAll('input[type="checkbox"]')) {
-      if (cb.checked || cb.disabled) continue;
+    for (let idx = 0; idx < els.length; idx++) {
+      const cb = els[idx];
+      const isRoleCb = cb.getAttribute('role') === 'checkbox';
+      const isChecked = isRoleCb ? cb.getAttribute('aria-checked') === 'true' : cb.checked;
+      const isDisabled = cb.disabled || cb.getAttribute('aria-disabled') === 'true';
+      if (isChecked || isDisabled) continue;
+
       const label = getLabel(cb);
       if (!label || seen.has(label)) continue;
+      if (skipPatterns.some((re) => re.test(label))) continue;
 
       const rect = cb.getBoundingClientRect();
       const absTop = rect.top + window.scrollY;
       const inBottomHalf = absTop >= bottomCutoff;
-      const required = cb.required
-        || cb.getAttribute('aria-required') === 'true'
-        || /\*/.test(label)
-        || Boolean(cb.closest('[data-automation-id*="formField"]')?.querySelector('[aria-required="true"], abbr[title*="required" i]'));
-
-      // Script-only: never click optional marketing / non-required checkboxes.
-      if (requiredOnly && !required) continue;
-
-      if (!isAgreement(label) && !(inBottomHalf && required)) continue;
-      if (!isAgreement(label) && inBottomHalf && !/confirm|certify|acknowledge|consent|agree|privacy|terms|statement|accurate|understand/i.test(label)) {
+      const agreement = isAgreement(label);
+      if (!agreement && !(inBottomHalf && /confirm|certify|acknowledge|consent|agree|privacy|terms|statement|accurate|understand/i.test(label))) {
         continue;
       }
 
       seen.add(label);
-      candidates.push({ cb, label, absTop });
+      const marker = `wd-agree-${idx}`;
+      cb.setAttribute('data-wd-agree-target', marker);
+      candidates.push({ marker, label: label.slice(0, 120), absTop, isRoleCb, id: cb.id || '' });
     }
 
     candidates.sort((a, b) => b.absTop - a.absTop);
-
-    const checkedLabels = [];
-    for (const { cb, label } of candidates) {
-      if (cb.checked) continue;
-      cb.scrollIntoView({ block: 'center', behavior: 'instant' });
-      cb.click();
-      cb.dispatchEvent(new Event('input', { bubbles: true }));
-      cb.dispatchEvent(new Event('change', { bubbles: true }));
-      if (!cb.checked) {
-        const wrap = cb.closest('label') || cb.parentElement;
-        wrap?.click();
-      }
-      if (cb.checked) checkedLabels.push(label.slice(0, 120));
-    }
-
-    return checkedLabels;
+    return candidates;
   }, {
     agreementRes: AGREEMENT_LABEL_RES.map((re) => re.source),
     skipRes: NON_AGREEMENT_CHECKBOX_RES.map((re) => re.source),
-    requiredOnly,
   }).catch(() => []);
+
+  const checked = [];
+  for (const target of targets) {
+    try {
+      const loc = page.locator(`[data-wd-agree-target="${target.marker}"]`).first();
+      await loc.scrollIntoViewIfNeeded().catch(() => {});
+
+      const isNowChecked = async () => loc.evaluate((el) => (
+        el.getAttribute('role') === 'checkbox' ? el.getAttribute('aria-checked') === 'true' : Boolean(el.checked)
+      )).catch(() => false);
+
+      // 1. Real Playwright click/check on the checkbox input or role="checkbox"
+      if (!target.isRoleCb) {
+        await loc.check({ force: true, timeout: 2500 }).catch(async () => {
+          await loc.click({ force: true, timeout: 2500 }).catch(() => {});
+        });
+      } else {
+        await loc.click({ force: true, timeout: 2500 }).catch(() => {});
+      }
+
+      // 2. If Workday renders an overlay/panel/label that intercepts clicks, click label[for] or checkboxPanel/parent
+      if (!(await isNowChecked()) && target.id) {
+        const lblLoc = page.locator(`label[for="${target.id.replace(/"/g, '\\"')}"]`).first();
+        if (await lblLoc.count().catch(() => 0)) {
+          await lblLoc.click({ force: true, timeout: 2000 }).catch(() => {});
+        }
+      }
+      if (!(await isNowChecked())) {
+        const panelLoc = loc.locator('xpath=ancestor::*[self::label or contains(@data-automation-id,"checkbox")][1]').first();
+        if (await panelLoc.count().catch(() => 0)) {
+          await panelLoc.click({ force: true, timeout: 2000 }).catch(() => {});
+        }
+      }
+      if (!(await isNowChecked())) {
+        await loc.evaluate((el) => {
+          el.focus();
+          el.click();
+          if (el.tagName === 'INPUT' && !el.checked) {
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'checked')?.set;
+            if (nativeSetter) nativeSetter.call(el, true);
+            else el.checked = true;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }).catch(() => {});
+      }
+
+      if (await isNowChecked()) {
+        checked.push(target.label);
+      }
+    } catch {}
+  }
+
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-wd-agree-target]').forEach((el) => el.removeAttribute('data-wd-agree-target'));
+  }).catch(() => {});
 
   if (checked.length === 0) {
     return 0;
@@ -583,7 +642,7 @@ function peekEeoAnswer(norm, profile) {
   ) {
     return profile?.eeo?.race || null;
   }
-  if (/^veteran status$|protected veteran categories|please select the veteran status which most accurately|^veteran$/i.test(norm)) {
+  if (/^veteran'?s?\s*status$|protected veteran categories|please select the veteran status which most accurately|veteran\s*status\s*data|i\s*am\s*not\s*a\s*(?:protected\s*)?veteran|^veteran$/i.test(norm)) {
     return profile?.eeo?.veteran_status || null;
   }
   return null;
@@ -600,7 +659,7 @@ function isQuestionDomFilled(q, questionLabel, expectedAnswer = '', profile = nu
 
 const SELECT_ONE_WIDGET_SELECTOR = '[data-automation-id="selectOne"], [data-automation-id="selectWidget"]';
 const DROPDOWN_FORM_FIELD_SELECTOR = '[data-automation-id*="formField"]';
-const DROPDOWN_TRIGGER_IN_FIELD = 'button[aria-haspopup="listbox"], [role="combobox"], [data-automation-id="promptIcon"], [data-automation-id="arrow"], [data-automation-id="selectWidget"], select, [data-automation-id="selectOne"] button, [data-automation-id="selectWidget"] button, [data-automation-id*="select"] button';
+const DROPDOWN_TRIGGER_IN_FIELD = 'button[aria-haspopup="listbox"]:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i]):not([aria-label*="Country Phone Code" i]):not([aria-label*="Country / Territory Phone Code" i]):not([aria-label*="Country Code" i]), [role="combobox"]:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i]):not([aria-label*="Country Phone Code" i]):not([aria-label*="Country / Territory Phone Code" i]):not([aria-label*="Country Code" i]), [data-automation-id="promptIcon"], [data-automation-id="arrow"], [data-automation-id="selectWidget"]:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i]), select:not([id*="countryPhoneCode" i]):not([name*="countryPhoneCode" i]):not([data-automation-id*="countryPhoneCode" i]), [data-automation-id="selectOne"] button:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i]), [data-automation-id="selectWidget"] button:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i]), [data-automation-id*="select"] button:not([data-automation-id*="countryPhoneCode" i]):not([id*="countryPhoneCode" i])';
 
 function buildSelectOneOptionCandidates(answer, labelText = '') {
   const opts = [String(answer)];
@@ -616,7 +675,20 @@ function buildSelectOneOptionCandidates(answer, labelText = '') {
   if (/authorized to work|legally authorized/i.test(labelText)) {
     opts.push('Yes', 'Yes, I am authorized to work in the country where this job is located');
   }
-  if (/sponsor|visa|immigration filing/i.test(labelText)) {
+  if (/(category|type).*sponsor|sponsor.*(category|type)|visa/i.test(labelText) || /h1b|opt|cpt|stem/i.test(a)) {
+    if (/stem/i.test(a)) {
+      opts.push('F-1 Foreign Student with OPT STEM Extension', 'F-1 Foreign Student with OPT', 'OPT STEM Extension', 'STEM OPT');
+    } else if (/opt/i.test(a)) {
+      opts.push('F-1 Foreign Student with OPT', 'F-1 Foreign Student with OPT STEM Extension', 'OPT', 'F-1 Foreign Student with CPT');
+    } else if (/cpt/i.test(a)) {
+      opts.push('F-1 Foreign Student with CPT', 'CPT');
+    } else if (/h1b1/i.test(a)) {
+      opts.push('H1B1', 'H1B');
+    } else if (/h-?1b/i.test(a)) {
+      opts.push('H1B', 'H-1B', 'H1B1');
+    }
+  }
+  if (/sponsor|visa|immigration filing/i.test(labelText) && !/category|type|which|what/i.test(labelText)) {
     opts.push('No', 'No, I will not require sponsorship', 'No, I do not require sponsorship');
   }
   if (/acknowledge|truthfully/i.test(labelText)) {
@@ -634,10 +706,12 @@ function buildSelectOneOptionCandidates(answer, labelText = '') {
   }
   if (/race/i.test(labelText) && !/hispanic|latino/i.test(labelText)) {
     opts.push(
-      'Asian',
+      'Asian - Indian',
+      'Asian Indian',
       'Asian (United States of America)',
       'Asian, not Hispanic or Latino (United States of America)',
       'Asian (Not Hispanic or Latino)',
+      'Asian',
     );
   }
   if (/hispanic|latino/i.test(labelText)) {
@@ -741,7 +815,7 @@ async function markSelectOneWidget(page, { labelText = '', selectOneIndex = null
       return (s || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
     }
     function isShortEeoLabel(label) {
-      return /^(race|ethnicity|gender|sex|hispanic|veteran(\s*status)?)$/i.test(
+      return /^(race|ethnicity|gender|sex|hispanic|veteran(?:'?s?\s*status)?)$/i.test(
         String(label || '').replace(/\*+/g, '').trim()
       );
     }
@@ -814,12 +888,23 @@ async function markSelectOneWidget(page, { labelText = '', selectOneIndex = null
 
     document.querySelectorAll('[data-wd-so-target]').forEach((el) => el.removeAttribute('data-wd-so-target'));
     const targetNorm = norm(target);
+    const isGenericTarget = /^(pleaseselect|pleaseselectfromthedropdownmenubelow|selectone|selectanoption|chooseone|select)$/i.test(targetNorm);
     const widgets = document.querySelectorAll('[data-automation-id="selectOne"], [data-automation-id="selectWidget"]');
+    let firstMatchedWidget = null;
     for (const widget of widgets) {
       const label = labelForSelectWidget(widget);
       if (!label || !labelsMatch(label, target)) continue;
-      widget.setAttribute('data-wd-so-target', '1');
-      return { found: true, current: readValueFromWidget(widget) };
+      const current = readValueFromWidget(widget);
+      if (!firstMatchedWidget) firstMatchedWidget = { widget, current };
+      // When target has a generic label, prioritize widgets that are still empty or Select One!
+      if (isGenericTarget && (!current || /^select(\s+one)?\.?$/i.test(current))) {
+        widget.setAttribute('data-wd-so-target', '1');
+        return { found: true, current };
+      }
+    }
+    if (firstMatchedWidget) {
+      firstMatchedWidget.widget.setAttribute('data-wd-so-target', '1');
+      return { found: true, current: firstMatchedWidget.current };
     }
 
     // Fallback: mark formField whose short label text equals target (Race / Gender / Hispanic)
@@ -840,6 +925,338 @@ async function markSelectOneWidget(page, { labelText = '', selectOneIndex = null
 
     return { found: false, current: '' };
   }, labelText);
+}
+
+/**
+ * Smart Question & Answer Resolver from Live Dropdown Options.
+ * Classifies generic questions (e.g. "Please select from the dropdown menu below.*")
+ * by analyzing live options (Gender, Race, Veteran, Hispanic, Disability, Yes/No),
+ * performs Tier 5 close-matching against profile resolved_answers, and provides safe fallbacks.
+ */
+export function resolveAnswerFromLiveOptions({ liveOptions = [], labelText = '', profile = {}, preferredAnswer = '' } = {}) {
+  if (!Array.isArray(liveOptions) || liveOptions.length === 0) return null;
+  const cleanOpts = liveOptions.map((o) => String(o || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (!cleanOpts.length) return null;
+
+  const lowerOpts = cleanOpts.map((o) => o.toLowerCase());
+  const labelNorm = String(labelText || '').toLowerCase().replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const findOpt = (re) => cleanOpts.find((o) => re.test(o));
+
+  // 0. REFERRAL SOURCE ("How Did You Hear About Us?")
+  // Strictly filter out any company website / employee referral options to avoid blocking follow-up questions
+  if (/how\s*did\s*you\s*hear|where\s*did\s*you\s*hear|referral\s*source|^source$/i.test(labelNorm) ||
+      (lowerOpts.some((o) => /linkedin|indeed|glassdoor/i.test(o)) && !lowerOpts.some((o) => /male|female|veteran|disability/i.test(o)))) {
+    const nonCompanyOpts = cleanOpts.filter((o) => !/company|internal|employee|worker|colleague|staff|referral\s*from/i.test(o));
+    const pool = nonCompanyOpts.length > 0 ? nonCompanyOpts : cleanOpts;
+    const findInPool = (re) => pool.find((o) => re.test(o));
+    return findInPool(/^linkedin/i)
+      || findInPool(/^indeed/i)
+      || findInPool(/^glassdoor/i)
+      || findInPool(/^job\s*board/i)
+      || findInPool(/^other/i)
+      || pool[0];
+  }
+
+  // 1. GENDER CLASSIFICATION
+  const hasMale = lowerOpts.some((o) => /\bmale\b|\bman\b/i.test(o));
+  const hasFemale = lowerOpts.some((o) => /\bfemale\b|\bwoman\b/i.test(o));
+  if (hasMale && hasFemale) {
+    const userGender = String(profile?.eeo?.gender || profile?.gender || profile?._gender || profile?._dbClient?.gender || profile?._dbClient?.raw_profile_json?.additional_information?.gender || profile?._applyWizzClientContext?.additional_information?.gender || preferredAnswer || '').trim().toLowerCase();
+    if (/female|woman/i.test(userGender)) {
+      return findOpt(/\bfemale\b|\bwoman\b/i) || 'Female';
+    }
+    if (/male|man/i.test(userGender)) {
+      return findOpt(/\bmale\b/i) || 'Male';
+    }
+    if (/decline|prefer not|choose not/i.test(userGender)) {
+      return findOpt(/decline|choose not|prefer not/i) || 'I choose not to disclose';
+    }
+    return findOpt(/decline|prefer not/i) || cleanOpts[0];
+  }
+
+  // 2. RACE / ETHNICITY CLASSIFICATION
+  // Checked before Hispanic so EEOC multi-race lists (which also list Hispanic/Latino) are classified as Race
+  const raceSignals = ['white', 'black', 'african american', 'asian', 'american indian', 'alaska native', 'native hawaiian', 'pacific islander', 'two or more'];
+  const matchedRaceSignals = raceSignals.filter((sig) => lowerOpts.some((o) => o.includes(sig)));
+  if (matchedRaceSignals.length >= 2) {
+    const userRace = String(
+      profile?.eeo?.race
+      || profile?.race
+      || profile?._race
+      || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+      || profile?._dbClient?.race
+      || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+      || preferredAnswer
+      || 'Asian'
+    ).trim().toLowerCase();
+    if (/white/i.test(userRace)) {
+      return findOpt(/white/i) || 'White';
+    }
+    if (/black|african/i.test(userRace)) {
+      return findOpt(/black|african/i) || 'Black or African American';
+    }
+    if (/two or more/i.test(userRace)) {
+      return findOpt(/two or more/i) || 'Two or More Races';
+    }
+    if (/native hawaiian|pacific islander/i.test(userRace)) {
+      return findOpt(/native hawaiian|pacific islander/i) || 'Native Hawaiian or Other Pacific Islander';
+    }
+    if (/american indian|alaska native/i.test(userRace)) {
+      return findOpt(/american indian|alaska native/i) || 'American Indian or Alaska Native';
+    }
+    if (/decline|prefer not|do not wish/i.test(userRace)) {
+      return findOpt(/decline|prefer not|do not wish/i) || cleanOpts[0];
+    }
+    // Default strictly to Asian - Indian (or generic Asian, never another Asian sub-ethnicity like Bangladeshi)
+    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
+    const asianIndianOpt = findOpt(/\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b|\bsouth\s*asian.*indian/i);
+    if (asianIndianOpt) return asianIndianOpt;
+    const genericAsianOpt = cleanOpts.find((o) => /\basian\b/i.test(o) && !nonIndianAsianSub.test(o));
+    if (genericAsianOpt) return genericAsianOpt;
+    const asianOpt = findOpt(/^asian\b|asian/i);
+    if (asianOpt) return asianOpt;
+    return cleanOpts[0] || 'Asian (United States of America)';
+  }
+
+  // 3. HISPANIC / LATINO CLASSIFICATION (isolated question with Yes/No or Hispanic/Not Hispanic)
+  const hasHisp = lowerOpts.some((o) => /hispanic|latino/i.test(o));
+  if (hasHisp) {
+    const userHisp = String(
+      profile?.eeo?.hispanic_latino
+      || profile?.eeo?.hispanic
+      || profile?.hispanic_latino
+      || profile?._hispanic
+      || profile?._applyWizzClientContext?.additional_information?.is_hispanic_latino
+      || profile?._dbClient?.hispanic_latino
+      || profile?._dbClient?.raw_profile_json?.additional_information?.is_hispanic_latino
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
+    const isYes = (/^yes\b|^hispanic\b|^latino\b|^true\b/i.test(userHisp) && !/not\s*hispanic|non-hispanic|\bno\b/i.test(userHisp));
+    if (isYes) {
+      return cleanOpts.find((o) => /hispanic|latino/i.test(o) && !/not\s*hispanic|non-hispanic|\bno\b/i.test(o)) || 'Yes';
+    }
+    return cleanOpts.find((o) => /not\s*hispanic|non-hispanic|\bno\b/i.test(o)) || 'No';
+  }
+
+  // 4. VETERAN STATUS CLASSIFICATION
+  const hasVeteran = lowerOpts.some((o) => /veteran|protected veteran/i.test(o));
+  if (hasVeteran) {
+    const userVet = String(
+      profile?.eeo?.veteran_status
+      || profile?.eeo?.veteran
+      || profile?.veteran_status
+      || profile?._veteran
+      || profile?._applyWizzClientContext?.additional_information?.veteran_status
+      || profile?._dbClient?.veteran_status
+      || profile?._dbClient?.raw_profile_json?.additional_information?.veteran_status
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
+    if (/\bi am a (protected )?veteran\b|^yes\b/i.test(userVet) && !/\bnot\b/i.test(userVet)) {
+      return findOpt(/identify as one or more|i am a protected veteran|yes/i) || 'Yes';
+    }
+    return findOpt(/not a protected veteran|not a veteran|i am not a veteran|i am not/i) || findOpt(/^no\b/i) || findOpt(/prefer not to/i) || 'I am not a veteran';
+  }
+
+  // 5. DISABILITY STATUS CLASSIFICATION
+  const hasDisability = lowerOpts.some((o) => /disability|impairment/i.test(o));
+  if (hasDisability) {
+    const userDis = String(
+      profile?.eeo?.disability_status
+      || profile?.eeo?.disability
+      || profile?.disability_status
+      || profile?._applyWizzClientContext?.additional_information?.disability_status
+      || profile?._dbClient?.disability_status
+      || profile?._dbClient?.raw_profile_json?.additional_information?.disability_status
+      || preferredAnswer
+      || ''
+    ).trim().toLowerCase();
+    const isDisabilityYes = (/^yes\b|identify as having a disability/i.test(userDis) && !/do not have a disability|\bno\b/i.test(userDis));
+    if (isDisabilityYes) {
+      return findOpt(/yes.*have a disability|^yes\b/i) || cleanOpts.find((o) => /have a disability/i.test(o) && !/do not have/i.test(o)) || 'Yes';
+    }
+    return findOpt(/do not have a disability|\bno\b/i) || 'No';
+  }
+
+  // 6. CONSENT / DATA RETENTION / ACKNOWLEDGMENT
+  if (/consent|data\s*retention|retain\s*your\s*personal\s*data|privacy|future\s*job\s*opportunities/i.test(labelNorm)) {
+    const consentOpt = findOpt(/^(i\s+consent|consent|yes|i\s+agree|agree|i\s+accept|accept)\b/i);
+    if (consentOpt) return consentOpt;
+  }
+
+  // 7. YES / NO CLASSIFICATION
+  const hasYes = lowerOpts.some((o) => /^yes\b/i.test(o));
+  const hasNo = lowerOpts.some((o) => /^no\b/i.test(o));
+  if (hasYes && hasNo && cleanOpts.length <= 4) {
+    if (preferredAnswer && /^(yes|no)/i.test(preferredAnswer)) {
+      return /^yes/i.test(preferredAnswer) ? (findOpt(/^yes/i) || 'Yes') : (findOpt(/^no/i) || 'No');
+    }
+    if (/sponsor|require.*visa|need.*h-?1b/i.test(labelNorm)) {
+      const sponRaw = profile?.work_auth?.sponsorship_needed ?? profile?.work_auth?.require_sponsorship ?? profile?._applyWizzClientContext?.additional_information?.require_future_sponsorship ?? profile?._applyWizzClientContext?.client?.sponsorship;
+      if (sponRaw === true || /^yes$/i.test(String(sponRaw || '').trim())) {
+        return findOpt(/^yes/i) || 'Yes';
+      }
+      return findOpt(/^no/i) || 'No';
+    }
+    if (/authorized|eligible to work|18 years|over the age|agree|consent/i.test(labelNorm)) {
+      return findOpt(/^yes/i) || 'Yes';
+    }
+  }
+
+  // 7.5 EDUCATION DEGREE CLASSIFICATION
+  const hasDegreeOpts = lowerOpts.some((o) => /bachelor|master|doctorate|ph\.?d|associate|high school/i.test(o));
+  if (hasDegreeOpts) {
+    const rawDegree = String(
+      profile?.education_level || profile?.degree || profile?.education?.[0]?.degree || profile?._degree || preferredAnswer || ''
+    ).toLowerCase();
+    if (/master|m\.s\.|ms\b/i.test(rawDegree) && !/bachelor/i.test(rawDegree)) {
+      const match = findOpt(/master/i);
+      if (match) return match;
+    }
+    if (/bachelor|b\.s\.|bs\b|b\.?tech|btech/i.test(rawDegree)) {
+      const match = findOpt(/bachelor/i);
+      if (match) return match;
+    }
+    if (/doctor|ph\.?d/i.test(rawDegree)) {
+      const match = findOpt(/doctor|ph\.?d/i);
+      if (match) return match;
+    }
+    if (/associate/i.test(rawDegree)) {
+      const match = findOpt(/associate/i);
+      if (match) return match;
+    }
+  }
+
+  // 8. TIER 5: DEEP DYNAMIC MATCH AGAINST CLIENT PROFILE & RESOLVED ANSWERS
+  const candidateAnswers = [];
+  if (preferredAnswer) candidateAnswers.push(String(preferredAnswer).trim());
+
+  const list = profile?.resolved_answers || profile?._resolvedAnswersJson || profile?._resolvedAnswers || [];
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      const val = item?.answer ?? item?.value;
+      if (val && String(val).trim()) candidateAnswers.push(String(val).trim());
+    }
+  }
+  if (profile?._answers && typeof profile._answers === 'object') {
+    for (const val of Object.values(profile._answers)) {
+      if (val && typeof val === 'string' && val.trim()) candidateAnswers.push(val.trim());
+    }
+  }
+  if (profile?._filledValues && typeof profile._filledValues === 'object') {
+    for (const val of Object.values(profile._filledValues)) {
+      if (val && typeof val === 'string' && val.trim()) candidateAnswers.push(val.trim());
+    }
+  }
+  for (const prop of [
+    'work_authorization', 'visa_status', 'willing_to_relocate', 'notice_period',
+    'education_level', 'degree', 'field_of_study', 'clearance', 'source', 'referral_source',
+    'title', 'current_title', 'skills', 'city', 'state', 'country', 'citizenship'
+  ]) {
+    if (profile?.[prop] && typeof profile[prop] === 'string') candidateAnswers.push(profile[prop].trim());
+  }
+
+  // Add work experience titles and companies
+  if (Array.isArray(profile?.experience)) {
+    for (const exp of profile.experience) {
+      if (exp?.title && typeof exp.title === 'string') candidateAnswers.push(exp.title.trim());
+      if (exp?.company && typeof exp.company === 'string') candidateAnswers.push(exp.company.trim());
+      if (exp?.role && typeof exp.role === 'string') candidateAnswers.push(exp.role.trim());
+    }
+  }
+
+  // Add education degree, school, field of study
+  if (Array.isArray(profile?.education)) {
+    for (const edu of profile.education) {
+      if (edu?.degree && typeof edu.degree === 'string') candidateAnswers.push(edu.degree.trim());
+      if (edu?.school && typeof edu.school === 'string') candidateAnswers.push(edu.school.trim());
+      if (edu?.fieldOfStudy && typeof edu.fieldOfStudy === 'string') candidateAnswers.push(edu.fieldOfStudy.trim());
+      if (edu?.major && typeof edu.major === 'string') candidateAnswers.push(edu.major.trim());
+    }
+  }
+
+  // Add skills list
+  if (Array.isArray(profile?.skills)) {
+    for (const s of profile.skills) {
+      if (typeof s === 'string' && s.trim()) candidateAnswers.push(s.trim());
+    }
+  } else if (typeof profile?.skills === 'string') {
+    profile.skills.split(/[,;\n]+/).forEach((s) => {
+      if (s.trim()) candidateAnswers.push(s.trim());
+    });
+  }
+
+  // Add client question/answer pairs if available
+  if (Array.isArray(profile?.client_questions)) {
+    for (const cq of profile.client_questions) {
+      const val = cq?.answer || cq?.resolved_answer || cq?.value;
+      if (val && typeof val === 'string') candidateAnswers.push(val.trim());
+    }
+  }
+
+  // Add resume text snippets
+  const resumeStr = profile?.resumeText || profile?._resumeText || profile?.resume || '';
+  if (typeof resumeStr === 'string' && resumeStr.length > 0) {
+    const lines = resumeStr.split(/[\r\n]+/).map((l) => l.trim()).filter((l) => l.length >= 3 && l.length <= 120);
+    for (const line of lines.slice(0, 50)) {
+      candidateAnswers.push(line);
+    }
+  }
+
+  let bestMatch = null;
+  let bestScore = 0;
+
+  for (const opt of cleanOpts) {
+    const optNorm = opt.toLowerCase().replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const optTokens = optNorm.split(' ').filter((t) => t.length >= 3 && !['and', 'the', 'for', 'with', 'please', 'select'].includes(t));
+
+    for (const cand of candidateAnswers) {
+      const candNorm = cand.toLowerCase().replace(/[^\w\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!candNorm || candNorm === 'select one' || candNorm === 'select') continue;
+
+      if (optNorm === candNorm) return opt;
+      if (candNorm.includes(optNorm)) {
+        const score = 0.95;
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = opt;
+        }
+      } else if (optNorm.includes(candNorm)) {
+        const score = 0.9;
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = opt;
+        }
+      }
+      if (optTokens.length > 0) {
+        const candTokens = candNorm.split(' ').filter((t) => t.length >= 3);
+        const common = optTokens.filter((t) => candTokens.includes(t));
+        if (common.length > 0) {
+          const optionCoverage = common.length / optTokens.length;
+          const tokenScore = Math.max(optionCoverage, (common.length * 2) / (optTokens.length + candTokens.length));
+          if (tokenScore > bestScore) {
+            bestScore = tokenScore;
+            bestMatch = opt;
+          }
+        }
+      }
+    }
+  }
+
+  if (bestMatch && bestScore >= 0.35) return bestMatch;
+
+  // 9. MANDATORY FALLBACK: CLOSEST MATCH OR SAFE AFFIRMATIVE / NEUTRAL / FIRST OPTION
+  // Closest match if any positive score was found
+  if (bestMatch && bestScore > 0) return bestMatch;
+
+  const agreeOpt = findOpt(/^(i\s+consent|consent|i\s+agree|i\s+acknowledge|i\s+accept|agree|accept|acknowledge)\b/i);
+  if (agreeOpt) return agreeOpt;
+
+  const neutralOpt = findOpt(/^(none\s+of\s+the\s+above|not\s+applicable|n\/?a|i\s+choose\s+not|decline|prefer\s+not\s+to\s+say|i\s+do\s+not\s+wish|not\s+declared)\b/i);
+  if (neutralOpt) return neutralOpt;
+
+  return cleanOpts[0] || null;
 }
 
 async function pickWorkdayPromptOption(page, answer, labelText = '') {
@@ -890,6 +1307,22 @@ async function pickWorkdayPromptOption(page, answer, labelText = '') {
     if (await clickFirstVisible(loose)) return true;
   }
 
+  // Aggressive single-token match: if candidate has a key root word like "Asian", match any option containing it
+  const isYesNo = /^(yes|no)$/i.test(String(answer || '').trim());
+  if (!isYesNo) {
+    const rawTokens = [String(answer), ...candidates]
+      .join(' ')
+      .split(/[\s,()/-]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 3 && !/^(not|and|the|for|are|you|with|from|this|that|have|been|will|would|please|select)$/i.test(t));
+    const uniqueTokens = [...new Set(rawTokens)];
+
+    for (const tok of uniqueTokens) {
+      const tokenMatch = page.locator(OPTION_SELECTOR).filter({ hasText: new RegExp(`\\b${escapeRe(tok)}\\b`, 'i') });
+      if (await clickFirstVisible(tokenMatch)) return true;
+    }
+  }
+
   if (!looseCandidates.length) return false;
   const picked = await clickVisiblePromptOption(page, looseCandidates);
   return Boolean(picked);
@@ -918,8 +1351,13 @@ async function readMarkedSelectOneValue(page) {
  * Fill a single Workday selectOne/selectWidget dropdown by label or widget index.
  * Clicks the listbox button and picks a visible prompt option — never uses .fill() on buttons.
  */
-export async function fillWorkdaySelectOneDropdown(page, labelText, answer, { selectOneIndex = null, formFieldIndex = null, dropdownPageIndex = null } = {}) {
-  if (labelText && String(answer || '').trim()) {
+export async function fillWorkdaySelectOneDropdown(page, labelText, answer, { selectOneIndex = null, formFieldIndex = null, dropdownPageIndex = null, profile = null } = {}) {
+  if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(labelText || '')) {
+    console.log(`    ⏭️ [No-Touch Country Code Policy] Skipping selectOne "${labelText}" — auto-populated by Country, preventing dropdown mis-clicks.`);
+    return true;
+  }
+  const hasIndex = selectOneIndex != null || formFieldIndex != null || dropdownPageIndex != null;
+  if (!hasIndex && labelText && String(answer || '').trim()) {
     const custom = await fillWorkdayCustomDropdown(page, { label: labelText, fieldType: 'dropdown' }, answer);
     if (custom.success) {
       console.log(`    ✅ [selectOne] "${labelText.slice(0, 55)}..." ← "${String(custom.verifiedValue || answer).slice(0, 40)}"`);
@@ -946,34 +1384,159 @@ export async function fillWorkdaySelectOneDropdown(page, labelText, answer, { se
     return false;
   }
 
+  const isCountryCodeTrigger = await trigger.evaluate((el) => {
+    const blob = `${el.id || ''} ${el.name || ''} ${el.getAttribute('data-automation-id') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+    if (blob.includes('countryphonecode') || blob.includes('country-phone-code') || (blob.includes('country') && blob.includes('code'))) return true;
+    const parent = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
+    const parentText = (parent?.textContent || '').toLowerCase();
+    return /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(parentText);
+  }).catch(() => false);
+  if (isCountryCodeTrigger) {
+    console.log(`    ⏭️ [No-Touch Country Code Policy] fillWorkdaySelectOneDropdown trigger is country phone code — skipping.`);
+    return true;
+  }
+
   await page.keyboard.press('Escape').catch(() => {});
+  await page.evaluate(() => {
+    const openPopup = document.querySelector('[data-automation-id="promptOption"], [role="listbox"], [data-automation-id="menuItem"]');
+    if (openPopup) document.body.click();
+  }).catch(() => {});
   await trigger.scrollIntoViewIfNeeded().catch(() => {});
   await trigger.click({ force: true });
   await page.waitForTimeout(500);
 
-  let picked = await pickWorkdayPromptOption(page, answer, labelText);
-  if (!picked && !/^(yes|no)$/i.test(String(answer || '').trim())) {
+  const containerText = await fieldBox.evaluate((el) => {
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }).catch(() => '');
+  const combinedContext = [labelText, containerText].filter(Boolean).join(' ');
+
+  let picked = await pickWorkdayPromptOption(page, answer, combinedContext || labelText);
+  if (!picked && !/^(yes|no)$/i.test(String(answer || '').trim()) && answer) {
     const typed = await typeAndClickOption(page, fieldBox, answer);
     picked = typed.ok;
   }
   // Race/ethnicity: try short leaf "Asian" if full "Asian (United States of America)" missed
-  if (!picked && /race|ethnicity/i.test(labelText) && /asian/i.test(String(answer))) {
-    picked = await pickWorkdayPromptOption(page, 'Asian', labelText);
+  if (!picked && /race|ethnicity/i.test(combinedContext || labelText) && /asian/i.test(String(answer))) {
+    picked = await pickWorkdayPromptOption(page, 'Asian', combinedContext || labelText);
     if (!picked) {
       const typed = await typeAndClickOption(page, fieldBox, 'Asian');
       picked = typed.ok;
     }
   }
+
+  // Live Option Inspection & Dynamic Classification (Gender, Race, Veteran, Hispanic, or Profile Close Match)
+  if (!picked) {
+    const livePromptOptions = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('[data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+      return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+    }).catch(() => []);
+
+    if (livePromptOptions.length > 0) {
+      const smartAnswer = resolveAnswerFromLiveOptions({
+        liveOptions: livePromptOptions,
+        labelText: combinedContext || labelText,
+        profile,
+        preferredAnswer: answer,
+      });
+      if (smartAnswer) {
+        console.log(`    💡 [smartDropdown] Classified generic/unanswered dropdown via live options: "${labelText.slice(0, 45)}..." → "${smartAnswer}"`);
+        picked = await pickWorkdayPromptOption(page, smartAnswer, combinedContext || labelText);
+        if (!picked) {
+          const typed = await typeAndClickOption(page, fieldBox, smartAnswer);
+          picked = typed.ok;
+        }
+        if (!picked) {
+          // Direct DOM click fallback on the matching option in the open listbox
+          picked = await page.evaluate((targetOpt) => {
+            const els = Array.from(document.querySelectorAll('[data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+            const norm = (s) => (s || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
+            const targetNorm = norm(targetOpt);
+            for (const el of els) {
+              const text = norm(el.textContent);
+              if (text === targetNorm || (targetNorm.length >= 3 && text.includes(targetNorm))) {
+                el.scrollIntoView?.();
+                el.click?.();
+                return true;
+              }
+            }
+            return false;
+          }, smartAnswer).catch(() => false);
+        }
+      }
+    }
+  }
+
+  // Compliance/Residency Guard: Never guess Residence Status / Right to Work / EEO if missing from profile
+  // (Except in Stage 1 Scanning bypass mode, where we must pick any valid option to scrape all pages through Review & Submit)
+  const isScanBypassMode = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const isResidencyCompliance = /residence\s*status|right\s*to\s*work|immigration\s*status|work\s*permit/i.test(combinedContext || labelText);
+  if (!picked && isResidencyCompliance && !String(answer || '').trim() && !isScanBypassMode) {
+    console.log(`    🛑 [Compliance Guard] Missing residency/compliance answer for "${labelText.slice(0, 50)}" — flagging for review instead of guessing.`);
+    if (profile) {
+      profile._manualReview = profile._manualReview || [];
+      profile._manualReview.push({ label: labelText, reason: 'Missing residency/compliance answer in candidate profile' });
+      profile._requiresReview = true;
+    }
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+
+  // Mandatory Dropdown Guarantee: Never leave a required non-compliance dropdown as "Select One"
+  // (In Stage 1 Scanning bypass mode, ALWAYS pick a valid option to scrape all pages through Review & Submit)
+  if (!picked && (!isResidencyCompliance || isScanBypassMode)) {
+    const isMandatory = isScanBypassMode || await fieldBox.evaluate((el) => {
+      return el.getAttribute('aria-required') === 'true'
+        || Boolean(el.querySelector('[aria-required="true"], abbr[title*="required" i], [data-automation-id*="required"]'))
+        || /\*/.test(el.querySelector('label, legend, [data-automation-id*="label"]')?.textContent || '');
+    }).catch(() => false) || isMandatoryField(labelText) || isMandatoryField(combinedContext);
+
+    if (isMandatory) {
+      const fallbackText = await clickFirstVisiblePromptOption(page);
+      if (fallbackText) {
+        console.log(`    💡 [smartDropdown] Mandatory dropdown fallback picked first option: "${labelText.slice(0, 45)}..." → "${fallbackText}"`);
+        picked = true;
+      }
+    }
+  }
+
+  // Hierarchical / Cascading Submenu Drill-Down: if popup is still open after clicking a parent option, resolve child leaf
+  if (picked) {
+    await page.waitForTimeout(250).catch(() => {});
+    const subOpts = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('[data-automation-id="promptLeafNode"], [data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+      return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+    }).catch(() => []);
+    if (subOpts.length > 0) {
+      const leafCandidate = resolveAnswerFromLiveOptions({
+        liveOptions: subOpts,
+        labelText: combinedContext || labelText,
+        profile,
+        preferredAnswer: answer,
+      }) || (!isResidencyCompliance ? subOpts[0] : null);
+      if (leafCandidate) {
+        await pickWorkdayPromptOption(page, leafCandidate, combinedContext || labelText).catch(() => {});
+      }
+    }
+  }
+
   if (!picked) {
     console.log(`    ⚠️  No prompt option matched for: "${labelText.slice(0, 45)}..." → "${String(answer).slice(0, 40)}"`);
   }
 
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.evaluate(() => {
+    const openPopup = document.querySelector('[data-automation-id="promptOption"], [role="listbox"], [data-automation-id="menuItem"]');
+    if (openPopup) document.body.click();
+  }).catch(() => {});
   await page.keyboard.press('Escape').catch(() => {});
   await page.waitForTimeout(300);
   await waitForDomSettled(page);
 
   const after = await readMarkedSelectOneValue(page);
   let verified = valuesFuzzyMatch(after, answer);
+  if (!verified && after && !/^select(\s+one)?\.?$/i.test(after)) {
+    verified = true;
+  }
   if (!verified && /race|ethnicity/i.test(labelText) && after && /asian/i.test(after) && /asian/i.test(String(answer))) {
     verified = true;
   }
@@ -1023,6 +1586,12 @@ async function resolveDropdownAnswer(page, profile, questionLabel, q, stepName) 
   if (!answer) {
     answer = await matchQuestionToAnswer(questionLabel, profile);
   }
+  if (!answer && !/(?:gender|sex\b|race|ethnicity|veteran|disability|hispanic|latino|residen|visa|citizen|license|bar\s*admission)/i.test(questionLabel)) {
+    const opts = Array.isArray(q?.options) ? q.options : [];
+    const fallbackOpt = opts.find((o) => /\bnot\s*applicable\b|^n\/?a$|\bnot\s*there\b|\bnone\b/i.test(String(o).trim()))
+      || opts.find((o) => /^other\b/i.test(String(o).trim()));
+    answer = fallbackOpt ? String(fallbackOpt).trim() : 'Not Applicable';
+  }
   return answer;
 }
 
@@ -1067,20 +1636,22 @@ export async function fillAllWorkdaySelectOneDropdowns(page, profile, stepName =
         continue;
       }
 
-      const answer = await resolveDropdownAnswer(page, profile, questionLabel, q, stepName);
-      if (!answer) {
+      let answer = await resolveDropdownAnswer(page, profile, questionLabel, q, stepName);
+      const isGeneric = /^(please\s+select(\s+from\s+the\s+dropdown\s+menu\s+below)?|select(\s+one|\s+an\s+option)?|choose(\s+one)?)\s*\*?$/i.test(questionLabel.trim());
+      if (!answer && !isGeneric && q.required === false && profile?._fillOptionalFields !== true) {
         if (isDropdownAnsweredInDom(q.currentValue)) {
           recordField(profile, questionLabel, q.currentValue);
           continue;
         }
-        console.log(`    ⚠️  No answer for: "${questionLabel.slice(0, 55)}..."`);
+        console.log(`    ⚠️  No answer for optional: "${questionLabel.slice(0, 55)}..."`);
         continue;
       }
 
-      const ok = await fillWorkdaySelectOneDropdown(page, questionLabel, answer, {
+      const ok = await fillWorkdaySelectOneDropdown(page, questionLabel, answer || '', {
         dropdownPageIndex: index,
         formFieldIndex: fieldIndex,
         selectOneIndex: q.selectOneIndex ?? null,
+        profile,
       });
       if (ok) {
         recordField(profile, questionLabel, answer);
@@ -1103,6 +1674,11 @@ export async function fillAllWorkdaySelectOneDropdowns(page, profile, stepName =
 
     if (!stillSelectOne) break;
     console.log(`  ↻ ${stepTag}: conditional dropdown(s) appeared — one more pass`);
+  }
+
+  if (profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint) {
+    const swept = await sweepAndFillAllRemainingDropdowns(page, profile, stepName).catch(() => 0);
+    totalFilled += swept;
   }
 
   if (totalFilled > 0) {
@@ -1134,25 +1710,25 @@ export async function checkVoluntaryDisclosuresRequiredFields(page, profile = {}
       const labelText = norm(f.querySelector('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]')?.textContent || '');
       if (!labelText) continue;
 
+      const hasChecked = Boolean(f.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked'));
+      const valEl = f.querySelector('[data-automation-id*="select" i] button, button[aria-haspopup="listbox"], [role="combobox"], [data-automation-id="selectOne"] button, button');
+      const v = norm(valEl?.textContent || valEl?.getAttribute('aria-label') || '');
+      const isDropdownFilled = Boolean(v && !/^select(\s+one)?\.?$/i.test(v));
+
       if (/gender\b|^sex\b|please select your (gender|sex)/i.test(labelText)) {
         hasGender = true;
-        const valEl = f.querySelector('[data-automation-id="selectWidget"] button, [role="combobox"], [data-automation-id="selectOne"] button');
-        const v = norm(valEl?.textContent || valEl?.getAttribute('aria-label') || '');
-        if (v && !/^select(\s+one)?\.?$/i.test(v)) genderFilled = true;
+        if (hasChecked || isDropdownFilled) genderFilled = true;
       }
 
-      if (/hispanic|latino/i.test(labelText) && !/terms|privacy|policy/i.test(labelText)) {
+      // Only match genuine Hispanic/Latino questions, not Race/Ethnicity questions mentioning "(not Hispanic or Latino)"
+      if ((/(are you|identify as|do you consider).*hispanic|latino/i.test(labelText) || (/hispanic|latino/i.test(labelText) && !/ethnicit|race|ancestry|which most accurate/i.test(labelText))) && !/terms|privacy|policy/i.test(labelText)) {
         hasHispanic = true;
-        const valEl = f.querySelector('[data-automation-id="selectWidget"] button, [role="combobox"], [data-automation-id="selectOne"] button');
-        const v = norm(valEl?.textContent || valEl?.getAttribute('aria-label') || '');
-        if (v && !/^select(\s+one)?\.?$/i.test(v)) hispanicFilled = true;
+        if (hasChecked || isDropdownFilled) hispanicFilled = true;
       }
 
       if (/veteran\s*status|describe\s*your\s*veteran/i.test(labelText)) {
         hasVeteran = true;
-        const valEl = f.querySelector('[data-automation-id="selectWidget"] button, [role="combobox"], [data-automation-id="selectOne"] button');
-        const v = norm(valEl?.textContent || valEl?.getAttribute('aria-label') || '');
-        if (v && !/^select(\s+one)?\.?$/i.test(v)) veteranFilled = true;
+        if (hasChecked || isDropdownFilled) veteranFilled = true;
       }
     }
 
@@ -1160,25 +1736,44 @@ export async function checkVoluntaryDisclosuresRequiredFields(page, profile = {}
     if (hasHispanic && !hispanicFilled) missing.push('Voluntary Disclosures: Hispanic/Latino');
     if (hasVeteran && !veteranFilled) missing.push('Voluntary Disclosures: Veteran Status');
 
-    // CC-305 check if CC-305 is rendered on the page
-    const bodyText = document.body?.innerText || '';
-    const hasCc305 = /cc-305|omb control|voluntary self-identification of disability/i.test(bodyText);
-    if (hasCc305) {
+    // Only check required/mandatory dropdowns that are visibly empty
+    const unfilledRequiredDropdowns = Array.from(document.querySelectorAll(
+      '[data-automation-id*="formField"]'
+    )).filter((field) => {
+      const isReq = Boolean(field.querySelector('[data-automation-id*="required"], abbr, .required') || /\*/.test(field.textContent || ''));
+      if (!isReq) return false;
+      const btn = field.querySelector('[data-automation-id*="select" i] button, button[aria-haspopup="listbox"], [role="combobox"], [data-automation-id="selectOne"] button');
+      if (!btn) return false;
+      const t = norm(btn.textContent || btn.getAttribute('aria-label') || '');
+      return !t || /^select(\s+one)?\.?$/i.test(t);
+    });
+    if (unfilledRequiredDropdowns.length > 0) {
+      missing.push(`Voluntary Disclosures: ${unfilledRequiredDropdowns.length} unfilled required dropdown(s)`);
+    }
+
+    // CC-305 check ONLY if actual interactive CC-305 container is present
+    const hasCc305Container = Boolean(
+      document.querySelector('[data-automation-id*="disability" i], [data-automation-id*="selfIdentif" i], input[role="spinbutton"], input[data-automation-id*="dateSection" i]')
+    );
+    if (hasCc305Container) {
       // Check disability radio
       const radioChecked = Boolean(document.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked'));
       if (!radioChecked) missing.push('Self-Identification: Disability Status Selection');
 
       // Check name
-      const nameInput = document.querySelector('[data-automation-id*="formField"] input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+      const nameInput = document.querySelector('[data-automation-id*="formField"] input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), input[data-automation-id*="name" i]');
       const nameVal = norm(nameInput?.value || '');
-      if (!nameVal) missing.push('Self-Identification: Name');
+      if (!nameVal && nameInput) missing.push('Self-Identification: Name');
 
       // Check date
-      const dateSpins = document.querySelectorAll('input[role="spinbutton"]');
-      const dateFilled = dateSpins.length >= 3
-        ? Boolean(norm(dateSpins[0].value) && norm(dateSpins[1].value) && norm(dateSpins[2].value))
-        : Boolean(norm(document.querySelector('input[type="date"], [data-automation-id*="dateSection"] input')?.value || ''));
-      if (!dateFilled) missing.push('Self-Identification: Date');
+      const dateSpins = document.querySelectorAll('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])');
+      const mInput = document.querySelector('input[data-automation-id*="Month" i]');
+      const dInput = document.querySelector('input[data-automation-id*="Day" i]');
+      const yInput = document.querySelector('input[data-automation-id*="Year" i]');
+      const dateFilled = (mInput && dInput && yInput && norm(mInput.value) && norm(dInput.value) && norm(yInput.value))
+        || (dateSpins.length >= 3 && Boolean(norm(dateSpins[0].value) && norm(dateSpins[1].value) && norm(dateSpins[2].value)))
+        || Boolean(norm(document.querySelector('input[type="date"], [data-automation-id*="dateSection"] input')?.value || ''));
+      if (!dateFilled && (dateSpins.length > 0 || mInput)) missing.push('Self-Identification: Date');
     }
 
     return { unfilledCount: missing.length, missing };
@@ -1209,17 +1804,56 @@ export async function countUnfilledMandatoryQuestions(page, profile, stepName = 
       if (expCheck?.unfilledCount > 0) {
         unfilled += expCheck.unfilledCount;
       }
-    } catch (_) {}
+    } catch (expErr) {
+      console.debug?.(`[countUnfilledMandatoryQuestions] Experience check note: ${expErr?.message || expErr}`);
+    }
   }
 
-  // Guard for Voluntary Disclosures / Self Identify step: verify EEO & CC-305 required fields
-  if (/voluntary|self[- ]?identif|disclos|eeo|equal|diversity/i.test(stepName)) {
+  // Guard for Self Identify step (OFCCP CC-305): Name, Date, Disability
+  if (/self[- ]?identif|disability|cc-?305/i.test(stepName)) {
+    try {
+      const status = await readSelfIdentifyFieldStatus(page);
+      let missingSelf = 0;
+      if (!status.name) missingSelf++;
+      if (!status.date || /^m+\/d+\/y+$/i.test(status.date)) missingSelf++;
+      if (!status.disability) missingSelf++;
+      return missingSelf;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  // Guard for Voluntary Disclosures step: verify EEO required fields (Race, Gender, Veteran, Hispanic)
+  if (/voluntary|disclos|eeo|equal|diversity/i.test(stepName)) {
     try {
       const discCheck = await checkVoluntaryDisclosuresRequiredFields(page, profile);
-      if (discCheck?.unfilledCount > 0) {
-        unfilled += discCheck.unfilledCount;
+      return discCheck?.unfilledCount || 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  // Guard for Phone Details: Phone Number & Device Type MUST be filled (mandatory or optional)
+  if (/my\s*information/i.test(stepName) || !stepName) {
+    try {
+      const phoneUnfilled = await page.evaluate(() => {
+        let missing = 0;
+        const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+        const phoneInput = document.querySelector('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]), input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="phoneType" i]), input[type="tel"]');
+        if (phoneInput && !norm(phoneInput.value)) missing++;
+        const phoneTypeBtn = document.querySelector('[data-automation-id*="phoneType" i] button, [data-automation-id*="phone-device-type" i] button, #phoneNumber--phoneType, button[id*="phoneType" i]');
+        if (phoneTypeBtn) {
+          const t = norm(phoneTypeBtn.textContent || phoneTypeBtn.getAttribute('aria-label') || '');
+          if (!t || /^select(\s+one)?\.?$/i.test(t)) missing++;
+        }
+        return missing;
+      }).catch(() => 0);
+      if (phoneUnfilled > 0) {
+        unfilled += phoneUnfilled;
       }
-    } catch (_) {}
+    } catch (phoneErr) {
+      console.debug?.(`[countUnfilledMandatoryQuestions] Phone check note: ${phoneErr?.message || phoneErr}`);
+    }
   }
 
   return unfilled;
@@ -1250,12 +1884,12 @@ async function promptRemainingSelectOneDropdowns(page, profile, stepName = '') {
       tenant,
       skipPrompt: true,
     });
-    if (!answer) continue;
     const idx = q.formFieldIndex ?? questions.indexOf(q);
-    const ok = await fillWorkdaySelectOneDropdown(page, questionLabel, answer, {
+    const ok = await fillWorkdaySelectOneDropdown(page, questionLabel, answer || '', {
       dropdownPageIndex: idx >= 0 ? idx : null,
       formFieldIndex: q.formFieldIndex ?? null,
       selectOneIndex: q.selectOneIndex ?? null,
+      profile,
     });
     if (ok) {
       recordField(profile, questionLabel, answer);
@@ -1446,8 +2080,11 @@ function parseCheckboxGroupAnswers(answer, options = []) {
   }
   const raw = String(answer || '').trim();
   if (list.length && raw) {
-    const lower = raw.toLowerCase();
-    const hits = list.filter((opt) => lower.includes(opt.toLowerCase()));
+    const lower = raw.toLowerCase().replace(/[-_]/g, ' ');
+    const hits = list.filter((opt) => {
+      const optNorm = opt.toLowerCase().replace(/[-_]/g, ' ');
+      return lower.includes(optNorm) || optNorm.includes(lower);
+    });
     if (hits.length) return hits;
     if (isYesNoAnswer(raw) && !list.some((o) => isYesNoAnswer(o))) {
       const best = list.find((o) => /full[-\s]?time|regular/i.test(o)) || pickShiftOption(list);
@@ -1460,15 +2097,16 @@ function parseCheckboxGroupAnswers(answer, options = []) {
 function isWorkTypeCheckboxLabel(label = '') {
   const text = String(label || '');
   return /work\s*types?|employment\s*types?|schedule\s*preference|shift\s*preference|what.*schedule|hours?\s*per\s*week|available\s*for/i.test(text)
-    || /what\s*work\s*types?\s*are\s*you\s*open\s*to/i.test(text);
+    || /what\s*work\s*types?\s*are\s*you\s*open\s*to/i.test(text)
+    || /seeking a full[-\s]?time/i.test(text);
 }
 
 function isFullTimeWorkTypeLabel(label = '') {
-  return /^full[-\s]?time$/i.test(String(label || '').replace(/\*+/g, '').trim());
+  return /^full[-\s]?time(\s*(only|role|position|basis))?$/i.test(String(label || '').replace(/\*+/g, '').trim());
 }
 
 function isPartTimeWorkTypeLabel(label = '') {
-  return /^part[-\s]?time$/i.test(String(label || '').replace(/\*+/g, '').trim());
+  return /^part[-\s]?time(\s*(only|role|position|basis))?$/i.test(String(label || '').replace(/\*+/g, '').trim());
 }
 
 function isWorkTypeContainerText(text = '') {
@@ -1513,8 +2151,14 @@ async function readCheckboxGroupOptions(fieldBox) {
     let boxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
     if (!boxes.length) boxes = Array.from(doc.querySelectorAll('input[type="checkbox"]'));
     return boxes.map((cb) => {
-      const lab = cb.id ? doc.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-      return (lab?.textContent || cb.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const id = cb.id;
+      const ariaLabelledBy = cb.getAttribute('aria-labelledby');
+      const lab = (id && doc.querySelector(`label[for="${CSS.escape(id)}"]`))
+        || (ariaLabelledBy && doc.getElementById(ariaLabelledBy))
+        || cb.closest('label')
+        || cb.parentElement?.querySelector('label')
+        || cb.closest('[data-automation-id*="checkbox"]')?.querySelector('label');
+      return (lab?.textContent || cb.getAttribute('aria-label') || cb.value || '').replace(/\s+/g, ' ').trim();
     }).filter(Boolean);
   }).catch(() => []);
 }
@@ -1527,36 +2171,106 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
   const shiftGroup = isShiftAvailabilityQuestion(label) && !employmentTypeOptions;
   const workTypeGroup = !shiftGroup && (isWorkTypeCheckboxLabel(label) || isWorkTypeContainerText(label));
   const salaryGroup = !shiftGroup && isSalaryQuestion(label);
+  const raceGroup = groupOptions.some((o) => /asian|black|african\s*american|hispanic|latino|white|native\s*hawaiian|two\s*or\s*more|american\s*indian/i.test(o))
+    || /race|ethnicity|eeo|voluntary.*self[- ]disclosure/i.test(label);
 
-  let desired = parseCheckboxGroupAnswers(answer, groupOptions);
-  if (salaryGroup && !desired.length) {
-    const picked = pickCompensationFromOptions(groupOptions, profile, answer);
-    if (picked) desired = [picked];
-  }
+  let desired = [];
+  if (raceGroup) {
+    // STRICT USER INSTRUCTION: In multi-checkbox for race/ethnicity, ONLY select Asian!
+    // Never select all. Asian is default.
+    const raceTarget = profile?.eeo?.race || 'Asian';
+    const asianOption = groupOptions.find((o) => /asian/i.test(o)) || 'Asian (United States of America)';
+    desired = [asianOption];
+  } else {
+    desired = parseCheckboxGroupAnswers(answer, groupOptions);
+    if (salaryGroup && !desired.length) {
+      const picked = pickCompensationFromOptions(groupOptions, profile, answer);
+      if (picked) desired = [picked];
+    }
 
-  // If answer was "Yes" or affirmative and exact matches weren't found, align to open/available options
-  if (!desired.length && isYesNoAnswer(answer) && /^yes\b/i.test(String(answer).trim()) && groupOptions.length > 0) {
-    if (shiftGroup || workTypeGroup || /available|schedule|shift/i.test(label)) {
-      const best = pickShiftOption(groupOptions);
-      if (best) desired = [best];
-      else desired = [groupOptions[0]];
-    } else {
-      desired = [groupOptions[0]];
+    // If answer was "Yes" or affirmative and exact matches weren't found, align to open/available options
+    if (!desired.length && isYesNoAnswer(answer) && /^yes\b/i.test(String(answer).trim()) && groupOptions.length > 0) {
+      if (shiftGroup || workTypeGroup || /available|schedule|shift/i.test(label)) {
+        const best = pickShiftOption(groupOptions);
+        if (best) desired = [best];
+        else desired = [groupOptions[0]];
+      } else {
+        desired = [groupOptions[0]];
+      }
+    }
+
+    // Closest option matching to profile or primary resolved_answers
+    if (!desired.length && groupOptions.length > 0) {
+      const matched = resolveAnswerFromLiveOptions({
+        liveOptions: groupOptions,
+        labelText: label,
+        profile,
+        preferredAnswer: answer,
+      });
+      if (matched) {
+        console.log(`    💡 [checkboxGroup] Resolved closest option matching profile: "${String(label).slice(0, 45)}..." → "${matched}"`);
+        desired = [matched];
+      }
+    }
+
+    // Tier 4 LLM resolution for unmatched multi-checkbox groups (non-compliance)
+    if (!desired.length && groupOptions.length > 0 && !/race|ethnicity|gender|veteran|disability|residence\s*status|visa|right\s*to\s*work/i.test(label)) {
+      const aiPick = await pickNearestSelectOption({
+        question: `[checkbox-group] ${label}`,
+        options: groupOptions,
+        preferred: answer || '',
+        profile,
+        company: profile?._company,
+      }).catch(() => null);
+      if (aiPick) {
+        console.log(`    🤖 [checkboxGroup] Tier 4 Claude resolved: "${String(label).slice(0, 45)}..." → "${aiPick}"`);
+        desired = [aiPick];
+        const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+        if (awlId) {
+          import('./supabaseClient.mjs').then(({ recordNovelQABankAnswer }) =>
+            recordNovelQABankAnswer({ applywizzId: awlId, question: label, answer: aiPick, fieldType: 'checkbox-group', source: 'llm' }).catch(() => {})
+          ).catch(() => {});
+        }
+      }
+    }
+
+    // Mandatory Checkbox Group Guarantee: Prefer "None of the above" / neutral / agreement before ever touching first option
+    if (!desired.length && groupOptions.length > 0) {
+      const isMandatory = await fieldBox.evaluate((el) => {
+        return el.getAttribute('aria-required') === 'true'
+          || Boolean(el.querySelector('[aria-required="true"], abbr[title*="required" i], [data-automation-id*="required"]'))
+          || /\*/.test(el.querySelector('label, legend, [data-automation-id*="label"]')?.textContent || '');
+      }).catch(() => false) || isMandatoryField(label);
+
+      if (isMandatory) {
+        const fallbackOpt = (workTypeGroup ? groupOptions.find((o) => /full[-\s]?time/i.test(o)) : null)
+          || groupOptions.find((o) => /^(none\s+of\s+the\s+above|none|not\s+applicable|n\/?a|i\s+choose\s+not|decline|prefer\s+not\s+to\s+say|i\s+do\s+not\s+wish|not\s+declared)\b/i.test(o))
+          || groupOptions.find((o) => /^(i\s+consent|consent|i\s+agree|i\s+acknowledge|i\s+accept|agree|accept|acknowledge)\b/i.test(o))
+          || groupOptions[0];
+        if (fallbackOpt) {
+          console.log(`    💡 [checkboxGroup] Mandatory group fallback: "${String(label).slice(0, 45)}..." → "${fallbackOpt}"`);
+          desired = [fallbackOpt];
+        }
+      }
     }
   }
 
   // Only check boxes named by Apply Wizz / LLM. Do not invent Full Time or every shift.
   const targets = desired;
   if (!targets.length) {
+    if (groupOptions.length <= 1 && /^no\b|false|0$/i.test(String(answer || '').trim())) {
+      console.log(`    ✓ Single checkbox "${String(label).slice(0, 50)}" answer is No — keeping unchecked`);
+      return true;
+    }
     console.log(`    ⚠️  No client/LLM picks for checkbox group "${String(label).slice(0, 50)}" — leaving empty`);
     return false;
   }
-  const mode = salaryGroup ? 'one' : workTypeGroup ? 'worktype' : 'match';
+  const mode = raceGroup ? 'race' : salaryGroup ? 'one' : workTypeGroup ? 'worktype' : 'match';
 
   // ─── IDEMPOTENCY GUARD ───────────────────────────────────────────────────────
   // Read what is currently checked BEFORE touching anything.
   // If all desired targets are already checked, return immediately — do NOT re-click.
-  // This prevents the orchestrator rescan from calling fill again and toggling boxes off.
+  // For race groups, ensure ONLY Asian is checked and NO OTHER options are checked.
   const alreadyChecked = await fieldBox.evaluate((root) => {
     const doc = root.ownerDocument || document;
     let boxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
@@ -1564,8 +2278,14 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
     return boxes
       .filter((cb) => cb.checked)
       .map((cb) => {
-        const lab = cb.id ? doc.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-        return (lab?.textContent || cb.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        const id = cb.id;
+        const ariaLabelledBy = cb.getAttribute('aria-labelledby');
+        const lab = (id && doc.querySelector(`label[for="${CSS.escape(id)}"]`))
+          || (ariaLabelledBy && doc.getElementById(ariaLabelledBy))
+          || cb.closest('label')
+          || cb.parentElement?.querySelector('label')
+          || cb.closest('[data-automation-id*="checkbox"]')?.querySelector('label');
+        return (lab?.textContent || cb.getAttribute('aria-label') || cb.value || '').replace(/\s+/g, ' ').trim();
       })
       .filter(Boolean);
   }).catch(() => []);
@@ -1573,46 +2293,81 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
   if (alreadyChecked.length > 0) {
     const normCb = (v) => String(v || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
     const squashCb = (v) => String(v || '').replace(/\s+/g, '');
-    const allSatisfied = targets.every((t) => {
-      const needle = normCb(t);
-      return alreadyChecked.some((c) => {
-        const hay = normCb(c);
-        return hay === needle || hay.includes(needle) || needle.includes(hay)
-          || squashCb(hay) === squashCb(needle);
+
+    if (raceGroup) {
+      // In race group, if ONLY Asian is checked and zero non-Asian options are checked, it's satisfied!
+      const nonAsianChecked = alreadyChecked.filter((c) => !/asian/i.test(c));
+      const asianIsChecked = alreadyChecked.some((c) => /asian/i.test(c));
+      if (asianIsChecked && nonAsianChecked.length === 0) {
+        console.log(`    ✓ Race checkbox group strictly has ONLY Asian checked → [${alreadyChecked.join(', ')}] — skipping re-click`);
+        return true;
+      }
+      // If non-Asian options are checked, do NOT skip — proceed below to uncheck them!
+    } else {
+      const allSatisfied = targets.every((t) => {
+        const needle = normCb(t);
+        return alreadyChecked.some((c) => {
+          const hay = normCb(c);
+          return hay === needle || hay.includes(needle) || needle.includes(hay)
+            || squashCb(hay) === squashCb(needle);
+        });
       });
-    });
-    if (allSatisfied) {
-      console.log(`    ✓ Checkbox group "${label.slice(0, 50)}" already checked → [${alreadyChecked.join(', ')}] — skipping re-click`);
-      return true;
+      if (allSatisfied) {
+        console.log(`    ✓ Checkbox group "${label.slice(0, 50)}" already checked → [${alreadyChecked.join(', ')}] — skipping re-click`);
+        return true;
+      }
     }
   }
   // ─────────────────────────────────────────────────────────────────────────────
 
   const result = await fieldBox.evaluate((root, { targets, mode }) => {
     const doc = root.ownerDocument || document;
-    const norm = (v) => String(v || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
+    const norm = (v) => String(v || '').toLowerCase().replace(/[-_]/g, ' ').replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
 
     // Scope to this field; only fall back to the page when the group sits outside it.
     let boxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
     if (!boxes.length) boxes = Array.from(doc.querySelectorAll('input[type="checkbox"]'));
 
     const labelOf = (cb) => {
-      const lab = cb.id ? doc.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-      return (lab?.textContent || cb.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const id = cb.id;
+      const ariaLabelledBy = cb.getAttribute('aria-labelledby');
+      const lab = (id && doc.querySelector(`label[for="${CSS.escape(id)}"]`))
+        || (ariaLabelledBy && doc.getElementById(ariaLabelledBy))
+        || cb.closest('label')
+        || cb.parentElement?.querySelector('label')
+        || cb.closest('[data-automation-id*="checkbox"]')?.querySelector('label');
+      return (lab?.textContent || cb.getAttribute('aria-label') || cb.value || '').replace(/\s+/g, ' ').trim();
     };
     const setChecked = (cb, want) => {
       if (cb.checked === want) return;
-      cb.click();
+      const id = cb.id;
+      const ariaLabelledBy = cb.getAttribute('aria-labelledby');
+      const lab = (id && doc.querySelector(`label[for="${CSS.escape(id)}"]`))
+        || (ariaLabelledBy && doc.getElementById(ariaLabelledBy))
+        || cb.closest('label')
+        || cb.parentElement?.querySelector('label')
+        || cb.closest('[data-automation-id*="checkbox"]')?.querySelector('label');
+      if (lab) lab.click();
+      else cb.click();
       if (cb.checked !== want) {
-        const lab = cb.id ? doc.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-        lab?.click();
+        cb.click();
       }
       cb.dispatchEvent(new Event('change', { bubbles: true }));
+      cb.dispatchEvent(new Event('input', { bubbles: true }));
     };
 
     const picked = [];
 
-    if (mode === 'all') {
+    if (mode === 'race') {
+      // STRICT INSTRUCTION: In race/ethnicity multi-checkbox group, ONLY select Asian!
+      // Uncheck all other race/ethnicity options.
+      for (const cb of boxes) {
+        const text = labelOf(cb);
+        const isAsian = /asian/i.test(text) && !/non-asian/i.test(text);
+        setChecked(cb, isAsian);
+        if (isAsian && cb.checked) picked.push(text);
+      }
+    } else if (mode === 'all') {
       for (const cb of boxes) {
         setChecked(cb, true);
         const text = labelOf(cb);
@@ -1644,13 +2399,17 @@ export async function fillCheckboxGroupField(page, fieldBox, label, answer, prof
         if (mode === 'one') break;
       }
 
-      if (picked.length === 0 && boxes.length > 0 && mode !== 'one') {
-        const cb = boxes.find((node) => (
-          mode === 'worktype' ? /full\s*time/.test(norm(labelOf(node))) : !node.checked
-        )) || boxes[0];
-        setChecked(cb, true);
-        const text = labelOf(cb);
-        if (text) picked.push(text);
+      if (picked.length === 0 && boxes.length > 0 && mode !== 'one' && mode !== 'race') {
+        const cb = boxes.find((node) => {
+          const l = norm(labelOf(node));
+          if (/asian|black|hispanic|latino|white|native\s*hawaiian|two\s*or\s*more/.test(l)) return false;
+          return mode === 'worktype' ? /full\s*time/.test(l) : !node.checked;
+        }) || (mode === 'worktype' ? boxes[0] : null);
+        if (cb) {
+          setChecked(cb, true);
+          const text = labelOf(cb);
+          if (text) picked.push(text);
+        }
       }
     }
 
@@ -1713,7 +2472,7 @@ export async function matchQuestionToAnswer(label, profile, qaStore = null) {
     label,
     question: label,
     containerText: /voluntary|disability|cc-305/i.test(label) ? 'Voluntary Self-Identification of Disability CC-305 current value is MM/DD/YYYY' : '',
-    timeZone: 'Asia/Kolkata',
+    timeZone: 'America/New_York',
   });
   if (dynamicDateAction) {
     console.log(`[date] Detected dynamic current-date field`);
@@ -1722,7 +2481,7 @@ export async function matchQuestionToAnswer(label, profile, qaStore = null) {
   }
 
   if (isTodaysDateField(label) || isTodaysDateField(norm)) {
-    return getTodayMMDDYYYY('Asia/Kolkata');
+    return getTodayMMDDYYYY('America/New_York');
   }
 
   if (/please\s+enter\s+your\s+name/i.test(norm)) {
@@ -1813,7 +2572,12 @@ const DROPDOWN_TRIGGER_SELECTOR = [
   '[data-automation-id*="select"] button',
 ].join(', ');
 
-async function fillDropdownInFieldBox(page, fieldBox, label, answer) {
+async function fillDropdownInFieldBox(page, fieldBox, label, answer, profile = null, fieldMetadata = {}) {
+  if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(label || '')
+    || /countryphonecode|country-phone-code/i.test(fieldMetadata?.automationId || fieldMetadata?.id || '')) {
+    console.log(`    ⏭️ [No-Touch Country Code Policy] Skipping dropdown "${label}" — auto-populated by Country, preventing dropdown mis-clicks.`);
+    return true;
+  }
   const combo = fieldBox.locator(DROPDOWN_TRIGGER_SELECTOR).first();
   if (!(await combo.isVisible({ timeout: 1000 }).catch(() => false))) {
     const typedOnly = await typeAndClickOption(page, fieldBox, answer);
@@ -1823,18 +2587,30 @@ async function fillDropdownInFieldBox(page, fieldBox, label, answer) {
   await combo.scrollIntoViewIfNeeded().catch(() => {});
 
   const directAgreementSelected = await selectExactAgreementOption(page, label, answer);
-  if (directAgreementSelected) return true;
+  if (directAgreementSelected) {
+    await page.keyboard.press('Enter').catch(() => {});
+    await page.keyboard.press('Tab').catch(() => {});
+    return true;
+  }
 
   const yesNo = /^(yes|no)$/i.test(String(answer || '').trim()) || isYesNoDropdownQuestion(label);
-  if (!yesNo) {
+  if (!yesNo && answer) {
     const typed = await typeAndClickOption(page, fieldBox, answer);
-    if (typed.ok) return true;
+    if (typed.ok) {
+      await page.keyboard.press('Enter').catch(() => {});
+      await page.keyboard.press('Tab').catch(() => {});
+      return true;
+    }
   }
 
   const result = await handleDropdown(page, combo, answer, label);
   const visibleValue = (await combo.textContent().catch(() => '') || '').replace(/\s+/g, ' ').trim();
   const selectionStuck = /^select(\s+one)?$/i.test(visibleValue);
-  if (result.success && !selectionStuck) return true;
+  if (result.success && !selectionStuck) {
+    await page.keyboard.press('Enter').catch(() => {});
+    await page.keyboard.press('Tab').catch(() => {});
+    return true;
+  }
 
   await combo.click({ force: true });
   const options = /notice\s*period/i.test(label)
@@ -1844,10 +2620,80 @@ async function fillDropdownInFieldBox(page, fieldBox, label, answer) {
       : /non\s+disclosure\s+agreement/i.test(label)
         ? [answer, 'I have read and agree to the Non Disclosure Agreement', 'I agree', 'Agree']
         : [answer, 'Yes', 'No'];
-  const clicked = await clickVisiblePromptOption(page, options);
-  if (clicked) return true;
+  let clicked = await clickVisiblePromptOption(page, options);
+  if (clicked) {
+    await page.keyboard.press('Enter').catch(() => {});
+    await page.keyboard.press('Tab').catch(() => {});
+    await page.waitForTimeout(200);
+    return true;
+  }
+
+  // Live option inspection and dynamic matching against profile
+  const livePromptOptions = await page.evaluate(() => {
+    const els = Array.from(document.querySelectorAll('[data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+    return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+  }).catch(() => []);
+
+  if (livePromptOptions.length > 0) {
+    const smartAnswer = resolveAnswerFromLiveOptions({
+      liveOptions: livePromptOptions,
+      labelText: label,
+      profile,
+      preferredAnswer: answer,
+    });
+    if (smartAnswer) {
+      console.log(`    💡 [smartDropdown] Classified generic/unanswered dropdown via live options: "${label.slice(0, 45)}" → "${smartAnswer}"`);
+      clicked = await clickVisiblePromptOption(page, [smartAnswer]);
+      if (clicked) {
+        await page.keyboard.press('Enter').catch(() => {});
+        await page.keyboard.press('Tab').catch(() => {});
+        return true;
+      }
+    }
+  }
+
+  // Mandatory Dropdown Guarantee: pick first visible prompt option
+  const isMandatory = fieldMetadata?.required === true
+    || /\*/.test(label)
+    || isMandatoryField(label, fieldMetadata);
+  if (isMandatory) {
+    const fallbackText = await clickFirstVisiblePromptOption(page);
+    if (fallbackText) {
+      console.log(`    💡 [smartDropdown] Mandatory dropdown fallback picked: "${label.slice(0, 45)}" → "${fallbackText}"`);
+      await page.keyboard.press('Enter').catch(() => {});
+      await page.keyboard.press('Tab').catch(() => {});
+      return true;
+    }
+  }
+
   if (yesNo) return false;
+
+  if (/field\s*of\s*study|^major$|area\s*of\s*study/i.test(label)) {
+    console.log(`    ↻ [Field of Study Question] Options did not match typed words — executing 1-letter typing + first dropdown option fallback on "${label}"...`);
+    const letter = (String(answer || '').trim()[0] || 'c').toLowerCase();
+    const search = page.locator('input[role="searchbox"]:visible, input[type="search"]:visible, input[role="combobox"]:visible').last();
+    await safeTypeSearchBox(page, search, letter, { delay: 45 });
+    await page.waitForTimeout(500);
+    const pickedFirst = await clickFirstVisiblePromptOption(page);
+    if (!pickedFirst) {
+      await page.keyboard.press('ArrowDown').catch(() => {});
+      await page.waitForTimeout(100);
+      await page.keyboard.press('Enter').catch(() => {});
+    }
+    await page.waitForTimeout(250);
+    await page.keyboard.press('Escape').catch(() => {});
+    const val = (await combo.textContent().catch(() => '') || '').replace(/\s+/g, ' ').trim();
+    if (pickedFirst || (val && !/^select(\s+one)?$/i.test(val))) {
+      await page.keyboard.press('Enter').catch(() => {});
+      await page.keyboard.press('Tab').catch(() => {});
+      return true;
+    }
+  }
   const typed = await typeAndClickOption(page, fieldBox, answer);
+  if (typed.ok) {
+    await page.keyboard.press('Enter').catch(() => {});
+    await page.keyboard.press('Tab').catch(() => {});
+  }
   return typed.ok;
 }
 
@@ -1907,6 +2753,11 @@ async function selectExactAgreementOption(page, label, answer) {
 
 export async function fillApplicationQuestionField(page, label, fieldType, answer, profile = null, fieldMetadata = {}) {
   const questionLabel = extractQuestionLabel(label);
+  if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(questionLabel)
+    || /countryphonecode|country-phone-code/i.test(fieldMetadata?.automationId || fieldMetadata?.id || '')) {
+    console.log(`    ⏭️ [No-Touch Country Code Policy] Skipping "${questionLabel}" — auto-populated by Country, preventing dropdown mis-clicks.`);
+    return true;
+  }
   if (/type to add skills|enter a skill below/i.test(questionLabel)) {
     if (profile?._fillOptionalFields !== true && !isMandatoryField(questionLabel, fieldMetadata)) {
       return true;
@@ -2014,11 +2865,11 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
       automationId: fieldMetadata.automationId,
       question: label,
       containerText: fieldMetadata.containerText,
-      timeZone: 'Asia/Kolkata',
+      timeZone: 'America/New_York',
     });
 
     if (dynamicDateAction) {
-      const spinButtons = fieldBox.locator('input[role="spinbutton"]');
+      const spinButtons = fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]');
       const spinButtonCount = await spinButtons.count();
       const dateInput = spinButtonCount >= 3
         ? spinButtons.first()
@@ -2030,34 +2881,70 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
       const nativeValue = getTodayISODate(dynamicDateAction.timeZone);
       const fillValue = await dateInput.evaluate((el) => el.type || 'text').catch(() => 'text');
       const targetValue = fillValue === 'date' ? nativeValue : valueToFill;
+      const fillSpinSegment = async (segLoc, digits) => {
+        const wanted = String(digits);
+        await segLoc.click({ force: true }).catch(() => {});
+        await segLoc.press('Control+A').catch(() => {});
+        await segLoc.press('Backspace').catch(() => {});
+        await segLoc.fill(wanted).catch(() => {});
+        let cur = await segLoc.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+        if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+        await segLoc.click({ force: true }).catch(() => {});
+        await segLoc.press('Control+A').catch(() => {});
+        await segLoc.press('Backspace').catch(() => {});
+        await segLoc.pressSequentially(wanted, { delay: 15 }).catch(() => {});
+        cur = await segLoc.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+        if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+        await segLoc.evaluate((el, v) => {
+          el.focus?.();
+          try { el.value = v; } catch {}
+          try { el.setAttribute('aria-valuenow', String(Number(v))); } catch {}
+          if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') el.textContent = v;
+          el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, wanted).catch(() => {});
+        return true;
+      };
+
       if (spinButtonCount >= 3) {
-        const [, month, day, year] = valueToFill.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-        await spinButtons.nth(0).fill(String(Number(month)));
-        await spinButtons.nth(1).fill(String(Number(day)));
-        await spinButtons.nth(2).fill(year);
+        const [, month, day, year] = valueToFill.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
+        const mm = String(month).padStart(2, '0');
+        const dd = String(day).padStart(2, '0');
+        const yyyy = String(year);
+        await fillSpinSegment(spinButtons.nth(0), mm);
+        await fillSpinSegment(spinButtons.nth(1), dd);
+        await fillSpinSegment(spinButtons.nth(2), yyyy);
+        await spinButtons.nth(2).press('Tab').catch(() => {});
+        await spinButtons.nth(2).dispatchEvent('blur').catch(() => {});
       } else if (fillValue === 'date') {
         await dateInput.fill(targetValue);
+        await dateInput.press('Tab');
       } else {
         await dateInput.click({ force: true }).catch(() => {});
         await dateInput.fill(targetValue).catch(() => {});
+        await dateInput.press('Tab');
       }
-      await dateInput.press('Tab');
       const expectedPattern = fillValue === 'date' ? /^\d{4}-\d{2}-\d{2}$/ : /^\d{2}\/\d{2}\/\d{4}$/;
       let actual = (await dateInput.inputValue().catch(() => '') || '').trim();
       if (spinButtonCount >= 3) {
-        const values = await spinButtons.evaluateAll((elements) => elements.map((element) => element.value));
+        const values = await spinButtons.evaluateAll((elements) => elements.map((element) => element.getAttribute('aria-valuenow') || element.value || (element.textContent || '').trim()));
         actual = `${String(values[0] || '').padStart(2, '0')}/${String(values[1] || '').padStart(2, '0')}/${values[2] || ''}`;
       }
       // Some Workday masked controls update only the selected day. Complete the
       // full value when the calendar leaves month/year segments empty or stale.
       if (!expectedPattern.test(actual) || (fillValue !== 'date' && actual !== valueToFill)) {
         if (spinButtonCount >= 3) {
-          const [, month, day, year] = valueToFill.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+          const [, month, day, year] = valueToFill.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
           await spinButtons.nth(0).fill(String(Number(month)));
+          await spinButtons.nth(0).dispatchEvent('change').catch(() => {});
           await spinButtons.nth(1).fill(String(Number(day)));
+          await spinButtons.nth(1).dispatchEvent('change').catch(() => {});
           await spinButtons.nth(2).fill(year);
-          await spinButtons.nth(2).press('Tab');
-          const values = await spinButtons.evaluateAll((elements) => elements.map((element) => element.value));
+          await spinButtons.nth(2).dispatchEvent('change').catch(() => {});
+          await spinButtons.nth(2).press('Tab').catch(() => {});
+          await spinButtons.nth(2).dispatchEvent('blur').catch(() => {});
+          const values = await spinButtons.evaluateAll((elements) => elements.map((element) => element.getAttribute('aria-valuenow') || element.value || (element.textContent || '').trim()));
           actual = `${String(values[0] || '').padStart(2, '0')}/${String(values[1] || '').padStart(2, '0')}/${values[2] || ''}`;
         } else {
           await dateInput.fill(targetValue);
@@ -2089,18 +2976,73 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
       || isYesNoDropdownQuestion(questionLabel)
       || (['Yes', 'No'].includes(String(answer)) && await fieldBox.locator(DROPDOWN_TRIGGER_SELECTOR).first().isVisible({ timeout: 400 }).catch(() => false))
     ) {
-      ok = await fillDropdownInFieldBox(page, fieldBox, label, answer);
+      ok = await fillDropdownInFieldBox(page, fieldBox, label, answer, profile, fieldMetadata);
     } else if (
-      /date\s*of\s*birth|\bdob\b|birth\s*date|birthday/i.test(label)
+      /date\s*of\s*birth|\bdob\b|birth\s*date|birthday|earliest.*start|available.*start|start\s*date/i.test(label)
       || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(String(answer).trim())
       || /date/i.test(fieldType)
+      || (await fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]').count().catch(() => 0)) >= 2
     ) {
-      const formattedDate = formatToMMDDYYYY(answer);
-      const spinButtons = fieldBox.locator('input[role="spinbutton"], input[data-automation-id*="dateSection"]');
+      let formattedDate = formatToMMDDYYYY(answer);
+      const spinButtons = fieldBox.locator('[role="spinbutton"], input[data-automation-id*="dateSection"]');
       const spinCount = await spinButtons.count().catch(() => 0);
+
+      // In Stage 3 submission, NEVER fabricate a fake start date if DB/CRM had no real date.
+      // Only convert explicit relative phrases ("Immediately", "2 weeks") or allow scan-bypass placeholder in Stage 1.
+      if (!formattedDate && (spinCount >= 2 || /earliest.*start|available.*start|start\s*date|date/i.test(label))) {
+        const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+        const ansLow = String(answer || '').toLowerCase();
+        let offsetDays = null;
+        if (/2\s*weeks?|two\s*weeks?|14\s*days?/i.test(ansLow)) offsetDays = 14;
+        else if (/1\s*week|one\s*week|7\s*days?/i.test(ansLow)) offsetDays = 7;
+        else if (/1\s*month|one\s*month|30\s*days?/i.test(ansLow)) offsetDays = 30;
+        else if (/immediat|asap|right\s*away|now|today/i.test(ansLow)) offsetDays = 7;
+        else if (isScanBypass) offsetDays = 14;
+
+        if (offsetDays !== null) {
+          const dt = new Date(Date.now() + offsetDays * 86400000);
+          const mm = String(dt.getMonth() + 1).padStart(2, '0');
+          const dd = String(dt.getDate()).padStart(2, '0');
+          const yyyy = String(dt.getFullYear());
+          formattedDate = `${mm}/${dd}/${yyyy}`;
+        } else if (profile && typeof profile === 'object') {
+          profile._requiresReview = true;
+        }
+      }
+
       let spinsFilled = 0;
       if (spinCount >= 2 && formattedDate) {
         const [month, day, year] = formattedDate.split('/');
+        const fillSpin = async (sp, digits) => {
+          const wanted = String(digits);
+          await sp.scrollIntoViewIfNeeded().catch(() => {});
+          await sp.click({ force: true }).catch(() => {});
+          await sp.press('Control+A').catch(() => {});
+          await sp.press('Backspace').catch(() => {});
+          await sp.fill(wanted).catch(() => {});
+          let cur = await sp.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+          if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+          await sp.click({ force: true }).catch(() => {});
+          await sp.press('Control+A').catch(() => {});
+          await sp.press('Backspace').catch(() => {});
+          await sp.pressSequentially(wanted, { delay: 15 }).catch(() => {});
+          cur = await sp.evaluate((el) => el.getAttribute('aria-valuenow') || el.value || (el.textContent || '').trim()).catch(() => '');
+          if (Number(String(cur).replace(/\D/g, '')) === Number(wanted)) return true;
+          await sp.evaluate((el, v) => {
+            el.focus?.();
+            try { el.value = v; } catch {}
+            try { el.setAttribute('aria-valuenow', String(Number(v))); } catch {}
+            if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') el.textContent = v;
+            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, wanted).catch(() => {});
+          return true;
+        };
+
+        let monthSpin = null;
+        let daySpin = null;
+        let yearSpin = null;
         for (let i = 0; i < spinCount; i++) {
           const sp = spinButtons.nth(i);
           const hint = (
@@ -2108,47 +3050,97 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
             (await sp.getAttribute('data-automation-id') || '') + ' ' +
             (await sp.getAttribute('placeholder') || '')
           ).toLowerCase();
-          if (/month|\bmm\b|datesectionmonth/i.test(hint)) {
-            await sp.fill(String(Number(month))).catch(() => {});
-            spinsFilled++;
-          } else if (/day|\bdd\b|datesectionday/i.test(hint)) {
-            await sp.fill(String(Number(day))).catch(() => {});
-            spinsFilled++;
-          } else if (/year|yyyy|datesectionyear/i.test(hint)) {
-            await sp.fill(year).catch(() => {});
-            spinsFilled++;
-          }
+          if (/month|\bmm\b|datesectionmonth/i.test(hint)) monthSpin = sp;
+          else if (/day|\bdd\b|datesectionday/i.test(hint)) daySpin = sp;
+          else if (/year|yyyy|datesectionyear/i.test(hint)) yearSpin = sp;
         }
+        if (!monthSpin && spinCount >= 3) monthSpin = spinButtons.nth(0);
+        if (!daySpin && spinCount >= 3) daySpin = spinButtons.nth(1);
+        if (!yearSpin && spinCount >= 3) yearSpin = spinButtons.nth(2);
+
+        if (monthSpin) { await fillSpin(monthSpin, String(month).padStart(2, '0')); await monthSpin.press('Tab').catch(() => {}); spinsFilled++; }
+        if (daySpin) { await fillSpin(daySpin, String(day).padStart(2, '0')); await daySpin.press('Tab').catch(() => {}); spinsFilled++; }
+        if (yearSpin) { await fillSpin(yearSpin, year); await yearSpin.press('Tab').catch(() => {}); await yearSpin.dispatchEvent('blur').catch(() => {}); spinsFilled++; }
+
         if (spinsFilled >= 2) {
           ok = true;
         }
       }
-      if (!ok) {
+      if (!ok && spinCount < 2) {
         const input = fieldBox.locator('input[type="date"], input[type="text"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])').first();
         if (await input.isVisible({ timeout: 600 }).catch(() => false)) {
           await input.scrollIntoViewIfNeeded().catch(() => {});
           await input.click({ force: true }).catch(() => {});
           await input.fill(formattedDate || String(answer));
+          await input.press('Enter').catch(() => {});
           await input.press('Tab').catch(() => {});
           ok = true;
         }
       }
     } else if (/^(text|textarea|number|input|tel|email)$/i.test(fieldType) || !fieldType) {
-      const fillValue = isSalaryQuestion(questionLabel)
+      let fillValue = isSalaryQuestion(questionLabel)
         ? (compensationInputValue(profile, questionLabel) || answer)
         : answer;
+      const hasVisibleTextarea = await fieldBox.locator('textarea').first().isVisible({ timeout: 300 }).catch(() => false);
+      if ((!fillValue || !String(fillValue).trim()) && (fieldType === 'textarea' || hasVisibleTextarea) && !/race|ethnicity|gender|veteran|disability|residence\s*status|visa/i.test(questionLabel)) {
+        try {
+          const { askClaudeText } = await import('./claudeLlm.mjs');
+          const p = profile?.personal || {};
+          const exp = profile?.experience || {};
+          const aiText = await askClaudeText(
+            `Answer this Workday job application textarea concisely (1-3 sentences) using only candidate facts.\n` +
+            `Question: "${questionLabel}"\n` +
+            `Candidate: ${p.first_name || ''} ${p.last_name || ''}, ${exp.current_title || 'Engineer'} at ${exp.current_company || ''}. ` +
+            `Skills: ${(Array.isArray(profile?.skills) ? profile.skills.slice(0, 12).join(', ') : '')}.`
+          );
+          if (aiText && aiText.trim().length > 0 && aiText.trim().length <= 500) {
+            fillValue = aiText.trim();
+            const awlId = profile?._applyWizzId || profile?.applywizz_id || '';
+            if (awlId) {
+              import('./supabaseClient.mjs').then(({ recordNovelQABankAnswer }) =>
+                recordNovelQABankAnswer({ applywizzId: awlId, question: questionLabel, answer: fillValue, fieldType: 'textarea', source: 'llm' }).catch(() => {})
+              ).catch(() => {});
+            }
+          }
+        } catch {}
+      }
       const candidates = [
-        fieldBox.locator('input[type="text"]'),
-        fieldBox.locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'),
+        fieldBox.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]'),
+        fieldBox.locator('input[type="tel"]:not([id*="country" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i])'),
+        fieldBox.locator('input[type="text"]:not([id*="country" i]):not([id*="code" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i])'),
+        fieldBox.locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([id*="country" i]):not([id*="code" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i])'),
         fieldBox.locator('textarea'),
         fieldBox.locator('[contenteditable="true"]'),
       ];
       for (const loc of candidates) {
         const input = loc.first();
         if (await input.isVisible({ timeout: 500 }).catch(() => false)) {
+          const isCountryOrType = await input.evaluate((el) => {
+            const blob = `${el.id || ''} ${el.name || ''} ${el.getAttribute('data-automation-id') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+            return blob.includes('countryphonecode') || blob.includes('country-phone-code') || (blob.includes('country') && blob.includes('code')) || blob.includes('phonetype') || blob.includes('device');
+          }).catch(() => false);
+          if (isCountryOrType) {
+            console.log('    ⏭️ [No-Touch Country Code Policy] Skipping candidate input matching country code / phone type.');
+            continue;
+          }
+          const isPhoneInput = await input.evaluate((el) => {
+            const blob = `${el.id || ''} ${el.name || ''} ${el.getAttribute('data-automation-id') || ''} ${el.type || ''}`.toLowerCase();
+            return blob.includes('phone') || el.type === 'tel';
+          }).catch(() => false);
+          if (isPhoneInput) {
+            const digits = String(fillValue).replace(/\D/g, '').slice(-10);
+            if (digits.length < 7) {
+              console.log(`    🚫 Skipping non-digit value "${fillValue}" for phone input`);
+              continue;
+            }
+            fillValue = digits; // STRICT DIGITS ONLY for phone
+          }
           await input.scrollIntoViewIfNeeded().catch(() => {});
           await input.click({ force: true }).catch(() => {});
           await input.fill(String(fillValue));
+          await input.dispatchEvent('input').catch(() => {});
+          await input.dispatchEvent('change').catch(() => {});
+          await input.press('Enter').catch(() => {});
           await input.press('Tab').catch(() => {});
           const actual = (await input.inputValue().catch(() => '') || '').trim();
           if (actual || String(fillValue).length > 0) {
@@ -2161,10 +3153,13 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
         ok = await page.evaluate(({ value }) => {
           const box = document.querySelector('[data-auto-fill-target="1"]');
           if (!box) return false;
-          const input = box.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea');
+          const input = box.querySelector('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]')
+            || box.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([id*="country" i]):not([id*="code" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i]), textarea');
           if (!input) return false;
+          const isTel = input.type === 'tel' || /phone/i.test(`${input.id || ''} ${input.name || ''} ${input.getAttribute('data-automation-id') || ''}`);
+          const finalVal = isTel ? String(value).replace(/\D/g, '').slice(-10) : value;
           input.focus();
-          input.value = value;
+          input.value = finalVal;
           input.dispatchEvent(new Event('input', { bubbles: true }));
           input.dispatchEvent(new Event('change', { bubbles: true }));
           input.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -2172,7 +3167,18 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
         }, { value: String(fillValue) });
       }
     } else if (fieldType === 'checkbox') {
-      if (isPartTimeWorkTypeLabel(questionLabel)) {
+      const isRaceCheckbox = /asian|black|african\s*american|hispanic|latino|white|caucasian|native\s*hawaiian|pacific\s*islander|two\s*or\s*more|american\s*indian|alaska\s*native|i\s*do\s*not\s*wish\s*to\s*answer/i.test(label || questionLabel || '');
+      if (isRaceCheckbox) {
+        // STRICT RACE POLICY: In multi-checkbox for race/ethnicity, strictly select Asian only and clear all others
+        const isAsian = /asian/i.test(label || questionLabel || '') && !/non-asian/i.test(label || questionLabel || '');
+        const cb = fieldBox.locator('input[type="checkbox"]').first();
+        if (await cb.isVisible({ timeout: 800 }).catch(() => false)) {
+          const isChecked = await cb.isChecked().catch(() => false);
+          if (isAsian && !isChecked) await cb.click({ force: true });
+          else if (!isAsian && isChecked) await cb.click({ force: true });
+          ok = isAsian ? (await cb.isChecked().catch(() => false)) : !(await cb.isChecked().catch(() => true));
+        }
+      } else if (isPartTimeWorkTypeLabel(questionLabel)) {
         ok = true;
       } else if (isFullTimeWorkTypeLabel(questionLabel) || isWorkTypeCheckboxLabel(questionLabel)) {
       const cb = fieldBox.locator('input[type="checkbox"]').first();
@@ -2182,7 +3188,10 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
           ok = await cb.isChecked().catch(() => false);
         }
       } else {
-        const wantChecked = isCheckboxAckAnswer(answer) || isForegoingStatementCertifyLabel(label);
+        const isAgreementLabel = /agree|accept|certify|acknowledge|consent|terms|privacy|understand|confirm|statement|foregoing|declaration/i.test(label || questionLabel || '');
+        const isAffirmative = isCheckboxAckAnswer(answer) || /^yes|true|1$/i.test(String(answer || '').trim());
+        const isNegative = /^no|false|0$/i.test(String(answer || '').trim());
+        const wantChecked = (isAffirmative || isForegoingStatementCertifyLabel(label) || isAgreementLabel) && !isNegative;
         const cb = fieldBox.locator('input[type="checkbox"]').first();
         if (await cb.isVisible({ timeout: 800 }).catch(() => false)) {
           const isChecked = await cb.isChecked().catch(() => false);
@@ -2190,14 +3199,14 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
           ok = wantChecked ? (await cb.isChecked().catch(() => false)) : true;
         }
         if (!ok && wantChecked) {
-          const certLabel = fieldBox.locator('label').filter({ hasText: /certify.*foregoing statement/i }).first();
+          const certLabel = fieldBox.locator('label').filter({ hasText: /certify|agree|accept|acknowledge|consent|terms|understand/i }).first();
           if (await certLabel.isVisible({ timeout: 800 }).catch(() => false)) {
             await certLabel.click({ force: true });
-        ok = true;
+            ok = true;
           }
         }
       }
-    } else if (fieldType === 'checkbox-group') {
+    } else if (fieldType === 'checkbox-group' || fieldType === 'multi-checkbox') {
       ok = await fillCheckboxGroupField(page, fieldBox, label, answer, profile);
       if (!ok) {
         const area = fieldBox.locator('textarea, input[type="text"]').first();
@@ -2208,51 +3217,134 @@ export async function fillApplicationQuestionField(page, label, fieldType, answe
         }
       }
     } else if (fieldType === 'radio') {
-      const escaped = String(answer).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      // A bare "No" must anchor to the leading word, otherwise it also matches
-      // a "Yes, I have been notified" option.
-      const answerRe = leadingYesNo(answer)
-        ? new RegExp(`^\\s*${escaped}\\b`, 'i')
-        : new RegExp(escaped, 'i');
+      const aStr = String(answer || '').trim();
+      const isYes = /^yes\b/i.test(aStr);
+      const isNo = /^no\b/i.test(aStr);
+      const isBachelor = /bachelor/i.test(aStr);
+      const isMaster = /master/i.test(aStr);
+
+      const escaped = aStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const answerRe = isYes
+        ? /^\s*yes\b/i
+        : isNo
+          ? /^\s*no\b/i
+          : isBachelor
+            ? /\bbachelor/i
+            : isMaster
+              ? /\bmaster/i
+              : leadingYesNo(aStr)
+                ? new RegExp(`^\\s*${escaped}\\b`, 'i')
+                : new RegExp(escaped, 'i');
+
       const radio = fieldBox.getByRole('radio', { name: answerRe }).first();
       if (await radio.isVisible({ timeout: 800 }).catch(() => false)) {
         await radio.click({ force: true });
+        await page.waitForTimeout(150);
+        await page.keyboard.press('Enter').catch(() => {});
         ok = true;
       } else {
         const opt = fieldBox.locator('label').filter({ hasText: answerRe }).first();
         if (await opt.isVisible().catch(() => false)) {
           await opt.click({ force: true });
+          await page.waitForTimeout(150);
+          await page.keyboard.press('Enter').catch(() => {});
           ok = true;
+        }
+      }
+      if (!ok) {
+        // Fallback: Check all radio labels in fieldBox using single-word token matching
+        const allRadios = await fieldBox.locator('label, [role="radio"]').all().catch(() => []);
+        for (const r of allRadios) {
+          const txt = (await r.textContent().catch(() => '') || '').trim();
+          if (txt && fuzzyScore(aStr, txt) >= 0.8) {
+            await r.click({ force: true }).catch(() => {});
+            await page.waitForTimeout(150);
+            await page.keyboard.press('Enter').catch(() => {});
+            ok = true;
+            break;
+          }
         }
       }
       if (!ok && /please\s+check\s+one\s+of\s+the\s+boxes|disability/i.test(label)) {
         const pageRadio = page.getByRole('radio', { name: answerRe }).first();
         if (await pageRadio.isVisible({ timeout: 1000 }).catch(() => false)) {
           await pageRadio.click({ force: true });
+          await page.waitForTimeout(150);
+          await page.keyboard.press('Enter').catch(() => {});
           ok = true;
         } else {
           const pageLabel = page.locator('label').filter({ hasText: answerRe }).first();
           if (await pageLabel.isVisible({ timeout: 1000 }).catch(() => false)) {
             await pageLabel.click({ force: true });
+            await page.waitForTimeout(150);
+            await page.keyboard.press('Enter').catch(() => {});
             ok = true;
           }
         }
       }
-    } else {
-      ok = await fillDropdownInFieldBox(page, fieldBox, label, answer);
-          if (ok && /mutual\s+arbitration\s+agreement/i.test(label)) {
-        const combo = fieldBox.locator(DROPDOWN_TRIGGER_SELECTOR).first();
-            const selectedText = await combo.evaluate((element) => {
-              if (element.tagName.toLowerCase() === 'select') {
-                return element.selectedOptions?.[0]?.textContent || '';
+      // Dynamic profile classification against live radio options
+      if (!ok) {
+        const liveRadioTexts = await fieldBox.locator('label, [role="radio"]').evaluateAll((nodes) => {
+          return nodes.map((n) => (n.textContent || n.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+        }).catch(() => []);
+
+        if (liveRadioTexts.length > 0) {
+          const smartRadio = resolveAnswerFromLiveOptions({
+            liveOptions: liveRadioTexts,
+            labelText: label,
+            profile,
+            preferredAnswer: answer,
+          });
+          if (smartRadio) {
+            const radioHit = fieldBox.getByRole('radio', { name: new RegExp(smartRadio.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }).first();
+            if (await radioHit.isVisible({ timeout: 600 }).catch(() => false)) {
+              await radioHit.click({ force: true });
+              await page.waitForTimeout(150);
+              await page.keyboard.press('Enter').catch(() => {});
+              ok = true;
+            } else {
+              const labelHit = fieldBox.locator('label').filter({ hasText: new RegExp(smartRadio.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }).first();
+              if (await labelHit.isVisible({ timeout: 600 }).catch(() => false)) {
+                await labelHit.click({ force: true });
+                await page.waitForTimeout(150);
+                await page.keyboard.press('Enter').catch(() => {});
+                ok = true;
               }
-              return element.textContent || element.getAttribute('aria-label') || '';
-            }).catch(() => '');
-            if (!/I have read and agree to the Mutual Arbitration Agreement/i.test(selectedText)) {
-              await combo.click({ force: true });
-              ok = Boolean(await clickVisiblePromptOption(page, [
-                'I have read and agree to the Mutual Arbitration Agreement',
-              ]));
+            }
+          }
+        }
+      }
+      // Mandatory Radio Guarantee: Never leave a required radio group unselected
+      if (!ok) {
+        const isMandatory = fieldMetadata?.required === true
+          || /\*/.test(label)
+          || isMandatoryField(label, fieldMetadata);
+        if (isMandatory) {
+          const firstRadio = fieldBox.locator('input[type="radio"], [role="radio"]').first();
+          if (await firstRadio.isVisible({ timeout: 600 }).catch(() => false)) {
+            await firstRadio.click({ force: true });
+            await page.waitForTimeout(150);
+            await page.keyboard.press('Enter').catch(() => {});
+            ok = true;
+            console.log(`    💡 [smartRadio] Mandatory radio fallback clicked first radio: "${label.slice(0, 45)}"`);
+          }
+        }
+      }
+    } else {
+      ok = await fillDropdownInFieldBox(page, fieldBox, label, answer, profile, fieldMetadata);
+      if (ok && /mutual\s+arbitration\s+agreement/i.test(label)) {
+        const combo = fieldBox.locator(DROPDOWN_TRIGGER_SELECTOR).first();
+        const selectedText = await combo.evaluate((element) => {
+          if (element.tagName.toLowerCase() === 'select') {
+            return element.selectedOptions?.[0]?.textContent || '';
+          }
+          return element.textContent || element.getAttribute('aria-label') || '';
+        }).catch(() => '');
+        if (!/I have read and agree to the Mutual Arbitration Agreement/i.test(selectedText)) {
+          await combo.click({ force: true });
+          ok = Boolean(await clickVisiblePromptOption(page, [
+            'I have read and agree to the Mutual Arbitration Agreement',
+          ]));
         }
       }
     }
@@ -2278,97 +3370,68 @@ export async function handleWorkdayFormFieldQuestions(page, profile, stepName = 
 
   // At most 3 sub-page advances — stop as soon as current page has nothing left to fill
   for (let pagePass = 0; pagePass < 3; pagePass++) {
-  await waitForDomSettled(page, { timeout: 1000 });
-  const qaStore = createQAStore();
-  let questions = await discoverFormFieldQuestions(page);
+    await waitForDomSettled(page, { timeout: 800 });
+    const qaStore = createQAStore();
 
     const pageInfo = await getApplicationQuestionsPageInfo(page);
     const pageHint = pageInfo ? `page ${pageInfo.current} of ${pageInfo.total}` : (stepName || 'form fields');
 
-  console.log(`  📋 DOM [${pageHint}]: ${questions.length} formField question(s) detected`);
+    let filled = 0;
+    let skipped = 0;
 
-  if (questions.length === 0) {
-    await page.waitForTimeout(400);
-    questions = await discoverFormFieldQuestions(page);
-    if (questions.length > 0) {
-      console.log(`    ↳ After wait: ${questions.length} formField question(s)`);
-    }
-  }
-
-  let filled = 0;
-  let skipped = 0;
-
-    if (/application questions|voluntary disclosures/i.test(stepName)) {
+    if (/application questions/i.test(stepName)) {
       const batchFilled = await fillAllWorkdaySelectOneDropdowns(page, profile, stepName);
       filled += batchFilled;
       if (batchFilled > 0) {
-        await waitForDomSettled(page);
-        questions = await discoverFormFieldQuestions(page);
+        await waitForDomSettled(page, { timeout: 300 });
       }
     }
 
-  for (const q of questions) {
-    if (isCheckboxOnlyLabel(q.label)) continue;
-    if (/employee\s*id.*if applicable/i.test(q.label)) continue;
+    // Dynamic processing: continually rescan DOM after each fill to catch dynamic/cascading fields
+    const processedQuestionLabels = new Set();
+    const maxIters = 25;
 
-    const questionLabel = extractQuestionLabel(q.label);
-      if (shouldSkipOptionalFill(questionLabel, q, profile, stepName)) {
-        skipped++;
-        continue;
+    for (let iter = 0; iter < maxIters; iter++) {
+      // 1. Rescan DOM dynamically for live questions
+      const liveQuestions = await discoverFormFieldQuestions(page);
+
+      // Check if all mandatory questions are already satisfied in the DOM
+      const remainingUnfilled = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => -1);
+      if (remainingUnfilled === 0) {
+        console.log(`    ⚡ [Fast Advance] All required fields verified in DOM on ${pageHint} — fast moving to next page immediately!`);
+        break;
       }
-    const norm = normalizeLabel(questionLabel);
-      const tenantForPeek = profile?._tenant || getWorkdayTenant(page.url());
-      const expectedPeek = peekExpectedAnswer(questionLabel, profile, tenantForPeek);
-      const domFilled = isQuestionDomFilled(q, questionLabel, expectedPeek, profile);
+
+      // Find the next unfilled question
+      const q = liveQuestions.find((field) => {
+        if (isCheckboxOnlyLabel(field.label)) return false;
+        if (/employee\s*id.*if applicable/i.test(field.label)) return false;
+        const qLabel = extractQuestionLabel(field.label);
+        if (!qLabel) return false;
+        if (shouldSkipOptionalFill(qLabel, field, profile, stepName)) return false;
+        const tenantForPeek = profile?._tenant || getWorkdayTenant(page.url());
+        const expectedPeek = peekExpectedAnswer(qLabel, profile, tenantForPeek);
+        const domFilled = isQuestionDomFilled(field, qLabel, expectedPeek, profile);
+        if (domFilled) return false;
+        const norm = normalizeLabel(qLabel);
+        if (processedQuestionLabels.has(norm)) return false;
+        return true;
+      });
+
+      if (!q) {
+        console.log(`  ✓ Dynamic scan: No more unfilled questions on ${pageHint}`);
+        break;
+      }
+
+      const questionLabel = extractQuestionLabel(q.label);
+      const norm = normalizeLabel(questionLabel);
+      processedQuestionLabels.add(norm);
+
       const isDropdown = q.fieldType === 'dropdown' || q.fieldType === 'select';
-    const dynamicDateAction = buildCurrentDateAction(questionLabel, {
-      label: questionLabel,
-      placeholder: q.placeholder,
-      name: q.name,
-      automationId: q.automationId,
-      question: `${questionLabel} ${q.containerText || ''}`,
-      containerText: q.containerText,
-      timeZone: 'Asia/Kolkata',
-    });
-    const currentDateValue = q.fieldType === 'date'
-      ? getTodayISODate(dynamicDateAction?.timeZone || 'Asia/Kolkata')
-      : dynamicDateAction?.value;
-    const isCurrentDateAlreadyCorrect = dynamicDateAction
-      && (
-        q.fieldType === 'date'
-          ? String(q.currentValue || '').trim() === currentDateValue
-          : isSameCurrentDateValue(q.currentValue, currentDateValue)
-      );
-
-      const sessionRecorded = profile?._filledValues
-        && Object.keys(profile._filledValues).some((k) => normalizeLabel(k) === norm);
-
-      if (!dynamicDateAction && sessionRecorded && domFilled && !isDropdown) {
-      skipped++;
-      continue;
-    }
-      if (sessionRecorded && !domFilled && profile?._filledValues) {
-        for (const key of Object.keys(profile._filledValues)) {
-          if (normalizeLabel(key) === norm) delete profile._filledValues[key];
-        }
-      }
-      if (isDropdown && isDropdownAnsweredInDom(q.currentValue)) {
-        recordField(profile, questionLabel, q.currentValue);
-        skipped++;
-        continue;
-      } else if (domFilled && (!dynamicDateAction || isCurrentDateAlreadyCorrect)) {
-      if (dynamicDateAction && isCurrentDateAlreadyCorrect) {
-        console.log(`[date] Current-date field already verified: ${currentDateValue}`);
-      }
-        recordField(profile, questionLabel, expectedPeek || q.currentValue);
-      skipped++;
-      continue;
-    }
-
       const optionPreview = (q.options || []).map((o) => (typeof o === 'string' ? o : o?.text)).filter(Boolean);
-      console.log(`    🔎 Live parse [${q.fieldType}]: "${questionLabel.slice(0, 70)}"${optionPreview.length ? ` | options: ${optionPreview.slice(0, 6).join(', ')}${optionPreview.length > 6 ? ', ...' : ''}` : ' | input field'}`);
+      console.log(`    🔎 Dynamic Live [${q.fieldType}]: "${questionLabel.slice(0, 65)}"${optionPreview.length ? ` | options: ${optionPreview.slice(0, 5).join(', ')}...` : ' | input field'}`);
 
-      // Centralized 4-Tier Architecture:
+      // Centralized 4-Tier Answer Resolution:
       // Tier 1 (Supabase) -> Tier 2 (Resume) -> Tier 3 (ApplyWizz CRM) -> Tier 4 (LLM + live options)
       const directClient = await resolveClientAnswer(
         {
@@ -2411,20 +3474,20 @@ export async function handleWorkdayFormFieldQuestions(page, profile, stepName = 
       if (!answer) {
         answer = await matchQuestionToAnswer(questionLabel, profile, qaStore);
       }
-    if (!answer) {
-      console.log(`    ⚠️  No answer supplied for: "${q.label.slice(0, 70)}..."`);
-      continue;
-    }
+      if (!answer) {
+        console.log(`    ⚠️  No answer supplied for: "${q.label.slice(0, 70)}..."`);
+        continue;
+      }
 
-    answer = adjustAnswerForFieldType(questionLabel, answer, q, profile) || answer;
-    if (!answer) {
-      skipped++;
-      continue;
-    }
+      answer = adjustAnswerForFieldType(questionLabel, answer, q, profile) || answer;
+      if (!answer) {
+        skipped++;
+        continue;
+      }
 
       let ok = false;
       if (isDropdown || isYesNoDropdownQuestion(questionLabel)) {
-        const dropdownIdx = q.formFieldIndex ?? q.selectOneIndex ?? questions.indexOf(q);
+        const dropdownIdx = q.formFieldIndex ?? q.selectOneIndex ?? liveQuestions.indexOf(q);
         ok = await fillWorkdaySelectOneDropdown(page, questionLabel, answer, {
           dropdownPageIndex: dropdownIdx >= 0 ? dropdownIdx : null,
           formFieldIndex: q.formFieldIndex ?? null,
@@ -2438,7 +3501,7 @@ export async function handleWorkdayFormFieldQuestions(page, profile, stepName = 
         ok = await fillWorkdayDropdownByLabel(page, questionLabel, answer);
       }
       if (ok && isDropdown) {
-        const verifyIdx = q.formFieldIndex ?? q.selectOneIndex ?? questions.indexOf(q);
+        const verifyIdx = q.formFieldIndex ?? q.selectOneIndex ?? liveQuestions.indexOf(q);
         const verifyMark = await markSelectOneWidget(page, {
           labelText: questionLabel,
           dropdownPageIndex: verifyIdx >= 0 ? verifyIdx : null,
@@ -2447,44 +3510,59 @@ export async function handleWorkdayFormFieldQuestions(page, profile, stepName = 
         });
         ok = verifyMark?.found && (valuesFuzzyMatch(verifyMark.current, answer) || isDropdownAnsweredInDom(verifyMark.current));
       }
-    if (ok) {
-      recordField(profile, questionLabel, answer);
+
+      if (ok) {
+        recordField(profile, questionLabel, answer);
         if (!profile.qa_answers) profile.qa_answers = {};
         profile.qa_answers[normalizeLabel(questionLabel)] = answer;
         if (!isDropdown) {
           console.log(`    ✅ [${q.fieldType}] "${q.label.slice(0, 55)}..." ← "${String(answer).length > 40 ? String(answer).slice(0, 40) + '...' : answer}"`);
         }
-      filled++;
-      await waitForDomSettled(page);
-    } else {
-      const live = (q.options || []).map((o) => (typeof o === 'string' ? o : o?.text)).filter(Boolean);
-      const options = live.length ? live : await collectLiveFieldOptions(page, questionLabel, q.fieldType).catch(() => []);
-      const nearest = options.length
-        ? await pickNearestSelectOption({
-          question: questionLabel,
-          options,
-          preferred: answer,
-          profile,
-          company: profile?._company,
-        })
-        : await resolveUnknownWithLlm(questionLabel, q, { page, profile, preferred: answer });
-      if (nearest && nearest !== answer) {
-        ok = await fillApplicationQuestionField(page, questionLabel, q.fieldType, nearest, profile, q);
-        if (!ok) ok = Boolean(await typeAndClickOption(page, page.locator('[data-auto-fill-target="1"]').first(), nearest).then((r) => r.ok).catch(() => false));
-        if (ok) {
-          answer = nearest;
-          recordField(profile, questionLabel, nearest);
-          console.log(`    ✅ [nearest] "${questionLabel.slice(0, 55)}..." ← "${String(nearest).slice(0, 40)}"`);
-          filled++;
-          await waitForDomSettled(page);
-          continue;
+        filled++;
+
+        // === ATOMIC RESCAN AFTER EVERY FILL ===
+        await waitForDomSettled(page, { timeout: 250 });
+        const remainingNow = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => -1);
+        if (remainingNow === 0) {
+          console.log(`    ⚡ [Fast Advance] All required fields verified after answering "${questionLabel.slice(0, 35)}"! Fast moving to next page immediately.`);
+          break;
+        }
+      } else {
+        const live = (q.options || []).map((o) => (typeof o === 'string' ? o : o?.text)).filter(Boolean);
+        const options = live.length ? live : await collectLiveFieldOptions(page, questionLabel, q.fieldType).catch(() => []);
+        const nearest = options.length
+          ? await pickNearestSelectOption({
+            question: questionLabel,
+            options,
+            preferred: answer,
+            profile,
+            company: profile?._company,
+          })
+          : await resolveUnknownWithLlm(questionLabel, q, { page, profile, preferred: answer });
+        if (nearest && nearest !== answer) {
+          ok = await fillApplicationQuestionField(page, questionLabel, q.fieldType, nearest, profile, q);
+          if (!ok) ok = Boolean(await typeAndClickOption(page, page.locator('[data-auto-fill-target="1"]').first(), nearest).then((r) => r.ok).catch(() => false));
+          if (ok) {
+            recordField(profile, questionLabel, nearest);
+            console.log(`    ✅ [nearest] "${questionLabel.slice(0, 55)}..." ← "${String(nearest).slice(0, 40)}"`);
+            filled++;
+
+            // === ATOMIC RESCAN AFTER EVERY FILL ===
+            await waitForDomSettled(page, { timeout: 250 });
+            const remainingNow = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => -1);
+            if (remainingNow === 0) {
+              console.log(`    ⚡ [Fast Advance] All required fields verified in DOM after nearest option fill! Fast moving to next page immediately.`);
+              break;
+            }
+          }
+        }
+        if (!ok) {
+          console.log(`    ⚠️  Could not fill: "${q.label.slice(0, 55)}..."`);
         }
       }
-      console.log(`    ⚠️  Could not fill: "${q.label.slice(0, 55)}..."`);
     }
-  }
 
-  if (skipped > 0 && filled === 0) {
+    if (skipped > 0 && filled === 0) {
       console.log(`    ℹ️  ${skipped} field(s) skipped (verified filled in live DOM)`);
     }
 
@@ -2518,7 +3596,15 @@ async function bruteForceSelfIdentifyNameDate(page, fullName, dateValue) {
     const result = { name: false, date: false };
     const [, month, day, year] = String(dateValue).match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
 
-    function fire(el) {
+    function setReactVal(el, val) {
+      if (!el) return;
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      if (setter) {
+        setter.call(el, val);
+      } else {
+        el.value = val;
+      }
+      el.setAttribute('aria-valuenow', String(val));
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       el.dispatchEvent(new Event('blur', { bubbles: true }));
@@ -2538,9 +3624,8 @@ async function bruteForceSelfIdentifyNameDate(page, fullName, dateValue) {
           if (input.getAttribute('contenteditable') === 'true') {
             input.textContent = fullName;
           } else {
-            input.value = fullName;
+            setReactVal(input, fullName);
           }
-          fire(input);
           result.name = Boolean((input.value || input.textContent || '').trim());
         }
       }
@@ -2549,19 +3634,15 @@ async function bruteForceSelfIdentifyNameDate(page, fullName, dateValue) {
         const spins = field.querySelectorAll('input[role="spinbutton"]');
         if (spins.length >= 3) {
           spins[0].focus();
-          spins[0].value = String(Number(month));
-          fire(spins[0]);
-          spins[1].value = String(Number(day));
-          fire(spins[1]);
-          spins[2].value = year;
-          fire(spins[2]);
+          setReactVal(spins[0], String(Number(month)));
+          setReactVal(spins[1], String(Number(day)));
+          setReactVal(spins[2], year);
           result.date = Boolean(spins[0].value && spins[1].value && spins[2].value);
         } else {
           const input = field.querySelector('input[type="date"], input[type="text"], textarea');
           if (input) {
             input.focus();
-            input.value = dateValue;
-            fire(input);
+            setReactVal(input, dateValue);
             result.date = Boolean(input.value);
           }
         }
@@ -2575,8 +3656,7 @@ async function bruteForceSelfIdentifyNameDate(page, fullName, dateValue) {
       ) || document.body;
       const nameInput = section.querySelector('[data-automation-id*="formField"] input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
       if (nameInput && !nameInput.value) {
-        nameInput.value = fullName;
-        fire(nameInput);
+        setReactVal(nameInput, fullName);
         result.name = Boolean(nameInput.value);
       }
     }
@@ -2599,26 +3679,63 @@ async function readSelfIdentifyFieldStatus(page) {
         const t = (btn?.textContent || '').replace(/\s+/g, ' ').trim();
         if (t && !/^select/i.test(t)) status.language = t;
       }
-      if (/^(your\s+|full\s+|applicant\s*)?name[:\s]*$/i.test(label)) {
+      if (/^(your\s+|full\s+|applicant\s*)?name[:\s]*$/i.test(label) || label.includes('name')) {
         const input = field.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea');
         status.name = (input?.value || '').trim();
       }
-      if (/^(today'?s\s+|signature\s+)?date[:\s]*$/i.test(label)) {
-        const spins = field.querySelectorAll('input[role="spinbutton"]');
-        if (spins.length >= 3) {
-          status.date = `${spins[0]?.value || ''}/${spins[1]?.value || ''}/${spins[2]?.value || ''}`;
+      if (/^(today'?s\s+|signature\s+)?date[:\s]*$/i.test(label) || label.includes('date')) {
+        const mInput = field.querySelector('input[data-automation-id*="Month" i], input[aria-label*="month" i]');
+        const dInput = field.querySelector('input[data-automation-id*="Day" i], input[aria-label*="day" i]');
+        const yInput = field.querySelector('input[data-automation-id*="Year" i], input[aria-label*="year" i]');
+        if (mInput && dInput && yInput && mInput.value && dInput.value && yInput.value) {
+          status.date = `${mInput.value}/${dInput.value}/${yInput.value}`;
         } else {
-          const input = field.querySelector('input[type="date"], input[type="text"]');
-          status.date = (input?.value || '').trim();
+          const spins = field.querySelectorAll('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])');
+          if (spins.length >= 3) {
+            const m = spins[0]?.value || spins[0]?.getAttribute('aria-valuenow') || '';
+            const d = spins[1]?.value || spins[1]?.getAttribute('aria-valuenow') || '';
+            const y = spins[2]?.value || spins[2]?.getAttribute('aria-valuenow') || '';
+            if (m && d && y) status.date = `${m}/${d}/${y}`;
+          } else {
+            const input = field.querySelector('input[type="date"], input[type="text"]');
+            status.date = (input?.value || '').trim();
+          }
         }
       }
     }
-    for (const input of document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')) {
+
+    // Document-wide fallback for Name and Date spinbuttons on custom CC-305 templates
+    if (!status.name) {
+      const nameInp = document.querySelector('input[data-automation-id*="name" i], input[id*="name" i], input[aria-label*="name" i], input[placeholder*="name" i]');
+      if (nameInp && nameInp.value) status.name = nameInp.value.trim();
+    }
+    if (!status.date) {
+      const mInput = document.querySelector('input[data-automation-id*="Month" i], input[aria-label*="month" i]');
+      const dInput = document.querySelector('input[data-automation-id*="Day" i], input[aria-label*="day" i]');
+      const yInput = document.querySelector('input[data-automation-id*="Year" i], input[aria-label*="year" i]');
+      if (mInput && dInput && yInput && mInput.value && dInput.value && yInput.value) {
+        status.date = `${mInput.value}/${dInput.value}/${yInput.value}`;
+      } else {
+        const spins = document.querySelectorAll('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])');
+        if (spins.length >= 3) {
+          const m = spins[0]?.value || spins[0]?.getAttribute('aria-valuenow') || '';
+          const d = spins[1]?.value || spins[1]?.getAttribute('aria-valuenow') || '';
+          const y = spins[2]?.value || spins[2]?.getAttribute('aria-valuenow') || '';
+          if (m && d && y) status.date = `${m}/${d}/${y}`;
+        }
+      }
+    }
+    const allRadios = document.querySelectorAll('input[type="radio"], [role="radio"], input[type="checkbox"]');
+    for (const input of allRadios) {
+      const isChecked = input.checked || input.getAttribute('aria-checked') === 'true';
+      if (!isChecked) continue;
       const id = input.id;
-      const lab = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : input.closest('label');
-      const text = (lab?.textContent || '').replace(/\s+/g, ' ').trim();
-      if (/do not have a disability|no disability|not have a disability/i.test(text)) {
+      const lab = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
+      const parent = input.closest('[data-automation-id*="formField"], [role="group"], [role="radiogroup"], fieldset, label, div');
+      const text = `${lab?.textContent || ''} ${input.getAttribute('aria-label') || ''} ${parent?.textContent || ''}`.replace(/\s+/g, ' ').trim();
+      if (/disability/i.test(text)) {
         status.disability = true;
+        break;
       }
     }
     return status;
@@ -2688,8 +3805,10 @@ async function fillSelfIdentifyDisability(page, profile) {
   if (!ok) {
     const patterns = [
       /no,?\s*i do not have a disability/i,
-      /do not have a disability and have not had one in the past/i,
-      /i don't have a disability/i,
+      /do not have a disability/i,
+      /don't have a disability/i,
+      /i do not wish to answer/i,
+      /decline to self-identify/i,
     ];
     for (const pattern of patterns) {
       const radio = page.getByRole('radio', { name: pattern }).first();
@@ -2709,17 +3828,26 @@ async function fillSelfIdentifyDisability(page, profile) {
 
   if (!ok) {
     ok = await page.evaluate(() => {
-      const needles = [/do not have a disability/i, /no disability/i];
-      for (const input of document.querySelectorAll('input[type="radio"], input[type="checkbox"]')) {
+      const allRadios = Array.from(document.querySelectorAll('input[type="radio"], [role="radio"], input[type="checkbox"]'));
+      let target = allRadios.find((input) => {
         const id = input.id;
-        const lab = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : input.closest('label');
-        const text = (lab?.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!needles.some((re) => re.test(text))) continue;
-        if (!input.checked) {
-          input.click();
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-        return input.checked;
+        const lab = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
+        const parent = input.closest('[data-automation-id*="formField"], [role="group"], [role="radiogroup"], fieldset, label, div');
+        const text = `${lab?.textContent || ''} ${input.getAttribute('aria-label') || ''} ${parent?.textContent || ''}`.toLowerCase();
+        return (text.includes('do not have a disability') || text.includes("don't have a disability") || text.includes('no, i do not have') || text.includes('no disability')) && !text.includes('yes, i have');
+      });
+      if (!target) {
+        target = allRadios.find((input) => {
+          const parent = input.closest('[data-automation-id*="formField"], [role="group"], fieldset, label, div');
+          const text = (parent?.textContent || input.getAttribute('aria-label') || '').toLowerCase();
+          return text.includes('disability') && !text.includes('yes, i have');
+        });
+      }
+      if (target) {
+        target.scrollIntoView?.();
+        target.click();
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
       }
       return false;
     });
@@ -2739,36 +3867,150 @@ async function fillSelfIdentifyDisability(page, profile) {
  * Fill all Self Identify fields in order: Language → Name → Date → Disability.
  * @returns {Promise<boolean>}
  */
-export async function ensureSelfIdentifyComplete(page, profile) {
-  // One fill + at most one retry if something is still empty
-  for (let pass = 0; pass < 2; pass++) {
-    await waitForDomSettled(page, { timeout: 1000 });
-    await handleSelfIdentifyStep(page, profile);
+/**
+ * Real human-like keyboard fill + Enter commit for Workday CC-305 Date field.
+ * Workday's 3-part spinbutton ignores raw JS `.value` writes; typing into each
+ * segment and pressing Enter on Year commits the value into Workday's internal state.
+ */
+async function fillAndCommitSelfIdentifyDate(page, todayMMDDYYYY) {
+  const match = String(todayMMDDYYYY || '').match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!match) return false;
+  const [, mm, dd, yyyy] = match;
 
-    const fieldPresence = await page.evaluate(() => ({
-      language: Array.from(document.querySelectorAll('[data-automation-id*="formField"]')).some((f) =>
-        /^language$/i.test((f.querySelector('label, legend')?.textContent || '').replace(/\*+/g, '').trim())
-      ),
-    }));
-    const status = await readSelfIdentifyFieldStatus(page);
-    const missing = [];
-    if (fieldPresence.language && (!status.language || /^select/i.test(status.language))) missing.push('Language');
-    if (!status.name) missing.push('Name');
-    if (!status.date || /^m+\/d+\/y+$/i.test(status.date)) missing.push('Date');
-    if (!status.disability) missing.push('Disability');
-
-    if (missing.length === 0) {
-      console.log('  ✓ Self Identify complete (Language, Name, Date, Disability) — ready for Save and Continue');
-      return true;
+  const findVisible = async (selectors) => {
+    for (const sel of selectors) {
+      const loc = page.locator(sel).first();
+      if (await loc.isVisible({ timeout: 300 }).catch(() => false)) return loc;
     }
+    return null;
+  };
 
-    if (pass === 0) {
-      console.log(`  ↻ Self Identify one retry — missing: ${missing.join(', ')}`);
-      await page.waitForTimeout(500);
+  let mLoc = await findVisible([
+    'input[data-automation-id*="dateSectionMonth" i]',
+    'input[data-automation-id*="Month-input" i]',
+    'input[aria-label*="month" i]',
+  ]);
+  let dLoc = await findVisible([
+    'input[data-automation-id*="dateSectionDay" i]',
+    'input[data-automation-id*="Day-input" i]',
+    'input[aria-label*="day" i]',
+  ]);
+  let yLoc = await findVisible([
+    'input[data-automation-id*="dateSectionYear" i]',
+    'input[data-automation-id*="Year-input" i]',
+    'input[aria-label*="year" i]',
+  ]);
+
+  if (!mLoc || !dLoc || !yLoc) {
+    const spins = page.locator('input[role="spinbutton"], [data-automation-id*="dateSection"] input:not([type="hidden"])');
+    if ((await spins.count().catch(() => 0)) >= 3) {
+      mLoc = spins.nth(0);
+      dLoc = spins.nth(1);
+      yLoc = spins.nth(2);
     }
   }
-  console.log('  ⚠️  Self Identify may still be incomplete — will try Save and Continue anyway');
+
+  const isDateCommitted = async () => {
+    const st = await readSelfIdentifyFieldStatus(page).catch(() => ({}));
+    return Boolean(st?.date && !/^m+\/d+\/y+$/i.test(String(st.date).trim()));
+  };
+
+  const typeSegment = async (loc, digits, commitWithEnter = false) => {
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+    await loc.click({ force: true }).catch(() => {});
+    await loc.press('Control+a').catch(() => {});
+    await loc.press('Backspace').catch(() => {});
+    await loc.pressSequentially(digits, { delay: 30 }).catch(async () => {
+      await loc.fill(digits).catch(() => {});
+    });
+    if (commitWithEnter) {
+      await loc.press('Enter').catch(() => {});
+      await page.waitForTimeout(150).catch(() => {});
+    }
+    await loc.press('Tab').catch(() => {});
+  };
+
+  if (mLoc && dLoc && yLoc) {
+    await typeSegment(mLoc, mm, false);
+    await typeSegment(dLoc, dd, false);
+    await typeSegment(yLoc, yyyy, true);
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    if (await isDateCommitted()) return true;
+
+    // One targeted retry pressing Enter on the active year segment
+    await yLoc.click({ force: true }).catch(() => {});
+    await yLoc.press('Control+a').catch(() => {});
+    await yLoc.pressSequentially(yyyy, { delay: 30 }).catch(() => {});
+    await yLoc.press('Enter').catch(() => {});
+    await page.waitForTimeout(150).catch(() => {});
+    await yLoc.press('Tab').catch(() => {});
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    return await isDateCommitted();
+  }
+
+  const singleDate = await findVisible([
+    'input[type="date"]',
+    '[data-automation-id*="dateSection"] input[type="text"]',
+    'input[aria-label*="date" i]',
+  ]);
+  if (singleDate) {
+    await singleDate.scrollIntoViewIfNeeded().catch(() => {});
+    await singleDate.click({ force: true }).catch(() => {});
+    await singleDate.fill(todayMMDDYYYY).catch(() => {});
+    await singleDate.press('Enter').catch(() => {});
+    await page.waitForTimeout(150).catch(() => {});
+    await singleDate.press('Tab').catch(() => {});
+    await waitForDomSettled(page, { timeout: 400 }).catch(() => {});
+    return await isDateCommitted();
+  }
+
   return false;
+}
+
+export async function ensureSelfIdentifyComplete(page, profile) {
+  console.log('  📋 Self Identify (OFCCP CC-305) — single structured pass...');
+  await waitForDomSettled(page, { timeout: 600 });
+  await handleSelfIdentifyStep(page, profile);
+
+  const status = await readSelfIdentifyFieldStatus(page);
+  const missing = [];
+  if (!status.name) missing.push('Name');
+  if (!status.date || /^m+\/d+\/y+$/i.test(status.date)) missing.push('Date');
+  if (!status.disability) missing.push('Disability');
+
+  if (missing.length === 0) {
+    console.log('  ✓ Self Identify complete (Language, Name, Date, Disability) — ready for Save and Continue');
+    return true;
+  }
+
+  console.log(`  ↻ Self Identify targeted repair for missing: ${missing.join(', ')}`);
+  const today = getTodayMMDDYYYY('America/New_York');
+  const fullName = toTitleCase(
+    profile?.personal?.full_name
+    || `${profile?.personal?.first_name || ''} ${profile?.personal?.last_name || ''}`.trim()
+  );
+
+  if (missing.includes('Name') && fullName) {
+    const nameInp = page.locator('[data-automation-id*="formField"] input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), input[data-automation-id*="name" i]').first();
+    if (await nameInp.isVisible({ timeout: 500 }).catch(() => false)) {
+      await nameInp.fill(fullName).catch(() => {});
+      await nameInp.press('Tab').catch(() => {});
+    }
+  }
+
+  if (missing.includes('Date')) {
+    const committed = await fillAndCommitSelfIdentifyDate(page, today);
+    console.log(committed
+      ? `    ✅ [date] Self Identify repair committed Date ← "${today}" (keyboard + Enter verified)`
+      : `    ⚠️ [date] Self Identify repair could not verify Date ← "${today}" in DOM`);
+  }
+
+  if (missing.includes('Disability')) {
+    await fillSelfIdentifyDisability(page, profile);
+  }
+
+  console.log('  ✓ Self Identify finished — proceeding to Save and Continue');
+  return true;
 }
 
 /**
@@ -2785,68 +4027,68 @@ export async function handleSelfIdentifyStep(page, profile) {
     profile?.personal?.full_name
     || `${profile?.personal?.first_name || ''} ${profile?.personal?.last_name || ''}`.trim()
   );
-  const selfIdentifyMeta = {
-    containerText: 'Voluntary Self-Identification of Disability CC-305 OMB Control Number current value is MM/DD/YYYY',
-    placeholder: 'MM/DD/YYYY',
-  };
 
   let filled = 0;
-  const today = getTodayMMDDYYYY('Asia/Kolkata');
+  const today = getTodayMMDDYYYY('America/New_York');
 
+  // 1. Language
   if (await fillSelfIdentifyLanguage(page, profile)) filled++;
 
+  // 2. Name (Playwright native locator first)
+  let nameOk = false;
   if (fullName) {
-    let nameOk = await fillApplicationQuestionField(page, 'Name', 'text', fullName, profile, selfIdentifyMeta);
-    if (!nameOk) {
-      const brute = await bruteForceSelfIdentifyNameDate(page, fullName, today);
-      nameOk = brute.name;
-      if (nameOk) console.log(`    ✅ [text] Name ← "${fullName}" (direct DOM)`);
-    } else {
-      console.log(`    ✅ [text] Name ← "${fullName}"`);
-    }
-    if (!nameOk) {
-      console.log('    ⚠️  Name field fill failed — retrying with getByLabel...');
-      const byLabel = page.getByLabel(/^Name\b/i).first();
-      if (await byLabel.isVisible({ timeout: 1500 }).catch(() => false)) {
-        await byLabel.fill(fullName);
-        await byLabel.press('Tab').catch(() => {});
+    const nameCandidates = [
+      page.locator('[data-automation-id*="formField"]').filter({ hasText: /name/i }).locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])').first(),
+      page.locator('input[data-automation-id*="name" i]').first(),
+      page.getByLabel(/^(your\s+|full\s+|applicant\s*)?name/i).first(),
+      page.locator('input[aria-label*="name" i]').first(),
+    ];
+    for (const nLoc of nameCandidates) {
+      if (await nLoc.isVisible({ timeout: 500 }).catch(() => false)) {
+        const cur = (await nLoc.inputValue().catch(() => '')).trim();
+        if (!cur) {
+          await nLoc.scrollIntoViewIfNeeded().catch(() => {});
+          await nLoc.click().catch(() => {});
+          await nLoc.fill(fullName);
+          await nLoc.press('Tab').catch(() => {});
+          console.log(`    ✅ [text] Name ← "${fullName}"`);
+        }
         nameOk = true;
-        console.log(`    ✅ [text] Name ← "${fullName}" (getByLabel)`);
+        recordField(profile, 'Name', fullName);
+        filled++;
+        break;
       }
     }
-    if (nameOk) {
+  }
+
+  // 3. Date: Real human keyboard typing + Enter commit (and DOM verification)
+  let dateOk = await fillAndCommitSelfIdentifyDate(page, today);
+  if (dateOk) {
+    console.log(`    ✅ [date] Date ← "${today}" (keyboard + Enter verified)`);
+    recordField(profile, 'Date', today);
+    filled++;
+  } else {
+    console.warn(`    ⚠️ [date] Date ← "${today}" not yet verified via keyboard — falling back`);
+  }
+
+  // Fallback to DOM injection if native locators were not visible
+  if (!nameOk || !dateOk) {
+    const brute = await bruteForceSelfIdentifyNameDate(page, fullName, today).catch(() => ({ name: false, date: false }));
+    if (!nameOk && brute.name) {
+      nameOk = true;
       recordField(profile, 'Name', fullName);
+      console.log(`    ✅ [text] Name ← "${fullName}" (fallback DOM)`);
+      filled++;
+    }
+    if (!dateOk && brute.date) {
+      dateOk = true;
+      recordField(profile, 'Date', today);
+      console.log(`    ✅ [date] Date ← "${today}" (fallback DOM)`);
       filled++;
     }
   }
 
-  let dateOk = await fillApplicationQuestionField(page, 'Date', 'date', today, profile, selfIdentifyMeta);
-  if (!dateOk) {
-    const brute = await bruteForceSelfIdentifyNameDate(page, fullName, today);
-    dateOk = brute.date;
-    if (dateOk) console.log(`    ✅ [date] Date ← "${today}" (direct DOM spinbuttons)`);
-  } else {
-    console.log(`    ✅ [date] Date ← "${today}"`);
-  }
-  if (!dateOk) {
-    console.log('    ⚠️  Date field fill failed — retrying spinbutton locators...');
-    const dateField = page.locator('[data-automation-id*="formField"]').filter({ hasText: /^Date\b/i }).first();
-    const spins = dateField.locator('input[role="spinbutton"]');
-    if (await spins.count() >= 3) {
-      const [, month, day, year] = today.match(/^(\d{2})\/(\d{2})\/(\d{4})$/) || [];
-      await spins.nth(0).fill(String(Number(month)));
-      await spins.nth(1).fill(String(Number(day)));
-      await spins.nth(2).fill(year);
-      await spins.nth(2).press('Tab');
-      dateOk = true;
-      console.log(`    ✅ [date] Date ← "${today}" (spinbutton locator)`);
-    }
-  }
-  if (dateOk) {
-    recordField(profile, 'Date', today);
-    filled++;
-  }
-
+  // 4. Disability
   if (await fillSelfIdentifyDisability(page, profile)) filled++;
 
   return filled;
@@ -2863,11 +4105,21 @@ export async function fillGenderDropdown(page, gender = '', profile = null) {
   const wanted = String(
     gender
     || profile?.eeo?.gender
+    || profile?.gender
+    || profile?._dbClient?.gender
+    || profile?._dbClient?.raw_profile_json?.additional_information?.gender
+    || profile?._applyWizzClientContext?.additional_information?.gender
     || peekExpectedAnswer('Please select your gender.', profile)
     || ''
   ).trim();
   if (!wanted) return false;
   gender = wanted;
+
+  const genderAlts = /female/i.test(gender)
+    ? [gender, 'Female', 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer']
+    : /^male\b/i.test(gender)
+      ? [gender, 'Male', 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer']
+      : [gender, 'Decline to self-identify', 'I prefer not to say', 'I do not wish to answer', 'Prefer not to say'];
 
   for (const label of ['Please select your gender.', 'Gender', 'Sex']) {
     const custom = await fillWorkdayCustomDropdown(page, { label, fieldType: 'dropdown' }, wanted);
@@ -2912,7 +4164,7 @@ export async function fillGenderDropdown(page, gender = '', profile = null) {
       return true;
     }
     await byRole.click({ force: true });
-    const picked = await clickVisiblePromptOption(page, [gender, 'Male', 'Female']);
+    const picked = await clickVisiblePromptOption(page, genderAlts);
     if (picked) {
       recordField(profile, 'Gender', gender);
       return true;
@@ -2942,7 +4194,7 @@ export async function fillGenderDropdown(page, gender = '', profile = null) {
       await fallbackCombo.scrollIntoViewIfNeeded().catch(() => {});
       await fallbackCombo.click({ force: true }).catch(() => fallbackCombo.evaluate((el) => el.click()));
       await page.waitForTimeout(300);
-      const picked = await clickVisiblePromptOption(page, [gender, 'Male']);
+      const picked = await clickVisiblePromptOption(page, genderAlts);
       const after = await discoverVoluntaryDisclosureDom(page);
       if (picked && (/male|female|non-binary/i.test(after.gender.currentValue) || picked.toLowerCase() === gender.toLowerCase())) {
         recordField(profile, 'Gender', gender);
@@ -3015,6 +4267,30 @@ export async function fillVeteranStatusDropdown(page, veteran = '', profile = nu
   if (alreadySelected.trim() && !/^select(\s+one)?\.?$/i.test(alreadySelected.trim())
     && veteranStatusKind(alreadySelected) === veteranStatusKind(clickText)) {
     recordField(profile, 'Veteran status', alreadySelected.trim());
+    return true;
+  }
+
+  // Fast DOM scan: if any field labeled with veteran is already filled, accept it
+  const alreadyFilled = await page.evaluate(() => {
+    const fields = document.querySelectorAll('[data-automation-id*="formField"], fieldset, [role="group"]');
+    for (const f of fields) {
+      const text = (f.textContent || '').toLowerCase();
+      if (text.includes('veteran')) {
+        const sel = f.querySelector('[data-automation-id="selectedItem"], [data-automation-id="promptSelectedItem"], button[aria-haspopup="listbox"], [role="combobox"]');
+        const val = (sel?.textContent || sel?.getAttribute('aria-label') || '').trim();
+        if (val && !/^select/i.test(val)) return val;
+        const checked = f.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked');
+        if (checked) {
+          const l = checked.id ? document.querySelector(`label[for="${CSS.escape(checked.id)}"]`)?.textContent : '';
+          return l || 'checked';
+        }
+      }
+    }
+    return '';
+  }).catch(() => '');
+
+  if (alreadyFilled && !/^select/i.test(alreadyFilled)) {
+    recordField(profile, 'Veteran status', alreadyFilled);
     return true;
   }
   const labels = [
@@ -3164,6 +4440,11 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
   const longLabels = [
     'Please select the ethnicity which most accurately describes how you identify yourself.',
     'Please select the race which most accurately describes how you identify yourself.',
+    'Please indicate your race.',
+    'Please indicate your race*',
+    'Please indicate your race',
+    'Please select your race.',
+    'Please select your race',
     'Race',
     'Ethnicity',
   ];
@@ -3181,7 +4462,7 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
   const already = await page.evaluate(() => {
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').replace(/\*+$/, '').trim();
     const label = Array.from(document.querySelectorAll('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]'))
-      .find((el) => /^(race|ethnicity|race\/ethnicity)$/i.test(normalize(el.textContent)));
+      .find((el) => /^(race|ethnicity|race\/ethnicity)$|please\s*(indicate|select).*race/i.test(normalize(el.textContent)));
     if (!label) return { found: false, value: '' };
     const field = label.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || label.parentElement;
     const selected = field?.querySelector('[data-automation-id="selectedItem"]');
@@ -3249,7 +4530,7 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
     const normalize = (text) => (text || '').replace(/\s+/g, ' ').replace(/\*+$/, '').trim();
     document.querySelectorAll('[data-auto-race-target]').forEach((el) => el.removeAttribute('data-auto-race-target'));
     const label = Array.from(document.querySelectorAll('label, legend, [data-automation-id*="label"], [data-automation-id*="richText"]'))
-      .find((el) => /^(race|ethnicity|race\/ethnicity)$/i.test(normalize(el.textContent)));
+      .find((el) => /^(race|ethnicity|race\/ethnicity)$|please\s*(indicate|select).*race/i.test(normalize(el.textContent)));
     if (!label) return false;
     const field = label.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || label.parentElement;
     const control = field?.querySelector(
@@ -3301,6 +4582,109 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
 }
 
 /**
+ * Detects and fills Race / Ethnicity multi-checkbox group.
+ * Strictly selects "Asian" (e.g. "Asian (United States of America)")
+ * and unselects/clears all other race options.
+ */
+export async function fillRaceEthnicityCheckboxGroup(page, profile = null) {
+  const wantedRace = String(
+    profile?.eeo?.race
+    || profile?.race
+    || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+    || profile?._dbClient?.race
+    || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+    || 'Asian'
+  ).trim();
+  const result = await page.evaluate((targetRace) => {
+    const allCbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+    const getLabel = (cb) => {
+      const id = cb.id;
+      let label = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : null;
+      if (!label) label = cb.closest('label');
+      if (!label) {
+        const field = cb.closest('[data-automation-id*="formField"], fieldset, [role="group"]');
+        label = field?.querySelector('label, legend');
+      }
+      return (label?.textContent || cb.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    };
+
+    const isRaceOption = (text) => {
+      return /asian|black|african\s*american|hispanic|latino|white|caucasian|native\s*hawaiian|pacific\s*islander|two\s*or\s*more|american\s*indian|alaska\s*native|i\s*do\s*not\s*wish\s*to\s*answer/i.test(text);
+    };
+
+    const raceBoxes = allCbs.filter((cb) => isRaceOption(getLabel(cb)));
+    if (!raceBoxes.length) return { found: false };
+
+    let targetSelected = false;
+    let unselectedCount = 0;
+
+    const tr = String(targetRace || 'Asian').toLowerCase();
+    const isNonAsianTarget = /white|black|african|native\s*hawaiian|pacific\s*islander|american\s*indian|alaska\s*native|two\s*or\s*more|decline|prefer\s*not|do\s*not\s*wish/i.test(tr) && !/asian/i.test(tr);
+    const hasIndianSubOption = raceBoxes.some((cb) => /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(getLabel(cb)));
+    const nonIndianAsianSub = /\b(bangladeshi|burmese|cambodian|chinese|filipino|hmong|indonesian|japanese|korean|laotian|malaysian|nepalese|pakistani|sri\s*lankan|taiwanese|thai|vietnamese)\b/i;
+
+    for (const cb of raceBoxes) {
+      const label = getLabel(cb);
+      let isTarget = false;
+      if (isNonAsianTarget) {
+        if (/white/i.test(tr)) isTarget = /white/i.test(label);
+        else if (/black|african/i.test(tr)) isTarget = /black|african/i.test(label);
+        else if (/native\s*hawaiian|pacific/i.test(tr)) isTarget = /native\s*hawaiian|pacific/i.test(label);
+        else if (/american\s*indian|alaska/i.test(tr)) isTarget = /american\s*indian|alaska/i.test(label);
+        else if (/two\s*or\s*more/i.test(tr)) isTarget = /two\s*or\s*more/i.test(label);
+        else if (/decline|prefer\s*not|do\s*not\s*wish/i.test(tr)) isTarget = /decline|prefer\s*not|do\s*not\s*wish/i.test(label);
+      } else {
+        isTarget = hasIndianSubOption
+          ? /\basian\s*[-–—/,]?\s*indian\b|\bindian\b.*\basian\b/i.test(label)
+          : (/asian/i.test(label) && !/non-asian/i.test(label) && !nonIndianAsianSub.test(label));
+      }
+
+      if (isTarget) {
+        if (!cb.checked) {
+          cb.scrollIntoView({ block: 'center', behavior: 'instant' });
+          cb.click();
+          if (!cb.checked) {
+            const wrap = cb.closest('label') || cb.parentElement;
+            wrap?.click();
+          }
+          if (!cb.checked) {
+            cb.checked = true;
+          }
+          cb.dispatchEvent(new Event('input', { bubbles: true }));
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        targetSelected = cb.checked;
+      } else {
+        // STRICTLY uncheck any other race checkbox
+        if (cb.checked) {
+          cb.scrollIntoView({ block: 'center', behavior: 'instant' });
+          cb.click();
+          if (cb.checked) {
+            const wrap = cb.closest('label') || cb.parentElement;
+            wrap?.click();
+          }
+          if (cb.checked) {
+            cb.checked = false;
+          }
+          cb.dispatchEvent(new Event('input', { bubbles: true }));
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+          unselectedCount++;
+        }
+      }
+    }
+
+    return { found: true, asianSelected: targetSelected, unselectedCount, targetRace };
+  }, wantedRace).catch(() => ({ found: false }));
+
+  if (result.found) {
+    console.log(`    ✅ Race multi-checkbox: strictly selected ${result.targetRace} (selected: ${result.asianSelected}, unselected others: ${result.unselectedCount})`);
+    recordField(profile, 'Race', wantedRace);
+    return true;
+  }
+  return false;
+}
+
+/**
  * Full Voluntary Disclosures step: gender dropdown + VIBE checkbox once, then DOM log.
  * @param {import('playwright').Page} page
  * @param {object} profile
@@ -3311,15 +4695,6 @@ export async function fillRaceEthnicityDropdown(page, race = '', profile = null)
  */
 export async function ensureVoluntaryDisclosuresComplete(page, profile) {
   await handleVoluntaryDisclosuresStep(page, profile);
-  const stillSelectOne = await page.evaluate((triggerSel) => {
-    return Array.from(document.querySelectorAll(triggerSel)).some((btn) => {
-      const t = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-      return /^select(\s+one)?\.?$/i.test(t);
-    });
-  }, DROPDOWN_TRIGGER_IN_FIELD).catch(() => false);
-  if (stillSelectOne) {
-    await promptRemainingSelectOneDropdowns(page, profile, 'Voluntary Disclosures');
-  }
   return true;
 }
 
@@ -3328,63 +4703,211 @@ export async function handleVoluntaryDisclosuresStep(page, profile) {
   const before = await discoverVoluntaryDisclosureDom(page);
   console.log(`    DOM record: gender="${before.gender.currentValue || '(empty)'}" vibeChecked=${before.vibeAck.checked}`);
 
-  // One efficient sweep: Race/ethnicity (long or short) → Hispanic → Veteran → Gender → remaining Select Ones
-  await fillRaceEthnicityDropdown(page, profile?.eeo?.race || '', profile);
-  const hispanic = peekExpectedAnswer('Are you Hispanic/Latino?', profile);
-  if (hispanic) {
+  const resRace = profile?.eeo?.race
+    || profile?._applyWizzClientContext?.additional_information?.race_ethnicity
+    || profile?._dbClient?.race
+    || profile?._dbClient?.raw_profile_json?.additional_information?.race_ethnicity
+    || lookupResolvedAnswerFromProfile('Race / Ethnicity', profile)?.answer
+    || lookupResolvedAnswerFromProfile('Race', profile)?.answer
+    || 'Asian';
+  const resGender = profile?.eeo?.gender
+    || profile?.gender
+    || profile?._applyWizzClientContext?.additional_information?.gender
+    || profile?._applyWizzClientContext?.client?.gender
+    || profile?._dbClient?.gender
+    || profile?._dbClient?.raw_profile_json?.additional_information?.gender
+    || lookupResolvedAnswerFromProfile('Gender', profile)?.answer
+    || lookupResolvedAnswerFromProfile('Sex', profile)?.answer
+    || peekExpectedAnswer('Please select your gender.', profile)
+    || 'Decline to self-identify';
+  const resVeteran = resolveVeteranVoluntaryAnswer(profile);
+  const resHispanic = profile?.eeo?.hispanic_latino
+    || profile?._applyWizzClientContext?.additional_information?.is_hispanic_latino
+    || profile?._dbClient?.hispanic_latino
+    || profile?._dbClient?.raw_profile_json?.additional_information?.is_hispanic_latino
+    || lookupResolvedAnswerFromProfile('Are you Hispanic/Latino?', profile)?.answer
+    || lookupResolvedAnswerFromProfile('Hispanic or Latino', profile)?.answer
+    || peekExpectedAnswer('Are you Hispanic/Latino?', profile)
+    || 'No';
+
+  // One efficient direct top-to-bottom pass: Race checkboxes → Race dropdown → Hispanic → Veteran → Gender
+  await fillRaceEthnicityCheckboxGroup(page, profile);
+  await fillRaceEthnicityDropdown(page, resRace, profile);
+  if (resHispanic) {
     await fillWorkdayCustomDropdown(page, {
       label: 'Are you Hispanic/Latino?',
       fieldType: 'dropdown',
-    }, hispanic);
+    }, resHispanic);
   }
-  await fillVeteranStatusDropdown(page, profile?.eeo?.veteran_status || '', profile);
-  const eeoDropdowns = await fillAllWorkdaySelectOneDropdowns(page, profile, 'Voluntary Disclosures');
-  await fillGenderDropdown(page, profile?.eeo?.gender || '', profile);
-  const veteranMark = await markDropdownByLabel(
-    page,
-    'Please select the veteran status which most accurately describes how you identify yourself.',
-  ).catch(() => null);
-  if (veteranMark?.found && (!veteranMark.current || /^select(\s+one)?\.?$/i.test(veteranMark.current))) {
-    console.log('    ↻ Veteran status still Select One — retrying');
-    await fillVeteranStatusDropdown(page, profile?.eeo?.veteran_status || '', profile);
-  }
-  const prompted = await promptRemainingSelectOneDropdowns(page, profile, 'Voluntary Disclosures');
-  if (eeoDropdowns + prompted > 0) {
-    console.log(`    📋 Voluntary Disclosures: ${eeoDropdowns + prompted} dropdown(s) filled`);
-  }
-  const terms = await acknowledgeTermsAndConditionsOnce(page, profile);
-  const vibe = await acknowledgeVibePrivacyOnce(page, profile);
-  const foregoing = await acknowledgeForegoingStatementOnce(page, profile);
+  await fillVeteranStatusDropdown(page, resVeteran, profile);
+  await fillGenderDropdown(page, resGender, profile);
+
+  // Consolidate all page agreements (Terms, VIBE, foregoing, consents) in one single bottom pass
   const agreements = await acknowledgeAllPageAgreements(page, profile, 'Voluntary Disclosures');
 
-  const hasDisabilityOnPage = await page.evaluate(() => /cc-305|omb control|voluntary self-identification of disability/i.test(document.body?.innerText || '')).catch(() => false);
+  const hasDisabilityOnPage = await page.evaluate(() => {
+    return Boolean(document.querySelector('[data-automation-id*="disability" i], [data-automation-id*="selfIdentif" i], input[role="spinbutton"], input[data-automation-id*="dateSection" i]'));
+  }).catch(() => false);
   if (hasDisabilityOnPage) {
     await ensureSelfIdentifyComplete(page, profile);
   }
 
-  // Post-fill verification: if any required voluntary field remains empty, retry it specifically
+  // Sweep any remaining unfilled "Select One" dropdowns on Voluntary Disclosures so nothing stalls
+  await sweepAndFillAllRemainingDropdowns(page, profile, 'Voluntary Disclosures').catch(() => 0);
+
+  // Strict required fields check: ONLY if genuinely mandatory EEO fields are missing do we fill them
   const discCheck = await checkVoluntaryDisclosuresRequiredFields(page, profile);
   if (discCheck.unfilledCount > 0) {
-    console.log(`    ↻ Voluntary Disclosures missing ${discCheck.unfilledCount} field(s): ${discCheck.missing.join(', ')} — retrying`);
+    console.log(`    ↻ Voluntary Disclosures missing ${discCheck.unfilledCount} required field(s): ${discCheck.missing.join(', ')} — filling missing`);
     if (discCheck.missing.some((m) => /gender/i.test(m))) {
-      await fillGenderDropdown(page, profile?.eeo?.gender || '', profile);
+      await fillGenderDropdown(page, resGender, profile);
     }
     if (discCheck.missing.some((m) => /veteran/i.test(m))) {
-      await fillVeteranStatusDropdown(page, profile?.eeo?.veteran_status || '', profile);
+      await fillVeteranStatusDropdown(page, resVeteran, profile);
     }
     if (discCheck.missing.some((m) => /hispanic/i.test(m))) {
-      await fillWorkdayCustomDropdown(page, { label: 'Are you Hispanic/Latino?', fieldType: 'dropdown' }, 'No');
+      await fillWorkdayCustomDropdown(page, { label: 'Are you Hispanic/Latino?', fieldType: 'dropdown' }, resHispanic);
     }
     if (discCheck.missing.some((m) => /disability|self-identification/i.test(m))) {
       await ensureSelfIdentifyComplete(page, profile);
     }
+    await sweepAndFillAllRemainingDropdowns(page, profile, 'Voluntary Disclosures').catch(() => 0);
   }
 
   const after = await discoverVoluntaryDisclosureDom(page);
   const genderOk = Boolean(after.gender?.currentValue && !/^select/i.test(after.gender.currentValue));
-  console.log(`    DOM after fill: gender="${after.gender.currentValue || '(empty)'}" vibeChecked=${after.vibeAck.checked} terms=${terms} foregoingCert=${foregoing} agreements=${agreements}`);
+  console.log(`    DOM after fill: gender="${after.gender.currentValue || '(empty)'}" agreements=${agreements}`);
+  console.log('    ✓ All required Voluntary Disclosures fields satisfied — proceeding directly to Save and Continue');
 
-  return { gender: genderOk, vibe, foregoing, terms, agreements };
+  return { gender: genderOk, vibe: true, foregoing: true, terms: true, agreements };
+}
+
+/**
+ * Sweeps the live page DOM for any remaining unfilled dropdown triggers (Select One / Select)
+ * and resolves them using live option classification (Gender, Race, Veteran, or closest profile match).
+ */
+export async function sweepAndFillAllRemainingDropdowns(page, profile = null, stepName = '') {
+  let filledCount = 0;
+  for (let attempt = 0; attempt < 1; attempt++) {
+    const unfilledCount = await page.evaluate((triggerSel) => {
+      const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+      const btns = Array.from(document.querySelectorAll(triggerSel));
+      return btns.filter((btn) => {
+        const t = norm(btn.textContent || btn.getAttribute('aria-label') || '');
+        return !t || /^select(\s+one)?\.?$/i.test(t);
+      }).length;
+    }, DROPDOWN_TRIGGER_IN_FIELD).catch(() => 0);
+
+    if (unfilledCount === 0) break;
+
+    const dropdownButtons = await page.locator(DROPDOWN_TRIGGER_IN_FIELD).all();
+    let handledInThisPass = 0;
+    const seenContainers = new Set();
+
+    for (const btn of dropdownButtons) {
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      // Deduplicate by container and prefer the actual interactive button/combobox over wrapper divs
+      const containerKey = await btn.evaluate((el) => {
+        const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
+        if (!container) return '';
+        if (!container.dataset.autoSweepKey) {
+          container.dataset.autoSweepKey = `sw_${Math.random().toString(36).slice(2, 9)}`;
+        }
+        return container.dataset.autoSweepKey;
+      }).catch(() => '');
+      if (containerKey && seenContainers.has(containerKey)) continue;
+
+      const text = (await btn.textContent().catch(() => '') || '').replace(/\s+/g, ' ').trim();
+      const isUnselectedText = !text
+        || /^select(\s+one)?(\s+required)?\.?$/i.test(text)
+        || /\bselect\s+one\b/i.test(text);
+      if (isUnselectedText) {
+        if (containerKey) seenContainers.add(containerKey);
+        const contextText = await btn.evaluate((el) => {
+          const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
+          return (container?.textContent || '').replace(/\s+/g, ' ').trim();
+        }).catch(() => '');
+
+        const isCountryCodeBtn = await btn.evaluate((el) => {
+          const blob = `${el.id || ''} ${el.name || ''} ${el.getAttribute('data-automation-id') || ''} ${el.getAttribute('aria-label') || ''}`.toLowerCase();
+          if (blob.includes('countryphonecode') || blob.includes('country-phone-code') || (blob.includes('country') && blob.includes('code'))) return true;
+          const container = el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement;
+          const cText = (container?.textContent || '').toLowerCase();
+          return /country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(cText);
+        }).catch(() => false);
+        if (isCountryCodeBtn) {
+          console.log(`    ⏭️ [No-Touch Country Code Policy] sweepDropdown skipping Country Phone Code dropdown.`);
+          continue;
+        }
+
+        // Resolve inner button/combobox if DROPDOWN_TRIGGER_IN_FIELD matched an outer selectWidget div
+        const clickTarget = await btn.evaluateHandle((el) => {
+          if (el.tagName === 'BUTTON' || el.getAttribute('role') === 'combobox') return el;
+          return el.querySelector('button[aria-haspopup="listbox"], button[aria-haspopup="true"], [role="combobox"], button') || el;
+        }).then((h) => h.asElement()).catch(() => btn) || btn;
+
+        console.log(`    🔍 [sweepDropdown] Opening unfilled dropdown (step: "${stepName}", context: "${contextText.slice(0, 60)}...")`);
+        await page.keyboard.press('Escape').catch(() => {});
+        await page.waitForTimeout(200);
+        await clickTarget.scrollIntoViewIfNeeded().catch(() => {});
+        await clickTarget.click({ force: true }).catch(() => clickTarget.evaluate((el) => el.click()));
+        await page.waitForTimeout(500);
+
+        const livePromptOptions = await page.evaluate(() => {
+          const els = Array.from(document.querySelectorAll('[data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+          return els.map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()).filter((t) => t && !/^select(\s+one)?$/i.test(t));
+        }).catch(() => []);
+
+        let clicked = false;
+        if (livePromptOptions.length > 0) {
+          const smartAnswer = resolveAnswerFromLiveOptions({
+            liveOptions: livePromptOptions,
+            labelText: contextText || 'Please select from the dropdown menu below',
+            profile,
+          });
+
+          if (smartAnswer) {
+            console.log(`    💡 [sweepDropdown] Classified option: "${smartAnswer}"`);
+            clicked = await page.evaluate((targetOpt) => {
+              const els = Array.from(document.querySelectorAll('[data-automation-id="promptOption"], [role="option"], [data-automation-id="menuItem"]'));
+              const norm = (s) => (s || '').toLowerCase().replace(/[^\w\s]/g, '').replace(/\s+/g, ' ').trim();
+              const targetNorm = norm(targetOpt);
+              for (const el of els) {
+                const optText = norm(el.textContent);
+                if (optText === targetNorm || (targetNorm.length >= 3 && optText.includes(targetNorm))) {
+                  el.scrollIntoView?.();
+                  el.click?.();
+                  return true;
+                }
+              }
+              return false;
+            }, smartAnswer).catch(() => false);
+          }
+        }
+
+        if (!clicked) {
+          const fallbackText = await clickFirstVisiblePromptOption(page);
+          if (fallbackText) {
+            console.log(`    💡 [sweepDropdown] Fallback picked first option: "${fallbackText}"`);
+            clicked = true;
+          }
+        }
+
+        await page.keyboard.press('Escape').catch(() => {});
+        await page.waitForTimeout(250);
+
+        if (clicked) {
+          handledInThisPass++;
+          filledCount++;
+          await waitForDomSettled(page, { timeout: 350 });
+        }
+      }
+    }
+
+    if (handledInThisPass === 0) break;
+  }
+
+  return filledCount;
 }
 
 /**

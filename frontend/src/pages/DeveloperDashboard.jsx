@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { getTodayDateStr } from '../utils/dateUtils';
 import {
   fetchApplicationsDynamic,
   fetchDynamicKPIMetrics,
@@ -8,18 +9,44 @@ import {
   fetchBatchQueue,
   fetchAutomationTrace,
   fetchBatchWorkerLogs,
-  fetchAllOperators,
   triggerAutonomousBot,
   stopAutonomousBot,
+  triggerSubmissionStage,
+  triggerAllParallelStage,
+  stopSubmissionStage,
+  stopAllParallelStage,
   fetchBotDaemonStatus,
+  fetchAllOperators,
   resolveSupabaseStorageUrl,
+  cleanCanonicalJobUrl,
+  getBackendBaseUrl,
+  uploadBatchCsvToQueue,
   supabase,
 } from '../services/api';
 
 export default function DeveloperDashboard() {
-  const { date, timeframe } = useAuth();
+  const { date, setDate, timeframe } = useAuth();
 
-  const [activeTab, setActiveTab] = useState('System');
+  // Guarantee Developer Dashboard dynamically synchronizes to current today's date
+  useEffect(() => {
+    const todayStr = getTodayDateStr();
+    if (setDate && (!date || date !== todayStr)) {
+      setDate(todayStr, false);
+    }
+  }, []);
+
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      return sessionStorage.getItem('workday_dev_active_tab') || 'System';
+    } catch {}
+    return 'System';
+  });
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('workday_dev_active_tab', activeTab);
+    } catch {}
+  }, [activeTab]);
   const [statusFilter, setStatusFilter] = useState('All');
   const [stoppedBlockFilter, setStoppedBlockFilter] = useState('All');
   const [errorSearchQuery, setErrorSearchQuery] = useState('');
@@ -29,27 +56,49 @@ export default function DeveloperDashboard() {
   const [selectedDebugApp, setSelectedDebugApp] = useState(null);
   const [debugTrace, setDebugTrace] = useState([]);
 
-  // Batch-wise 9-worker logs states
-  const [batchLogs, setBatchLogs] = useState({
-    scanning: [],
-    resolving: [],
-    submitting: [],
+  // Batch-wise 9-worker logs states (persisted across reloads)
+  const [batchLogs, setBatchLogs] = useState(() => {
+    try {
+      const cached = sessionStorage.getItem('workday_batch_logs');
+      if (cached) return JSON.parse(cached);
+    } catch {}
+    return { scanning: [], resolving: [], submitting: [] };
   });
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('workday_batch_logs', JSON.stringify(batchLogs));
+    } catch {}
+  }, [batchLogs]);
   const [activeBatchView, setActiveBatchView] = useState('all'); // 'all' | 'scanning' | 'resolving' | 'submitting'
   const [scanWorkerFilter, setScanWorkerFilter] = useState('all');
   const [resolveWorkerFilter, setResolveWorkerFilter] = useState('all');
   const [submitWorkerFilter, setSubmitWorkerFilter] = useState('all');
+  const [scanServiceFilter, setScanServiceFilter] = useState('all'); // 'all' | 'Scanner_Resolver_1' | 'Scanner_Resolver_2'
+  const [submitServiceFilter, setSubmitServiceFilter] = useState('all'); // 'all' | 'Submitting_1' | 'Submitting_2'
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
   
   // Real dynamic states from Supabase & backend
   const [kpis, setKpis] = useState({
     submitted: 0,
+    alreadyApplied: 0,
     applying: 0,
     failed: 0,
     queued: 0,
     total: 0
   });
-  const [workerPool, setWorkerPool] = useState({ inFlight: 0, idle: 9, total: 9, scanningActive: 0, resolvingActive: 0, submittingActive: 0, workers: [] });
+  const [workerPool, setWorkerPool] = useState({
+    inFlight: 0,
+    idle: 0,
+    total: 0,
+    scanningActive: 0,
+    resolvingActive: 0,
+    submittingActive: 0,
+    workers: [],
+    scanWorkers: [],
+    resolveWorkers: [],
+    submitWorkers: [],
+  });
   const [healthResults, setHealthResults] = useState([]);
   const [applications, setApplications] = useState([]);
   const [queueItems, setQueueItems] = useState([]);
@@ -60,9 +109,257 @@ export default function DeveloperDashboard() {
   const [managerFilter, setManagerFilter] = useState('All');
   const [updatingOpId, setUpdatingOpId] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [botStatus, setBotStatus] = useState({ isRunning: false, state: 'idle', workersAssigned: 9 });
+  // Authoritative Single Source of Truth: Driven by Supabase bot_control across all devices & sessions
+  // Initialized from localStorage to guarantee zero-flicker on browser refresh
+  const [botStatus, setBotStatus] = useState(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('workday_bot_status');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (parsed && typeof parsed === 'object') return parsed;
+        }
+      } catch {}
+    }
+    return { isRunning: false, state: 'idle', workersAssigned: 9, isSubmitting: false, isScanning: false };
+  });
+
+  // Always keep localStorage synchronized with the latest botStatus
+  useEffect(() => {
+    if (typeof window !== 'undefined' && botStatus) {
+      try {
+        localStorage.setItem('workday_bot_status', JSON.stringify(botStatus));
+      } catch {}
+    }
+  }, [botStatus]);
+
+  const syncStatus = useCallback(() => {
+    fetchBotDaemonStatus().then((res) => {
+      if (res?.success) {
+        setBotStatus(res);
+        try {
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('workday_bot_status', JSON.stringify(res));
+          }
+        } catch {}
+      }
+    }).catch(() => {});
+  }, []);
+
+  const syncStatusRef = useRef(syncStatus);
+  useEffect(() => {
+    syncStatusRef.current = syncStatus;
+  }, [syncStatus]);
+
+  const loadSeqRef = useRef(0);
+  const inFlightLoadRef = useRef(false);
+  const realtimeDebounceRef = useRef(null);
+
+  // Dynamic data loading function with visibility awareness & stale-response protection
+  const loadDynamicData = useCallback(async (silent = false) => {
+    // Guard: never poll if user is on another browser tab or window is minimized
+    if (silent && typeof document !== 'undefined' && document.hidden) return;
+    // Guard: never let background polling / realtime events cancel an in-flight load (prevents KPIs staying stuck at 0)
+    if (silent && inFlightLoadRef.current) return;
+    const seq = ++loadSeqRef.current;
+    inFlightLoadRef.current = true;
+    const todayStr = getTodayDateStr();
+    const effectiveDate = date || todayStr;
+    if (!silent) setLoading(true);
+    try {
+      const [kpiRes, workerRes, appsRes, queueRes, daemonRes] = await Promise.all([
+        fetchDynamicKPIMetrics({ dateStr: effectiveDate, timeframe }),
+        fetchWorkerStatuses(),
+        fetchApplicationsDynamic({ dateStr: effectiveDate, timeframe, limit: 300 }),
+        fetchBatchQueue(),
+        fetchBotDaemonStatus(),
+      ]);
+
+      // Ignore stale responses superseded by a newer loadDynamicData invocation
+      if (seq !== loadSeqRef.current) return;
+
+      if (daemonRes?.success) {
+        setBotStatus(daemonRes);
+      }
+
+      if (workerRes?.success) {
+        setWorkerPool(workerRes);
+      }
+
+      if (kpiRes.success) {
+        // Authentic submitted applications strictly without already_applied
+        const authenticSubmitted = (kpiRes.submittedOnly !== undefined)
+          ? kpiRes.submittedOnly
+          : (appsRes.applications || []).filter((a) => {
+              const st = (a.status || '').toLowerCase();
+              return st === 'submitted' || st === 'completed';
+            }).length;
+
+        setKpis({
+          submitted: authenticSubmitted,
+          alreadyApplied: kpiRes.alreadyApplied || 0,
+          applying: kpiRes.applying,
+          failed: kpiRes.failed,
+          queued: kpiRes.queued,
+          total: kpiRes.total,
+        });
+      }
+
+      if (appsRes.success) {
+        // Keep all applications including already_applied and failed so they can be audited in Runs and Errors
+        setApplications(appsRes.applications || []);
+      }
+
+      if (queueRes.success) {
+        setQueueItems(queueRes.queue || []);
+      }
+    } catch (err) {
+      console.error('Error loading developer dynamic data:', err);
+    } finally {
+      if (seq === loadSeqRef.current) {
+        inFlightLoadRef.current = false;
+      }
+      if (!silent) setLoading(false);
+    }
+  }, [date, timeframe]);
+
+  const loadDynamicDataRef = useRef(loadDynamicData);
+  useEffect(() => {
+    loadDynamicDataRef.current = loadDynamicData;
+  }, [loadDynamicData]);
+
+  // Fast initial check on mount & persistent single-channel Realtime sync (mounted once, zero socket thrashing)
+  useEffect(() => {
+    let isMounted = true;
+    syncStatusRef.current?.();
+
+    // Single consolidated Realtime channel across tables for instant push updates
+    const channel = supabase
+      ?.channel('dev_dashboard_realtime_sync')
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'bot_control' },
+        (payload) => {
+          if (!isMounted) return;
+          const bc = payload.new;
+          if (bc) {
+            const isUniversalRunning = Boolean(bc.universal_status === 'running' || bc.universal_enabled === true || bc.stage === 'parallel');
+            const isScanRunning = Boolean(bc.scan_status === 'running' || bc.scan_enabled === true || isUniversalRunning);
+            const isSubmitRunning = Boolean(bc.submit_status === 'running' || bc.submit_enabled === true || isUniversalRunning);
+            const isRunning = Boolean(bc.is_running && (isScanRunning || isSubmitRunning || isUniversalRunning));
+            setBotStatus((prev) => ({
+              ...prev,
+              success: true,
+              isRunning,
+              isScanning: isScanRunning,
+              isSubmitting: isSubmitRunning,
+              isUniversalRunning,
+              stage: bc.stage || (isScanRunning && isSubmitRunning ? 'parallel' : isSubmitRunning ? 'submitting' : isScanRunning ? 'scanning' : 'idle'),
+              mode: bc.mode || 'idle',
+              botControl: bc,
+            }));
+          }
+          syncStatusRef.current?.();
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'job_distributions' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'worker_status' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'batch_job_queue' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.warn(`[REALTIME] Notice: realtime channel ${status}. Polling fallback active.`);
+        }
+      });
+
+    // High-frequency polling across devices (1s) so toggle state syncs instantly across mobile & desktop
+    const interval = setInterval(() => {
+      syncStatusRef.current?.();
+    }, 1000);
+
+    // Immediate multi-device & multi-tab fallback listeners
+    const handleStorage = (e) => {
+      if (e.key === 'workday_bot_status' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          setBotStatus(parsed);
+        } catch {}
+      }
+    };
+    const handleWindowFocusOrVisible = () => {
+      if (isMounted) syncStatusRef.current?.();
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', handleStorage);
+      window.addEventListener('focus', handleWindowFocusOrVisible);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleWindowFocusOrVisible);
+    }
+
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorage);
+        window.removeEventListener('focus', handleWindowFocusOrVisible);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleWindowFocusOrVisible);
+      }
+      if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+      if (channel && supabase?.removeChannel) {
+        supabase.removeChannel(channel).catch(() => {});
+      }
+    };
+  }, []);
+
   const [isTriggering, setIsTriggering] = useState(false);
+  const [isSubmitTriggering, setIsSubmitTriggering] = useState(false);
+  const [showCsvUploadModal, setShowCsvUploadModal] = useState(false);
+  const [csvDragOver, setCsvDragOver] = useState(false);
+  const [csvFileName, setCsvFileName] = useState('');
+  const [csvRawText, setCsvRawText] = useState('');
+  const [csvPreview, setCsvPreview] = useState(null);
+  const [csvUploading, setCsvUploading] = useState(false);
+  const csvFileInputRef = useRef(null);
   const [triggerToast, setTriggerToast] = useState(null);
+
+  // Dedicated Backend Daemon URL & Connection Status
+  const [backendUrl, setBackendUrl] = useState(() => getBackendBaseUrl());
+  const [backendUrlInput, setBackendUrlInput] = useState(() => getBackendBaseUrl());
+  const [showBackendConfig, setShowBackendConfig] = useState(false);
+  const [backendPingStatus, setBackendPingStatus] = useState('checking'); // 'connected' | 'offline' | 'checking'
 
   const tabs = ['System', 'Worker Logs', 'CA Roster', 'Runs', 'Errors', 'Queue', 'Debugger', 'Guide'];
 
@@ -73,83 +370,84 @@ export default function DeveloperDashboard() {
     return 'Today';
   }, [timeframe]);
 
-  // Live polling for Batch Worker Logs when Worker Logs tab is active
+  // Authoritative active states driven by Supabase bot_control across all devices
+  const isUniversalActive = Boolean(
+    botStatus.isUniversalRunning ||
+    botStatus.botControl?.universal_status === 'running' ||
+    botStatus.botControl?.universal_enabled === true ||
+    (botStatus.isScanning && botStatus.isSubmitting) ||
+    botStatus.stage === 'parallel'
+  );
+  const isScanActive = Boolean(botStatus.isScanning || isUniversalActive);
+  const isSubmitActive = Boolean(botStatus.isSubmitting || isUniversalActive);
+  const isAnyPipelineActive = isScanActive || isSubmitActive || isUniversalActive;
+
+  // Periodic Backend Ping to check connectivity
   useEffect(() => {
-    if (activeTab !== 'Worker Logs') return;
+    let isMounted = true;
+    async function checkBackend() {
+      try {
+        const res = await fetchBotDaemonStatus();
+        if (!isMounted) return;
+        setBackendPingStatus(res.success && (res.isRunning !== undefined) ? 'connected' : 'offline');
+      } catch {
+        if (isMounted) setBackendPingStatus('offline');
+      }
+    }
+    checkBackend();
+    const interval = isAnyPipelineActive ? setInterval(checkBackend, 10000) : null;
+    return () => {
+      isMounted = false;
+      if (interval) clearInterval(interval);
+    };
+  }, [backendUrl, isAnyPipelineActive]);
+
+  // Live polling for Batch Worker Logs (continuous on Worker Logs tab or whenever any pipeline is running)
+  useEffect(() => {
     let isMounted = true;
     async function pollBatchLogs() {
-      const res = await fetchBatchWorkerLogs({ limit: 120 });
+      const res = await fetchBatchWorkerLogs({ limit: 150 });
       if (!isMounted) return;
       if (res.success && res.batches) {
         setBatchLogs(res.batches);
       }
     }
+    // Immediate initial fetch on mount and tab switch
     pollBatchLogs();
-    const interval = setInterval(pollBatchLogs, 2500);
+
+    // Visibility-aware poll: 2.5s on Worker Logs tab, 3s when any pipeline is active
+    const pollIntervalMs = activeTab === 'Worker Logs' ? 2500 : (isAnyPipelineActive ? 3000 : null);
+    if (!pollIntervalMs) return;
+
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      pollBatchLogs();
+    }, pollIntervalMs);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [activeTab]);
+  }, [activeTab, isAnyPipelineActive]);
 
-  // Load all dynamic data with real-time polling and Supabase Realtime channel
+  // 1. Load static reference data (managers, clients, client_assignment_log, operators) once per mount/date
   useEffect(() => {
     let isMounted = true;
-    async function loadData(silent = false) {
-      if (!silent) setLoading(true);
+    async function loadStaticReferenceData() {
       try {
-        const [kpiRes, workerRes, healthRes, appsRes, queueRes, opsRes, mgrsRes, logsRes, clientsRes, daemonRes] = await Promise.all([
-          fetchDynamicKPIMetrics({ dateStr: date, timeframe }),
-          fetchWorkerStatuses(),
-          checkAllApiHealth(),
-          fetchApplicationsDynamic({ dateStr: date, timeframe, limit: 300 }),
-          fetchBatchQueue(),
-          fetchAllOperators(),
+        const [mgrsRes, logsRes, clientsRes, opsRes] = await Promise.all([
           supabase.from('managers').select('*'),
           supabase.from('client_assignment_log').select('applywizz_id, ca_email, ca_id').order('assignment_date', { ascending: false }).limit(1000),
           supabase.from('clients').select('applywizz_id, client_name, ca_email, current_ca_email'),
-          fetchBotDaemonStatus(),
+          fetchAllOperators().catch(() => ({ success: false, operators: [] })),
         ]);
-
-        if (daemonRes?.success) {
-          setBotStatus(daemonRes);
-        }
 
         if (!isMounted) return;
 
-        const activeWorkersCount = workerRes?.success ? (workerRes.inFlight || 0) : 0;
-        if (workerRes?.success) {
-          setWorkerPool(workerRes);
-        }
-
-        if (kpiRes.success) {
-          // Double-guard: If 0 workers are in active state, applying is strictly 0
-          const reconciledApplying = activeWorkersCount > 0 ? Math.min(kpiRes.applying, activeWorkersCount) : 0;
-          setKpis({
-            submitted: kpiRes.submitted,
-            applying: reconciledApplying,
-            failed: kpiRes.failed,
-            queued: kpiRes.queued,
-            total: kpiRes.total,
-          });
-        }
-
-        setHealthResults(healthRes);
-
-        if (appsRes.success) {
-          setApplications(appsRes.applications || []);
-        }
-
-        if (queueRes.success) {
-          setQueueItems(queueRes.queue || []);
-        }
-
-        if (opsRes.success) {
-          setOperators(opsRes.operators || []);
-        }
-
-        if (mgrsRes.data) {
+        if (mgrsRes?.data) {
           setManagers(mgrsRes.data || []);
+        }
+        if (opsRes?.success) {
+          setOperators(opsRes.operators || []);
         }
 
         const cMap = new Map();
@@ -178,39 +476,71 @@ export default function DeveloperDashboard() {
         }
         setClientToCaMap(cMap);
       } catch (err) {
-        console.error('Error loading developer dashboard data:', err);
-      } finally {
-        if (isMounted && !silent) setLoading(false);
+        console.warn('Error loading static developer reference data:', err);
       }
     }
+    loadStaticReferenceData();
+    return () => { isMounted = false; };
+  }, [date]);
 
-    loadData(false);
+  // 2. Health check runs on mount and every 60 seconds (or when tab becomes visible)
+  useEffect(() => {
+    let isMounted = true;
+    async function runHealthCheck() {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      try {
+        const healthRes = await checkAllApiHealth();
+        if (isMounted) setHealthResults(healthRes);
+      } catch { }
+    }
+    runHealthCheck();
+    const healthInterval = setInterval(runHealthCheck, 60000);
+    return () => { isMounted = false; clearInterval(healthInterval); };
+  }, []);
 
-    // Dynamic 3s interval for smooth active polling without flicker
+  // 3. Load dynamic real-time data with visibility awareness & intelligent rate throttling
+  useEffect(() => {
+    let isMounted = true;
+
+    loadDynamicData(false);
+
+    // Refresh immediately when returning to tab from background
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && isMounted) {
+        loadDynamicData(true);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    // Responsive polling fallback: 4s during active pipeline execution, 10s when idle
+    const intervalMs = isAnyPipelineActive ? 4000 : 10000;
     const pollInterval = setInterval(() => {
-      loadData(true);
-    }, 3000);
-
-    // Supabase Realtime channel for instant push updates
-    const channel = supabase
-      .channel('dev-dashboard-realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'applications' }, () => loadData(true))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'worker_status' }, () => loadData(true))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'batch_job_queue' }, () => loadData(true))
-      .subscribe();
+      if (isMounted) loadDynamicData(true);
+    }, intervalMs);
 
     return () => {
       isMounted = false;
-      clearInterval(pollInterval);
-      supabase.removeChannel(channel);
+      if (pollInterval) clearInterval(pollInterval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
-  }, [date, timeframe]);
+  }, [loadDynamicData, isAnyPipelineActive]);
 
   // Filtered runs for Runs tab
   const filteredRuns = useMemo(() => {
     return applications.filter((app) => {
+      const st = (app.status || '').toLowerCase();
       if (statusFilter === 'All') return true;
-      return app.status?.toLowerCase() === statusFilter.toLowerCase();
+      const s = statusFilter.toLowerCase();
+      if (s === 'already_applied') return st === 'already_applied';
+      if (s === 'submitted') return st === 'submitted' || st === 'completed';
+      if (s === 'applying' || s === 'in_progress') return ['applying', 'in_flight', 'in_progress', 'started'].includes(st);
+      if (s === 'ready_for_review' || s === 'queued') return (st === 'ready_for_review' || st === 'ready_to_review') && app.is_fully_answered === true;
+      if (s === 'needs_answers') return st === 'needs_answers' || app.is_fully_answered === false;
+      return st === s;
     });
   }, [applications, statusFilter]);
 
@@ -329,25 +659,94 @@ export default function DeveloperDashboard() {
     return applications.filter((app) => (app.status || '').toLowerCase() === 'failed');
   }, [applications]);
 
+  // Group failed applications by canonical job URL: 1 row per unique job, showing failed client count & client IDs
+  const groupedFailedJobs = useMemo(() => {
+    const jobGroups = new Map();
+
+    for (const app of failedApps) {
+      const rawUrl = app.job_url || '';
+      const canonicalUrl = cleanCanonicalJobUrl(rawUrl) || rawUrl.trim().toLowerCase();
+      if (!canonicalUrl) continue;
+
+      const normId = (app.applywizz_id || '').toUpperCase().trim();
+      const stoppedBlock = resolveStoppedBlock(app);
+      const shot = extractFailureScreenshot(app);
+
+      // Collect client IDs (handles both single applywizz_id or an array/json of client_ids)
+      const rawCids = Array.isArray(app.client_ids)
+        ? app.client_ids
+        : (typeof app.client_ids === 'string'
+            ? (() => { try { const p = JSON.parse(app.client_ids); return Array.isArray(p) ? p : [app.client_ids]; } catch { return [app.client_ids]; } })()
+            : []);
+      const allAppCids = new Set(rawCids.map((c) => String(c || '').toUpperCase().trim()).filter(Boolean));
+      if (normId) allAppCids.add(normId);
+
+      if (!jobGroups.has(canonicalUrl)) {
+        jobGroups.set(canonicalUrl, {
+          id: app.id,
+          canonical_job_url: canonicalUrl,
+          job_url: app.job_url,
+          company: app.company || 'Workday Tenant',
+          role_title: app.role_title || app.job_title || 'Workday Application',
+          stopped_at_step: stoppedBlock,
+          failure_reason: app.failure_reason || app.error_message || 'wizard_did_not_reach_review',
+          screenshot_url: shot,
+          client_ids: Array.from(allAppCids),
+          ca_emails: new Set(),
+          manager_names: new Set(),
+          sample_app: app,
+        });
+      } else {
+        const existing = jobGroups.get(canonicalUrl);
+        for (const cid of allAppCids) {
+          if (!existing.client_ids.includes(cid)) {
+            existing.client_ids.push(cid);
+          }
+        }
+        if (!existing.screenshot_url && shot) {
+          existing.screenshot_url = shot;
+        }
+      }
+
+      const grp = jobGroups.get(canonicalUrl);
+      const clientMeta = clientToCaMap.get(normId);
+      const caEmail = (app.ca_id || clientMeta?.caEmail || '').toLowerCase().trim();
+      if (caEmail) {
+        grp.ca_emails.add(caEmail);
+        const op = operatorMap.get(caEmail);
+        const mgr = op?.manager_name || (op?.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70' ? 'Balaji' : 'Ramakrishna');
+        if (mgr) grp.manager_names.add(mgr);
+      }
+    }
+
+    return Array.from(jobGroups.values()).map((g) => ({
+      ...g,
+      failed_client_count: g.client_ids.length,
+      client_ids_json: JSON.stringify(g.client_ids),
+      ca_display: Array.from(g.ca_emails).slice(0, 3).join(', ') + (g.ca_emails.size > 3 ? ` +${g.ca_emails.size - 3}` : ''),
+      manager_display: Array.from(g.manager_names).join(', ') || 'Unassigned',
+    }));
+  }, [failedApps, clientToCaMap, operatorMap]);
+
   // Filtered failed applications for individual audit
   const filteredFailedApps = useMemo(() => {
-    return failedApps.filter((app) => {
-      const stoppedBlock = resolveStoppedBlock(app);
-      const matchesBlock = stoppedBlockFilter === 'All' || stoppedBlock.toLowerCase().includes(stoppedBlockFilter.toLowerCase());
+    return groupedFailedJobs.filter((job) => {
+      const matchesBlock = stoppedBlockFilter === 'All' || job.stopped_at_step.toLowerCase().includes(stoppedBlockFilter.toLowerCase());
       
       const q = errorSearchQuery.toLowerCase().trim();
       if (!q) return matchesBlock;
 
-      const awlId = (app.applywizz_id || '').toLowerCase();
-      const company = (app.company || '').toLowerCase();
-      const reason = (app.failure_reason || '').toLowerCase();
-      const ca = (app.ca_id || clientToCaMap.get((app.applywizz_id || '').toUpperCase())?.caEmail || '').toLowerCase();
+      const clientMatch = job.client_ids.some((cid) => cid.toLowerCase().includes(q));
+      const companyMatch = (job.company || '').toLowerCase().includes(q);
+      const roleMatch = (job.role_title || '').toLowerCase().includes(q);
+      const reasonMatch = (job.failure_reason || '').toLowerCase().includes(q);
+      const caMatch = (job.ca_display || '').toLowerCase().includes(q);
 
-      return matchesBlock && (awlId.includes(q) || company.includes(q) || reason.includes(q) || ca.includes(q));
+      return matchesBlock && (clientMatch || companyMatch || roleMatch || reasonMatch || caMatch);
     });
-  }, [failedApps, stoppedBlockFilter, errorSearchQuery, clientToCaMap]);
+  }, [groupedFailedJobs, stoppedBlockFilter, errorSearchQuery]);
 
-  // Handle open in debugger
+  // Handle open in debug view
   const handleOpenDebugger = async (appId) => {
     setActiveTab('Debugger');
     setDebugSearch(appId);
@@ -394,9 +793,10 @@ export default function DeveloperDashboard() {
         !operatorSearch ||
         op.name.toLowerCase().includes(q) ||
         op.email.toLowerCase().includes(q);
+      const mName = (op.manager_name || (op.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70' ? 'Balaji' : (op.manager_id === 'bebf9e8d-5bcc-4f77-b0a8-b8b80c3ca744' ? 'Ramakrishna' : ''))).toLowerCase();
       const matchesManager =
         managerFilter === 'All' ||
-        op.manager_name.toLowerCase().includes(managerFilter.toLowerCase());
+        mName.includes(managerFilter.toLowerCase());
       return matchesSearch && matchesManager;
     });
   }, [operators, operatorSearch, managerFilter]);
@@ -406,21 +806,40 @@ export default function DeveloperDashboard() {
     return healthResults.find((h) => h.id === id) || { ok: true, status: 'OK', time: 15, meta: 'Online' };
   };
 
-  // Handle triggering autonomous 9-worker pipeline
+  // Handle triggering autonomous 3-worker pipeline (Scan & Resolve)
   const handleTriggerBot = async () => {
     setIsTriggering(true);
-    setTriggerToast({ type: 'info', text: '⚡ Dispatching 9-Worker Pipeline trigger...' });
     try {
+      setTriggerToast({ type: 'info', text: '⚡ Dispatching 3-Worker Pipeline trigger (Scan & Resolve)...' });
+      setBotStatus((prev) => ({
+        ...prev,
+        isRunning: true,
+        isScanning: true,
+        state: prev.isSubmitting ? 'parallel' : 'scanning',
+        stage: prev.isSubmitting ? 'parallel' : 'scanning',
+        botControl: {
+          ...(prev?.botControl || {}),
+          is_running: true,
+          scan_status: 'running',
+          scan_enabled: true,
+          scan_stop_requested: false,
+          stage: prev.isSubmitting ? 'parallel' : 'scanning',
+        },
+      }));
+      setActiveBatchView('scanning');
       const res = await triggerAutonomousBot();
       if (res.success) {
         setTriggerToast({
           type: 'success',
-          text: '✓ Autonomous 9-Worker Pipeline Triggered! Workers are actively scanning links, pre-resolving questions, and preparing submissions.',
+          text: '✓ Autonomous 3-Worker Pipeline Triggered! Dedicated workers are actively scanning links and pre-resolving questions.',
         });
-        setBotStatus((prev) => ({ ...prev, isRunning: true, state: 'running' }));
       } else {
         setTriggerToast({ type: 'error', text: 'Trigger error: ' + (res.error || 'Failed to dispatch signal') });
       }
+      await syncStatusRef.current?.();
+      fetchBatchWorkerLogs({ limit: 150 }).then((logRes) => {
+        if (logRes?.success && logRes?.batches) setBatchLogs(logRes.batches);
+      }).catch(() => {});
     } catch (err) {
       setTriggerToast({ type: 'error', text: 'Trigger error: ' + err.message });
     } finally {
@@ -429,21 +848,58 @@ export default function DeveloperDashboard() {
     }
   };
 
-  // Handle stopping autonomous workers
+  // Handle stopping autonomous scan & resolve workers
   const handleStopBot = async () => {
     setIsTriggering(true);
-    setTriggerToast({ type: 'info', text: '🛑 Halting all 9 background workers...' });
+    setTriggerToast({ type: 'info', text: '🛑 Halting all background scan & resolve workers immediately...' });
+    
+    // Immediately reflect stopped state in UI without waiting
+    setBotStatus((prev) => ({
+      ...prev,
+      isScanning: false,
+      isRunning: prev.isSubmitting,
+      state: prev.isSubmitting ? 'submitting' : 'stopped',
+      botControl: {
+        ...(prev?.botControl || {}),
+        scan_status: 'off',
+        scan_enabled: false,
+        scan_stop_requested: true,
+        is_running: prev.isSubmitting,
+        stage: prev.isSubmitting ? 'submitting' : 'idle',
+      },
+    }));
+    setWorkerPool((prev) => ({
+      ...prev,
+      inFlight: prev.submittingActive || 0,
+      scanningActive: 0,
+      resolvingActive: 0,
+    }));
+
+    // Inject immediate visual stop banner into both Scanning and Resolving terminals
+    const stopEntry = {
+      id: 'stop-' + Date.now(),
+      ts: new Date().toISOString(),
+      step_index: 0,
+      message: '🛑 [STOPPED] Background worker activity TERMINATED immediately by user. All browser contexts closed and workers set to idle.',
+      level: 'warn',
+    };
+    setBatchLogs((prev) => ({
+      ...prev,
+      scanning: [stopEntry, ...(prev.scanning || [])],
+      resolving: [stopEntry, ...(prev.resolving || [])],
+    }));
+
     try {
       const res = await stopAutonomousBot();
       if (res.success) {
         setTriggerToast({
           type: 'success',
-          text: '✓ All 9 autonomous background workers have been STOPPED and reset to idle.',
+          text: '✓ All scanning workers and browser contexts STOPPED immediately and set to idle.',
         });
-        setBotStatus((prev) => ({ ...prev, isRunning: false, state: 'stopped' }));
       } else {
         setTriggerToast({ type: 'error', text: 'Stop error: ' + (res.error || 'Failed to stop workers') });
       }
+      await syncStatusRef.current?.();
     } catch (err) {
       setTriggerToast({ type: 'error', text: 'Stop error: ' + err.message });
     } finally {
@@ -452,62 +908,337 @@ export default function DeveloperDashboard() {
     }
   };
 
+  // Handle triggering both scanning & submission stages in parallel
+  const handleTriggerAllParallel = async () => {
+    setIsTriggering(true);
+    setIsSubmitTriggering(true);
+    try {
+      setTriggerToast({ type: 'info', text: '⚡ Launching Universal Parallel Pipeline (Scanning & Submitting)...' });
+      setBotStatus((prev) => ({
+        ...prev,
+        isRunning: true,
+        isScanning: true,
+        isSubmitting: true,
+        isUniversalRunning: true,
+        state: 'parallel',
+        stage: 'parallel',
+        botControl: {
+          ...(prev?.botControl || {}),
+          is_running: true,
+          universal_status: 'running',
+          universal_enabled: true,
+          scan_status: 'running',
+          scan_enabled: true,
+          submit_status: 'running',
+          submit_enabled: true,
+          stage: 'parallel',
+        },
+      }));
+      const res = await triggerAllParallelStage();
+      if (res.success) {
+        setTriggerToast({
+          type: 'success',
+          text: '✓ Universal Parallel Pipeline Triggered! Both Scanning and Submitting workers are running concurrently.',
+        });
+      } else {
+        setTriggerToast({ type: 'error', text: 'Trigger error: ' + (res.error || 'Failed to dispatch parallel trigger') });
+      }
+      await syncStatusRef.current?.();
+    } catch (err) {
+      setTriggerToast({ type: 'error', text: 'Trigger error: ' + err.message });
+    } finally {
+      setIsTriggering(false);
+      setIsSubmitTriggering(false);
+      setTimeout(() => setTriggerToast(null), 10000);
+    }
+  };
+
+  // Handle triggering submission pipeline for all approved applications
+  const handleTriggerSubmissions = async () => {
+    setIsSubmitTriggering(true);
+    try {
+      setTriggerToast({ type: 'info', text: '🚀 Launching Submissions across dedicated workers...' });
+      setBotStatus((prev) => ({
+        ...prev,
+        isRunning: true,
+        isSubmitting: true,
+        state: prev.isScanning ? 'parallel' : 'submitting',
+        stage: prev.isScanning ? 'parallel' : 'submitting',
+        botControl: {
+          ...(prev?.botControl || {}),
+          is_running: true,
+          submit_status: 'running',
+          submit_enabled: true,
+          submit_stop_requested: false,
+          stage: prev.isScanning ? 'parallel' : 'submitting',
+        },
+      }));
+      setActiveBatchView('submitting');
+      const res = await triggerSubmissionStage();
+      if (res.success) {
+        setTriggerToast({
+          type: 'success',
+          text: '✓ Submissions Pipeline Triggered! Submitting approved applications across dedicated workers.',
+        });
+      } else {
+        setTriggerToast({ type: 'error', text: 'Submission trigger error: ' + (res.error || 'Failed to launch submissions') });
+      }
+      await syncStatusRef.current?.();
+      fetchBatchWorkerLogs({ limit: 150 }).then((logRes) => {
+        if (logRes?.success && logRes?.batches) setBatchLogs(logRes.batches);
+      }).catch(() => {});
+    } catch (err) {
+      setTriggerToast({ type: 'error', text: 'Submission trigger error: ' + err.message });
+    } finally {
+      setIsSubmitTriggering(false);
+      setTimeout(() => setTriggerToast(null), 10000);
+    }
+  };
+
+  // Handle hard stopping ALL workers (both Scanning & Submissions) immediately
+  const handleStopAllParallel = async () => {
+    setIsTriggering(true);
+    setIsSubmitTriggering(true);
+    setTriggerToast({ type: 'info', text: '🛑 Halting ALL background workers immediately across both pipelines...' });
+
+    // Immediately reflect stopped state in UI
+    setBotStatus((prev) => ({
+      ...prev,
+      isRunning: false,
+      isScanning: false,
+      isSubmitting: false,
+      isUniversalRunning: false,
+      state: 'idle',
+      stage: 'idle',
+      botControl: {
+        ...(prev?.botControl || {}),
+        is_running: false,
+        universal_status: 'off',
+        universal_enabled: false,
+        universal_stop_requested: true,
+        scan_status: 'off',
+        scan_enabled: false,
+        scan_stop_requested: true,
+        submit_status: 'off',
+        submit_enabled: false,
+        submit_stop_requested: true,
+        stage: 'idle',
+      },
+    }));
+    setWorkerPool((prev) => ({
+      ...prev,
+      inFlight: 0,
+      scanningActive: 0,
+      resolvingActive: 0,
+    }));
+
+    try {
+      const res = await stopAllParallelStage();
+      if (res.success) {
+        setTriggerToast({
+          type: 'success',
+          text: '✓ All workers STOPPED immediately. All browser contexts closed and database status reset to idle.',
+        });
+      }
+      await syncStatusRef.current?.();
+    } catch (err) {
+      setTriggerToast({ type: 'error', text: 'Stop error: ' + err.message });
+    } finally {
+      setIsTriggering(false);
+      setIsSubmitTriggering(false);
+      setTimeout(() => setTriggerToast(null), 8000);
+    }
+  };
+
+  // Handle stopping submissions pipeline
+  const handleStopSubmissions = async () => {
+    setIsSubmitTriggering(true);
+    setTriggerToast({ type: 'info', text: '🛑 Halting all submission workers immediately...' });
+    
+    // Immediately reflect stopped state in UI
+    setBotStatus((prev) => ({
+      ...prev,
+      isSubmitting: false,
+      isRunning: prev.isScanning,
+      state: prev.isScanning ? 'scanning' : 'idle',
+      stage: prev.isScanning ? 'scanning' : 'idle',
+      botControl: {
+        ...(prev?.botControl || {}),
+        submit_status: 'off',
+        submit_enabled: false,
+        submit_stop_requested: true,
+        is_running: prev.isScanning,
+        stage: prev.isScanning ? 'scanning' : 'idle',
+      },
+    }));
+    setWorkerPool((prev) => ({
+      ...prev,
+      inFlight: (prev.scanningActive || 0) + (prev.resolvingActive || 0),
+      submittingActive: 0,
+    }));
+
+    // Inject immediate visual stop banner into Submitting terminal
+    const stopEntry = {
+      id: 'stop-submit-' + Date.now(),
+      ts: new Date().toISOString(),
+      step_index: 0,
+      message: '🛑 [STOPPED] Submission pipeline TERMINATED immediately by user. Active browser contexts aborted.',
+      level: 'warn',
+    };
+    setBatchLogs((prev) => ({
+      ...prev,
+      submitting: [stopEntry, ...(prev.submitting || [])],
+    }));
+
+    try {
+      const res = await stopSubmissionStage();
+      if (res.success) {
+        setTriggerToast({
+          type: 'success',
+          text: '✓ All submission workers STOPPED immediately. Active submission browser windows aborted.',
+        });
+      } else {
+        setTriggerToast({ type: 'error', text: 'Stop error: ' + (res.error || 'Failed to stop submissions') });
+      }
+      await syncStatusRef.current?.();
+    } catch (err) {
+      setTriggerToast({ type: 'error', text: 'Stop error: ' + err.message });
+    } finally {
+      setIsSubmitTriggering(false);
+      setTimeout(() => setTriggerToast(null), 8000);
+    }
+  };
+
   return (
     <div className="dashboard-container">
-      {/* 9-Worker Autonomous Pipeline Trigger Banner */}
+      {/* Autonomous Pipeline Clear Status Banner (Automated CSV-Driven: 3 Scan/Resolve + 3 Submit Workers) */}
       <div style={{
-        background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)',
+        background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
         border: '1px solid #334155',
-        borderRadius: '8px',
-        padding: '1rem 1.5rem',
+        borderRadius: '10px',
+        padding: '1.25rem 1.75rem',
         marginBottom: '1.25rem',
         display: 'flex',
         justifyContent: 'space-between',
         alignItems: 'center',
         flexWrap: 'wrap',
-        gap: '1rem',
-        boxShadow: '0 4px 12px rgba(0, 0, 0, 0.25)'
+        gap: '1.25rem',
+        boxShadow: '0 4px 16px rgba(0, 0, 0, 0.3)'
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1.25rem' }}>
           <div style={{
-            width: '42px',
-            height: '42px',
-            borderRadius: '8px',
-            background: botStatus.isRunning ? 'rgba(16, 185, 129, 0.15)' : 'rgba(56, 189, 248, 0.15)',
-            border: botStatus.isRunning ? '1px solid #10b981' : '1px solid #0284c7',
+            width: '46px',
+            height: '46px',
+            borderRadius: '10px',
+            background: (isScanActive || isSubmitActive) ? 'rgba(16, 185, 129, 0.15)' : 'rgba(56, 189, 248, 0.12)',
+            border: (isScanActive || isSubmitActive) ? '1px solid #10b981' : '1px solid #0284c7',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            color: botStatus.isRunning ? '#34d399' : '#38bdf8',
-            fontSize: '1.25rem'
+            color: (isScanActive || isSubmitActive) ? '#34d399' : '#38bdf8',
+            fontSize: '1.4rem'
           }}>
-            {botStatus.isRunning ? '🚀' : '⚡'}
+            {(isScanActive || isSubmitActive) ? '⚡' : '📂'}
           </div>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#f8fafc', fontWeight: 700 }}>
-                Autonomous 9-Worker Pipeline Engine
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc', fontWeight: 700 }}>
+                Autonomous Pipeline (Automated on CSV Upload)
               </h3>
               <span style={{
                 fontSize: '0.72rem',
                 fontWeight: 700,
-                padding: '2px 8px',
+                padding: '3px 10px',
                 borderRadius: '12px',
-                background: botStatus.isRunning ? 'rgba(16, 185, 129, 0.2)' : 'rgba(239, 68, 68, 0.15)',
-                color: botStatus.isRunning ? '#34d399' : '#f87171',
-                border: botStatus.isRunning ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(239, 68, 68, 0.3)',
+                background: (isScanActive || isSubmitActive) ? 'rgba(16, 185, 129, 0.2)' : 'rgba(148, 163, 184, 0.15)',
+                color: (isScanActive || isSubmitActive) ? '#34d399' : '#94a3b8',
+                border: (isScanActive || isSubmitActive) ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(148, 163, 184, 0.3)',
               }}>
-                {botStatus.isRunning ? `ACTIVE • ${workerPool.inFlight || 9} WORKERS RUNNING` : 'STOPPED • ALL 9 WORKERS IDLE'}
+                {(isScanActive || isSubmitActive) ? 'PIPELINE ACTIVE' : 'PIPELINE IDLE • READY FOR CSV'}
               </span>
             </div>
-            <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
-              3 Scanning Workers &bull; 3 Resolving Workers &bull; 3 Submitting Workers &mdash; 4-Tier Pre-Resolution &amp; Instant Stop Protection.
-            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '6px', flexWrap: 'wrap' }}>
+              <div style={{
+                fontSize: '0.78rem',
+                color: '#cbd5e1',
+                background: 'rgba(30, 41, 59, 0.8)',
+                padding: '3px 10px',
+                borderRadius: '6px',
+                border: '1px solid rgba(56, 189, 248, 0.3)'
+              }}>
+                <strong style={{ color: '#38bdf8' }}>Pool 1 (Scan &amp; Resolve):</strong> {workerPool.scanWorkers?.length || 4} Dedicated Workers ({isScanActive ? 'Active' : 'Idle'})
+              </div>
+              <div style={{
+                fontSize: '0.78rem',
+                color: '#cbd5e1',
+                background: 'rgba(30, 41, 59, 0.8)',
+                padding: '3px 10px',
+                borderRadius: '6px',
+                border: '1px solid rgba(129, 140, 248, 0.3)'
+              }}>
+                <strong style={{ color: '#818cf8' }}>Pool 2 (Submissions):</strong> {workerPool.submitWorkers?.length || 4} Dedicated Workers ({isSubmitActive ? 'Active' : 'Idle'})
+              </div>
+              <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
+                • Triggers automatically when tasks are uploaded into batch queue
+              </span>
+            </div>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-          {botStatus.isRunning ? (
+          {/* Universal Parallel Pipeline Trigger */}
+          {(isUniversalActive || (isScanActive && isSubmitActive)) ? (
+            <button
+              type="button"
+              onClick={handleStopAllParallel}
+              disabled={isTriggering || isSubmitTriggering}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '0.65rem 1.25rem',
+                borderRadius: '6px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #ef4444 0%, #b91c1c 100%)',
+                color: '#ffffff',
+                fontSize: '0.88rem',
+                fontWeight: 700,
+                cursor: (isTriggering || isSubmitTriggering) ? 'not-allowed' : 'pointer',
+                boxShadow: '0 4px 12px rgba(239, 68, 68, 0.35)',
+                transition: 'all 0.15s ease',
+              }}
+              title="Stop universal pipeline across all workers immediately"
+            >
+              <span>🛑 Stop Universal Pipeline (Running)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleTriggerAllParallel}
+              disabled={isTriggering || isSubmitTriggering}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '0.65rem 1.25rem',
+                borderRadius: '6px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
+                color: '#ffffff',
+                fontSize: '0.88rem',
+                fontWeight: 700,
+                cursor: (isTriggering || isSubmitTriggering) ? 'not-allowed' : 'pointer',
+                boxShadow: '0 4px 12px rgba(139, 92, 246, 0.35)',
+                transition: 'all 0.15s ease',
+              }}
+              title="Run scanning/resolving and submission pipelines simultaneously across all active workers"
+            >
+              <span>⚡ Trigger All (Parallel Pipeline)</span>
+            </button>
+          )}
+
+          {/* Stage 1: Trigger / Stop Scanning & Resolving (3 Workers) */}
+          {isScanActive ? (
             <button
               type="button"
               onClick={handleStopBot}
@@ -516,19 +1247,19 @@ export default function DeveloperDashboard() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '8px',
-                padding: '0.65rem 1.35rem',
+                padding: '0.65rem 1.25rem',
                 borderRadius: '6px',
-                border: 'none',
-                background: 'linear-gradient(135deg, #ef4444 0%, #b91c1c 100%)',
-                color: '#ffffff',
-                fontSize: '0.9rem',
+                border: '1px solid rgba(239, 68, 68, 0.4)',
+                background: 'rgba(239, 68, 68, 0.15)',
+                color: '#f87171',
+                fontSize: '0.88rem',
                 fontWeight: 700,
                 cursor: 'pointer',
-                boxShadow: '0 4px 12px rgba(239, 68, 68, 0.35)',
                 transition: 'all 0.15s ease',
               }}
+              title="Stop scanning workers immediately"
             >
-              <span>🛑 Stop 9-Worker Pipeline</span>
+              <span>🛑 Stop Scanning ({workerPool.scanWorkers?.length || 4} Workers)</span>
             </button>
           ) : (
             <button
@@ -539,42 +1270,163 @@ export default function DeveloperDashboard() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '8px',
-                padding: '0.65rem 1.35rem',
+                padding: '0.65rem 1.25rem',
                 borderRadius: '6px',
                 border: 'none',
                 background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
                 color: '#ffffff',
-                fontSize: '0.9rem',
+                fontSize: '0.88rem',
                 fontWeight: 700,
-                cursor: 'pointer',
+                cursor: isTriggering ? 'not-allowed' : 'pointer',
                 boxShadow: '0 4px 12px rgba(2, 132, 199, 0.35)',
                 transition: 'all 0.15s ease',
               }}
+              title="Trigger parallel workers to scan links and pre-resolve candidate answers into job_distributions"
             >
-              <span>{isTriggering ? '⚡ Dispatching Signal...' : '⚡ Start 9-Worker Pipeline'}</span>
+              <span>⚡ Trigger Scanning & Resolving ({workerPool.scanWorkers?.length || 4} Workers)</span>
             </button>
           )}
 
-          {botStatus.isRunning && (
+          {/* Extra Feature: Active Scanning Workers Live Count Button / Badge */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('Worker Logs')}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '0.65rem 1.15rem',
+              borderRadius: '6px',
+              border: (isScanActive && (workerPool.scanningActive || 0) > 0)
+                ? '1px solid rgba(56, 189, 248, 0.6)'
+                : '1px solid rgba(148, 163, 184, 0.3)',
+              background: (isScanActive && (workerPool.scanningActive || 0) > 0)
+                ? 'rgba(56, 189, 248, 0.18)'
+                : 'rgba(15, 23, 42, 0.6)',
+              color: (isScanActive && (workerPool.scanningActive || 0) > 0) ? '#38bdf8' : '#94a3b8',
+              fontSize: '0.88rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              transition: 'all 0.15s ease',
+              boxShadow: (isScanActive && (workerPool.scanningActive || 0) > 0) ? '0 0 12px rgba(56, 189, 248, 0.35)' : 'none',
+            }}
+            title="Click to view Scanning Worker logs and live cluster status in Worker Logs"
+          >
+            <span
+              style={{
+                display: 'inline-block',
+                width: '8px',
+                height: '8px',
+                borderRadius: '50%',
+                background: (isScanActive && (workerPool.scanningActive || 0) > 0) ? '#38bdf8' : '#64748b',
+                boxShadow: (isScanActive && (workerPool.scanningActive || 0) > 0) ? '0 0 8px #38bdf8' : 'none',
+              }}
+            />
+            <span>
+              {isScanActive ? (workerPool.scanningActive || 0) : 0} Scanning Active
+            </span>
+          </button>
+
+          {/* Stage 2: Trigger / Stop Submissions (3 Workers) */}
+          {isSubmitActive ? (
             <button
               type="button"
-              onClick={handleStopBot}
+              onClick={handleStopSubmissions}
+              disabled={isSubmitTriggering}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '6px',
-                padding: '0.65rem 1rem',
+                gap: '8px',
+                padding: '0.65rem 1.25rem',
                 borderRadius: '6px',
                 border: '1px solid rgba(239, 68, 68, 0.4)',
                 background: 'rgba(239, 68, 68, 0.15)',
                 color: '#f87171',
-                fontSize: '0.85rem',
-                fontWeight: 600,
+                fontSize: '0.88rem',
+                fontWeight: 700,
                 cursor: 'pointer',
+                transition: 'all 0.15s ease',
               }}
-              title="Force pause background workers"
+              title="Stop submission workers immediately"
             >
-              Pause
+              <span>🛑 Stop Submissions ({workerPool.submitWorkers?.length || 4} Workers)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleTriggerSubmissions}
+              disabled={isSubmitTriggering}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '0.65rem 1.25rem',
+                borderRadius: '6px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #10b981 0%, #047857 100%)',
+                color: '#ffffff',
+                fontSize: '0.88rem',
+                fontWeight: 700,
+                cursor: isSubmitTriggering ? 'not-allowed' : 'pointer',
+                boxShadow: '0 4px 12px rgba(16, 185, 129, 0.35)',
+                transition: 'all 0.15s ease',
+              }}
+              title="Trigger dedicated workers to submit applications in ready_for_review"
+            >
+              <span>🚀 Trigger Submissions ({workerPool.submitWorkers?.length || 4} Workers)</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowCsvUploadModal(true);
+              setCsvPreview(null);
+              setCsvFileName('');
+              setCsvRawText('');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '0.65rem 1.1rem',
+              borderRadius: '6px',
+              border: '1px solid rgba(56, 189, 248, 0.4)',
+              background: 'rgba(15, 23, 42, 0.85)',
+              color: '#38bdf8',
+              fontSize: '0.88rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              transition: 'all 0.15s ease',
+            }}
+            title="Drag and drop a Workday Jobs CSV to format and upload directly into batch_job_queue (no auto-trigger)"
+          >
+            <span>📤 Upload CSV</span>
+          </button>
+
+          {(isScanActive || isSubmitActive) && (
+            <button
+              type="button"
+              onClick={handleStopAllParallel}
+              disabled={isTriggering || isSubmitTriggering}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '0.65rem 1.25rem',
+                borderRadius: '6px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #ef4444 0%, #b91c1c 100%)',
+                color: '#ffffff',
+                fontSize: '0.88rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                boxShadow: '0 4px 12px rgba(239, 68, 68, 0.35)',
+                transition: 'all 0.15s ease',
+              }}
+              title="Immediately abort active browser sessions and halt all running workers"
+            >
+              <span>🛑 Emergency Stop All</span>
             </button>
           )}
         </div>
@@ -592,6 +1444,158 @@ export default function DeveloperDashboard() {
           border: triggerToast.type === 'error' ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)',
         }}>
           {triggerToast.text}
+        </div>
+      )}
+
+      {showCsvUploadModal && (
+        <div style={{
+          position: 'fixed',
+          inset: 0,
+          background: 'rgba(2, 6, 23, 0.78)',
+          zIndex: 9999,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '1rem',
+        }}>
+          <div style={{
+            width: '100%',
+            maxWidth: '640px',
+            background: '#0f172a',
+            border: '1px solid rgba(56, 189, 248, 0.35)',
+            borderRadius: '12px',
+            padding: '1.5rem',
+            color: '#e2e8f0',
+            boxShadow: '0 24px 60px rgba(0,0,0,0.6)',
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc' }}>Upload Workday Jobs CSV to Queue</h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                  Auto-groups by unique URL, packs AWL IDs as JSON array, checks scanned/expired jobs, and uploads without auto-starting workers.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCsvUploadModal(false)}
+                style={{ background: 'transparent', border: 'none', color: '#94a3b8', fontSize: '1.25rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div
+              onDragOver={(e) => { e.preventDefault(); setCsvDragOver(true); }}
+              onDragLeave={() => setCsvDragOver(false)}
+              onDrop={async (e) => {
+                e.preventDefault();
+                setCsvDragOver(false);
+                const file = e.dataTransfer?.files?.[0];
+                if (!file) return;
+                const text = await file.text();
+                setCsvFileName(file.name);
+                setCsvRawText(text);
+                setCsvUploading(true);
+                const preview = await uploadBatchCsvToQueue(text, { dryRun: true });
+                setCsvPreview(preview);
+                setCsvUploading(false);
+              }}
+              onClick={() => csvFileInputRef.current?.click()}
+              style={{
+                border: `2px dashed ${csvDragOver ? '#38bdf8' : 'rgba(148, 163, 184, 0.35)'}`,
+                background: csvDragOver ? 'rgba(56, 189, 248, 0.1)' : 'rgba(30, 41, 59, 0.55)',
+                borderRadius: '10px',
+                padding: '2rem 1rem',
+                textAlign: 'center',
+                cursor: 'pointer',
+                marginBottom: '1rem',
+              }}
+            >
+              <input
+                ref={csvFileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                style={{ display: 'none' }}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const text = await file.text();
+                  setCsvFileName(file.name);
+                  setCsvRawText(text);
+                  setCsvUploading(true);
+                  const preview = await uploadBatchCsvToQueue(text, { dryRun: true });
+                  setCsvPreview(preview);
+                  setCsvUploading(false);
+                }}
+              />
+              <div style={{ fontSize: '1.5rem', marginBottom: '6px' }}>📄</div>
+              <div style={{ fontWeight: 600, color: '#f1f5f9' }}>
+                {csvFileName ? `Selected: ${csvFileName}` : 'Drag & drop your CSV file here, or click to browse'}
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#94a3b8', marginTop: '4px' }}>
+                Matches batch_job_queue schema (job_id, company, role_title, job_url, applywizz_id)
+              </div>
+            </div>
+
+            {csvPreview && !csvPreview.success && (
+              <div style={{ padding: '0.75rem', borderRadius: '6px', background: 'rgba(239, 68, 68, 0.15)', color: '#f87171', fontSize: '0.84rem', marginBottom: '1rem' }}>
+                {csvPreview.error}
+              </div>
+            )}
+
+            {csvPreview && csvPreview.success && (
+              <div style={{ background: 'rgba(30, 41, 59, 0.7)', borderRadius: '8px', padding: '0.9rem', marginBottom: '1rem', fontSize: '0.83rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px', marginBottom: '0.6rem' }}>
+                  <div>Unique Links: <strong style={{ color: '#38bdf8' }}>{csvPreview.uniqueLinks}</strong></div>
+                  <div>New (pending): <strong style={{ color: '#34d399' }}>{csvPreview.pendingCount}</strong></div>
+                  <div>Skipped (in queue): <strong style={{ color: '#94a3b8' }}>{csvPreview.skippedExisting}</strong></div>
+                  <div>Already Scanned: <strong style={{ color: '#a78bfa' }}>{csvPreview.alreadyScannedCount}</strong></div>
+                  <div>Already Expired: <strong style={{ color: '#f87171' }}>{csvPreview.alreadyExpiredCount}</strong></div>
+                  <div>Total to Insert: <strong style={{ color: '#facc15' }}>{csvPreview.toInsert}</strong></div>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setShowCsvUploadModal(false)}
+                style={{ padding: '0.55rem 1rem', borderRadius: '6px', border: '1px solid #334155', background: 'transparent', color: '#cbd5e1', cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={csvUploading || !csvRawText || !csvPreview?.success || csvPreview?.toInsert === 0}
+                onClick={async () => {
+                  setCsvUploading(true);
+                  const res = await uploadBatchCsvToQueue(csvRawText, { dryRun: false });
+                  setCsvUploading(false);
+                  if (res.success) {
+                    setShowCsvUploadModal(false);
+                    setTriggerToast({
+                      type: 'success',
+                      text: `Uploaded ${res.insertedCount} pending links to batch_job_queue (skipped ${res.alreadyScannedCount} already scanned, ${res.alreadyExpiredCount} already expired, ${res.skippedExisting} already in queue). Workers remain idle until triggered.`,
+                    });
+                    await loadDataRef.current?.();
+                  } else {
+                    setCsvPreview(res);
+                  }
+                }}
+                style={{
+                  padding: '0.55rem 1.2rem',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: csvPreview?.toInsert > 0 ? 'linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%)' : '#334155',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  cursor: csvPreview?.toInsert > 0 && !csvUploading ? 'pointer' : 'not-allowed',
+                }}
+              >
+                {csvUploading ? 'Uploading...' : `Upload ${csvPreview?.toInsert ?? 0} Rows to Queue`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -642,8 +1646,14 @@ export default function DeveloperDashboard() {
 
             {/* Tile 5: Queued */}
             <div className="video-kpi-box">
-              <span className="vkpi-label">QUEUED</span>
+              <span className="vkpi-label">READY FOR REVIEW (IN QUEUE)</span>
               <span className="vkpi-val">{kpis.queued}</span>
+            </div>
+
+            {/* Tile 6: Already Applied */}
+            <div className="video-kpi-box">
+              <span className="vkpi-label">ALREADY APPLIED</span>
+              <span className="vkpi-val" style={{ color: '#a78bfa' }}>{kpis.alreadyApplied || 0}</span>
             </div>
           </div>
 
@@ -698,13 +1708,13 @@ export default function DeveloperDashboard() {
             {/* Tile 10: Workers (from worker_status: strictly 9 canonical workers) */}
             <div className="integration-status-card">
               <div className="isc-header">
-                <span className="isc-title">WORKERS (9-PIPELINE)</span>
+                <span className="isc-title">WORKERS ({workerPool.total || 'DYNAMIC'}-PIPELINE)</span>
                 <span className={`isc-badge ${workerPool.inFlight > 0 ? 'ok' : 'idle'}`}>
                   {workerPool.inFlight > 0 ? `${workerPool.inFlight} ACTIVE` : 'ALL IDLE'}
                 </span>
               </div>
               <p className="isc-detail">
-                Scan: {workerPool.scanningActive || 0}/3 &bull; Resolve: {workerPool.resolvingActive || 0}/3 &bull; Submit: {workerPool.submittingActive || 0}/3
+                Scan: {workerPool.scanningActive || 0}/{workerPool.scanWorkers?.length || 2} &bull; Resolve: {workerPool.resolvingActive || 0}/{workerPool.resolveWorkers?.length || 2} &bull; Submit: {workerPool.submittingActive || 0}/{workerPool.submitWorkers?.length || 2}
               </p>
               <span className="isc-speed">{workerPool.idle || 0} idle</span>
             </div>
@@ -737,6 +1747,373 @@ export default function DeveloperDashboard() {
       {/* 2. WORKER LOGS TAB — 3 Separate Log Consoles for 9 Workers (Batch-Wise) */}
       {activeTab === 'Worker Logs' && (
         <div className="tab-body-fade">
+          {/* Production Service Bridge Connection Header */}
+          <div style={{
+            background: '#090d16',
+            border: '1px solid #1e293b',
+            borderRadius: '8px',
+            padding: '10px 16px',
+            marginBottom: '0.85rem',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '4px 10px',
+                borderRadius: '12px',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                letterSpacing: '0.03em',
+                background: (backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning) ? 'rgba(34, 197, 94, 0.15)' : 'rgba(148, 163, 184, 0.15)',
+                color: (backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning) ? '#4ade80' : '#94a3b8',
+                border: `1px solid ${(backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning) ? 'rgba(34, 197, 94, 0.3)' : 'rgba(148, 163, 184, 0.3)'}`,
+              }}>
+                <span style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: (backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning) ? '#22c55e' : '#94a3b8',
+                  boxShadow: (backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning) ? '0 0 8px #22c55e' : 'none',
+                }} />
+                {(backendPingStatus === 'connected' || isAnyPipelineActive || botStatus.isRunning)
+                  ? (isAnyPipelineActive ? 'LIVE CLOUD CLUSTER RUNNING' : 'LIVE BACKEND CONNECTED')
+                  : 'DAEMON STANDBY (READY FOR CSV)'}
+              </span>
+              <span style={{ color: '#94a3b8', fontSize: '0.8rem' }}>
+                Backend Target: <strong style={{ color: '#e2e8f0', fontFamily: 'monospace' }}>{backendUrl || '(Direct Relative / Same Domain)'}</strong>
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={() => setShowBackendConfig(!showBackendConfig)}
+                style={{
+                  padding: '5px 12px',
+                  fontSize: '0.76rem',
+                  fontWeight: 600,
+                  borderRadius: '4px',
+                  background: showBackendConfig ? '#334155' : '#1e293b',
+                  color: '#e2e8f0',
+                  border: '1px solid #475569',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                }}
+              >
+                ⚙️ {showBackendConfig ? 'Close Backend Config' : 'Configure Backend URL'}
+              </button>
+            </div>
+          </div>
+
+          {/* Collapsible Backend URL Input Bar */}
+          {showBackendConfig && (
+            <div style={{
+              background: '#0d1322',
+              border: '1px solid #3b82f6',
+              borderRadius: '8px',
+              padding: '12px 16px',
+              marginBottom: '1rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+              flexWrap: 'wrap',
+            }}>
+              <div style={{ flex: 1, minWidth: '280px' }}>
+                <div style={{ fontSize: '0.78rem', color: '#93c5fd', marginBottom: '4px', fontWeight: 600 }}>
+                  Render / Railway Automation Backend URL:
+                </div>
+                <input
+                  type="text"
+                  placeholder="https://workday-automation-backend-xxxx.onrender.com"
+                  value={backendUrlInput}
+                  onChange={(e) => setBackendUrlInput(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '7px 12px',
+                    fontSize: '0.82rem',
+                    borderRadius: '4px',
+                    background: '#020617',
+                    border: '1px solid #334155',
+                    color: '#ffffff',
+                    fontFamily: 'monospace',
+                  }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  let cleaned = backendUrlInput.trim().replace(/\/+$/, '');
+                  if (cleaned && !cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+                    cleaned = 'https://' + cleaned;
+                  }
+                  localStorage.setItem('WORKDAY_BACKEND_URL', cleaned);
+                  setBackendUrl(cleaned);
+                  setBackendUrlInput(cleaned);
+                  setShowBackendConfig(false);
+                  fetchBotDaemonStatus().then((res) => setBackendPingStatus(res.success && (res.isRunning !== undefined) ? 'connected' : 'offline'));
+                  fetchBatchWorkerLogs({ limit: 120 }).then((res) => { if (res.success && res.batches) setBatchLogs(res.batches); });
+                }}
+                style={{
+                  padding: '8px 16px',
+                  fontSize: '0.82rem',
+                  fontWeight: 700,
+                  borderRadius: '4px',
+                  background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                  color: '#ffffff',
+                  border: 'none',
+                  cursor: 'pointer',
+                  marginTop: '18px',
+                }}
+              >
+                Save & Connect
+              </button>
+            </div>
+          )}
+
+          {/* Live Worker Activity & Health Monitor Grid (Scanning vs Submitting) */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))',
+            gap: '1rem',
+            marginBottom: '1.25rem',
+          }}>
+            {/* Pool 1: Scanning & Resolving Workers Health Card */}
+            <div style={{
+              background: '#0f172a',
+              border: '1px solid rgba(56, 189, 248, 0.3)',
+              borderRadius: '8px',
+              padding: '12px 16px',
+              boxShadow: '0 4px 14px rgba(0, 0, 0, 0.3)',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '1.1rem' }}>⚡</span>
+                  <strong style={{ color: '#38bdf8', fontSize: '0.9rem', letterSpacing: '0.03em' }}>
+                    POOL 1: SCANNING &amp; RESOLVING (3 WORKERS)
+                  </strong>
+                </div>
+                <span style={{
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: (workerPool.scanningActive || 0) > 0 ? 'rgba(56, 189, 248, 0.2)' : 'rgba(148, 163, 184, 0.15)',
+                  color: (workerPool.scanningActive || 0) > 0 ? '#38bdf8' : '#94a3b8',
+                  border: (workerPool.scanningActive || 0) > 0 ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(148, 163, 184, 0.25)',
+                }}>
+                  {(workerPool.scanningActive || 0)} / {workerPool.scanWorkers?.length || 4} ACTIVE
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {(workerPool.scanWorkers?.length ? workerPool.scanWorkers : [{ worker_id: 'scanning_worker_1' }, { worker_id: 'scanning_worker_2' }, { worker_id: 'scanning_worker_3' }, { worker_id: 'scanning_worker_4' }]).map((wItem, idx) => {
+                  const slot = (wItem.worker_id && wItem.worker_id.match(/\d+$/)) ? wItem.worker_id.match(/\d+$/)[0] : (idx + 1);
+                  const wid = wItem.worker_id || `scanning_worker_${slot}`;
+                  const w = (workerPool.scanWorkers || []).find((row) => row.worker_id === wid) ||
+                    (workerPool.workers || []).find((row) => row.worker_id === wid) || wItem;
+                  const isWorking = Boolean(w && (w.state === 'in_flight' || w.state === 'running' || w.state === 'busy'));
+                  const currentJob = w?.current_application_id || (isWorking ? 'Scanning unique link cluster...' : 'Standby • Ready for batch link');
+
+                  return (
+                    <div
+                      key={wid}
+                      style={{
+                        background: isWorking ? 'rgba(56, 189, 248, 0.08)' : 'rgba(15, 23, 42, 0.6)',
+                        border: isWorking ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid #1e293b',
+                        borderRadius: '6px',
+                        padding: '8px 12px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '10px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                        <span style={{
+                          width: '10px',
+                          height: '10px',
+                          borderRadius: '50%',
+                          background: isWorking ? '#38bdf8' : '#475569',
+                          boxShadow: isWorking ? '0 0 8px #38bdf8' : 'none',
+                          flexShrink: 0,
+                        }} />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <strong style={{ fontSize: '0.82rem', color: isWorking ? '#ffffff' : '#cbd5e1' }}>
+                              Scanning Worker {slot}
+                            </strong>
+                            <span style={{
+                              fontSize: '0.65rem',
+                              fontWeight: 700,
+                              padding: '1px 5px',
+                              borderRadius: '3px',
+                              background: isWorking ? 'rgba(56, 189, 248, 0.25)' : 'rgba(71, 85, 105, 0.25)',
+                              color: isWorking ? '#38bdf8' : '#94a3b8',
+                            }}>
+                              {isWorking ? '🟢 WORKING' : '⚪ IDLE'}
+                            </span>
+                          </div>
+                          <div style={{
+                            fontSize: '0.72rem',
+                            color: isWorking ? '#94a3b8' : '#64748b',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            marginTop: '2px',
+                          }}>
+                            {currentJob}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveBatchView('scanning');
+                          setScanWorkerFilter(wid);
+                        }}
+                        style={{
+                          padding: '3px 8px',
+                          fontSize: '0.68rem',
+                          borderRadius: '3px',
+                          border: '1px solid #334155',
+                          background: (scanWorkerFilter === wid && activeBatchView === 'scanning') ? '#0284c7' : '#1e293b',
+                          color: '#ffffff',
+                          cursor: 'pointer',
+                          flexShrink: 0,
+                        }}
+                      >
+                        Filter W{slot} Logs
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Pool 2: Submitting Workers Health Card */}
+            <div style={{
+              background: '#0f172a',
+              border: '1px solid rgba(16, 185, 129, 0.3)',
+              borderRadius: '8px',
+              padding: '12px 16px',
+              boxShadow: '0 4px 14px rgba(0, 0, 0, 0.3)',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '1.1rem' }}>🚀</span>
+                  <strong style={{ color: '#34d399', fontSize: '0.9rem', letterSpacing: '0.03em' }}>
+                    POOL 2: SUBMISSIONS ONLY (4 WORKERS)
+                  </strong>
+                </div>
+                <span style={{
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: (workerPool.submittingActive || 0) > 0 ? 'rgba(16, 185, 129, 0.2)' : 'rgba(148, 163, 184, 0.15)',
+                  color: (workerPool.submittingActive || 0) > 0 ? '#34d399' : '#94a3b8',
+                  border: (workerPool.submittingActive || 0) > 0 ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(148, 163, 184, 0.25)',
+                }}>
+                  {(workerPool.submittingActive || 0)} / {workerPool.submitWorkers?.length || 4} ACTIVE
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {(workerPool.submitWorkers?.length ? workerPool.submitWorkers : [{ worker_id: 'submitting_worker_1' }, { worker_id: 'submitting_worker_2' }, { worker_id: 'submitting_worker_3' }, { worker_id: 'submitting_worker_4' }]).map((wItem, idx) => {
+                  const slot = (wItem.worker_id && wItem.worker_id.match(/\d+$/)) ? wItem.worker_id.match(/\d+$/)[0] : (idx + 1);
+                  const wid = wItem.worker_id || `submitting_worker_${slot}`;
+                  const w = (workerPool.submitWorkers || []).find((row) => row.worker_id === wid) ||
+                    (workerPool.workers || []).find((row) => row.worker_id === wid) || wItem;
+                  const isWorking = Boolean(w && (w.state === 'in_flight' || w.state === 'running' || w.state === 'busy'));
+                  const currentJob = w?.current_application_id || (isWorking ? 'Filling application wizard DOM...' : 'Standby • Ready to submit');
+
+                  return (
+                    <div
+                      key={wid}
+                      style={{
+                        background: isWorking ? 'rgba(16, 185, 129, 0.08)' : 'rgba(15, 23, 42, 0.6)',
+                        border: isWorking ? '1px solid rgba(16, 185, 129, 0.35)' : '1px solid #1e293b',
+                        borderRadius: '6px',
+                        padding: '8px 12px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '10px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                        <span style={{
+                          width: '10px',
+                          height: '10px',
+                          borderRadius: '50%',
+                          background: isWorking ? '#34d399' : '#475569',
+                          boxShadow: isWorking ? '0 0 8px #34d399' : 'none',
+                          flexShrink: 0,
+                        }} />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <strong style={{ fontSize: '0.82rem', color: isWorking ? '#ffffff' : '#cbd5e1' }}>
+                              Submitting Worker {slot}
+                            </strong>
+                            <span style={{
+                              fontSize: '0.65rem',
+                              fontWeight: 700,
+                              padding: '1px 5px',
+                              borderRadius: '3px',
+                              background: isWorking ? 'rgba(16, 185, 129, 0.25)' : 'rgba(71, 85, 105, 0.25)',
+                              color: isWorking ? '#34d399' : '#94a3b8',
+                            }}>
+                              {isWorking ? '🟢 WORKING' : '⚪ IDLE'}
+                            </span>
+                          </div>
+                          <div style={{
+                            fontSize: '0.72rem',
+                            color: isWorking ? '#94a3b8' : '#64748b',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            marginTop: '2px',
+                          }}>
+                            {currentJob}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveBatchView('submitting');
+                          setSubmitWorkerFilter(wid);
+                        }}
+                        style={{
+                          padding: '3px 8px',
+                          fontSize: '0.68rem',
+                          borderRadius: '3px',
+                          border: '1px solid #334155',
+                          background: (submitWorkerFilter === wid && activeBatchView === 'submitting') ? '#059669' : '#1e293b',
+                          color: '#ffffff',
+                          cursor: 'pointer',
+                          flexShrink: 0,
+                        }}
+                      >
+                        Filter W{slot} Logs
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
           {/* Top Control Bar for Batch Logs */}
           <div style={{
             background: '#0f172a',
@@ -752,14 +2129,14 @@ export default function DeveloperDashboard() {
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <span style={{ fontSize: '0.85rem', fontWeight: 'bold', color: '#e2e8f0', letterSpacing: '0.04em' }}>
-                BATCH VIEW:
+                LOG STREAMS:
               </span>
-              <div style={{ display: 'flex', gap: '6px' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 {[
-                  { id: 'all', label: 'All 3 Batches (Grid View)' },
-                  { id: 'scanning', label: 'Batch 1: Scanning (Workers 1-3)' },
-                  { id: 'resolving', label: 'Batch 2: Resolving (Workers 1-3)' },
-                  { id: 'submitting', label: 'Batch 3: Submitting (Workers 1-3)' },
+                  { id: 'all', label: '⚡ Side-by-Side (Scanning & Submitting)' },
+                  { id: 'scanning', label: '📡 Scanning Pool (Workers 1-3)' },
+                  { id: 'submitting', label: '🚀 Submitting Pool (Workers 1-3)' },
+                  { id: 'resolving', label: '🧠 Resolving Pool (Workers 1-3)' },
                 ].map((btn) => (
                   <button
                     key={btn.id}
@@ -796,7 +2173,7 @@ export default function DeveloperDashboard() {
                 type="button"
                 className="video-btn-refresh"
                 onClick={async () => {
-                  const res = await fetchBatchWorkerLogs({ limit: 120 });
+                  const res = await fetchBatchWorkerLogs({ limit: 150 });
                   if (res.success && res.batches) setBatchLogs(res.batches);
                 }}
                 style={{ padding: '4px 10px', fontSize: '0.78rem' }}
@@ -806,10 +2183,10 @@ export default function DeveloperDashboard() {
             </div>
           </div>
 
-          {/* 3 Batch Terminals Container */}
+          {/* Separate Log Consoles Container */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: activeBatchView === 'all' ? 'repeat(3, minmax(0, 1fr))' : '1fr',
+            gridTemplateColumns: activeBatchView === 'all' ? 'repeat(auto-fit, minmax(480px, 1fr))' : '1fr',
             gap: '1rem',
             alignItems: 'start',
           }}>
@@ -845,40 +2222,70 @@ export default function DeveloperDashboard() {
                         boxShadow: (workerPool.scanningActive || 0) > 0 ? '0 0 8px #38bdf8' : 'none',
                       }} />
                       <strong style={{ color: '#38bdf8', fontSize: '0.88rem' }}>
-                        BATCH 1: SCANNING CLUSTER
+                        POOL 1: SCANNING WORKERS (W1, W2, W3)
                       </strong>
                     </div>
                     <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '2px' }}>
-                      Workers 1–3 &bull; Auth &amp; Gateway &bull; Job Questions Discovery
+                      3 Dedicated Workers &bull; Auth &amp; Gateway &bull; Job Questions Discovery
                     </div>
                   </div>
 
                   {/* Worker Sub-Filter */}
-                  <div style={{ display: 'flex', gap: '3px' }}>
-                    {[
-                      { id: 'all', label: 'All (1-3)' },
-                      { id: 'scanning_worker_1', label: 'W1' },
-                      { id: 'scanning_worker_2', label: 'W2' },
-                      { id: 'scanning_worker_3', label: 'W3' },
-                    ].map((w) => (
-                      <button
-                        key={w.id}
-                        type="button"
-                        onClick={() => setScanWorkerFilter(w.id)}
-                        style={{
-                          padding: '2px 6px',
-                          fontSize: '0.7rem',
-                          borderRadius: '3px',
-                          border: '1px solid #334155',
-                          cursor: 'pointer',
-                          background: scanWorkerFilter === w.id ? '#0284c7' : '#1e293b',
-                          color: '#fff',
-                          fontWeight: scanWorkerFilter === w.id ? 'bold' : 'normal',
-                        }}
-                      >
-                        {w.label}
-                      </button>
-                    ))}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-end' }}>
+                    {/* Separate Service Selector */}
+                    <div style={{ display: 'flex', gap: '4px' }}>
+                      {[
+                        { id: 'all', label: 'All Services' },
+                        { id: 'Scanner_Resolver_1', label: 'Scanner 1 (W1-2)' },
+                        { id: 'Scanner_Resolver_2', label: 'Scanner 2 (W3-4)' },
+                      ].map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => setScanServiceFilter(s.id)}
+                          style={{
+                            padding: '2px 7px',
+                            fontSize: '0.68rem',
+                            borderRadius: '3px',
+                            border: '1px solid #334155',
+                            cursor: 'pointer',
+                            background: scanServiceFilter === s.id ? '#0284c7' : '#0f172a',
+                            color: '#fff',
+                            fontWeight: scanServiceFilter === s.id ? 'bold' : 'normal',
+                          }}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                    {/* Worker Sub-Filter */}
+                    <div style={{ display: 'flex', gap: '4px' }}>
+                      {[
+                        { id: 'all', label: 'All Workers (W1-4)' },
+                        { id: 'scanning_worker_1', label: 'Worker 1' },
+                        { id: 'scanning_worker_2', label: 'Worker 2' },
+                        { id: 'scanning_worker_3', label: 'Worker 3' },
+                        { id: 'scanning_worker_4', label: 'Worker 4' },
+                      ].map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => setScanWorkerFilter(w.id)}
+                          style={{
+                            padding: '3px 8px',
+                            fontSize: '0.72rem',
+                            borderRadius: '3px',
+                            border: '1px solid #334155',
+                            cursor: 'pointer',
+                            background: scanWorkerFilter === w.id ? '#0284c7' : '#1e293b',
+                            color: '#fff',
+                            fontWeight: scanWorkerFilter === w.id ? 'bold' : 'normal',
+                          }}
+                        >
+                          {w.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -896,164 +2303,89 @@ export default function DeveloperDashboard() {
                 }}>
                   {(() => {
                     const logs = (batchLogs.scanning || []).filter((l) => {
+                      if (scanServiceFilter !== 'all') {
+                        if (l.service_name && l.service_name !== scanServiceFilter) return false;
+                        if (!l.service_name) {
+                          if (scanServiceFilter === 'Scanner_Resolver_1' && (l.worker_num === 3 || l.worker_num === 4 || l.worker_id?.includes('worker_3') || l.worker_id?.includes('worker_4'))) return false;
+                          if (scanServiceFilter === 'Scanner_Resolver_2' && (l.worker_num === 1 || l.worker_num === 2 || l.worker_id?.includes('worker_1') || l.worker_id?.includes('worker_2'))) return false;
+                        }
+                      }
                       if (scanWorkerFilter === 'all') return true;
-                      return String(l.message || '').includes(scanWorkerFilter);
+                      const num = scanWorkerFilter.match(/\d+$/)?.[0];
+                      if (l.worker_num && num && String(l.worker_num) === num) return true;
+                      if (l.worker_id && l.worker_id.includes(scanWorkerFilter)) return true;
+                      const m = String(l.message || '');
+                      return m.includes(scanWorkerFilter) ||
+                        m.includes(`Worker ${num}`) ||
+                        m.includes(`worker_${num}`) ||
+                        m.includes(`Scanning Worker ${num}`) ||
+                        m.includes(`[Worker ${num}]`);
                     });
 
                     if (logs.length === 0) {
+                      const num = scanWorkerFilter.match(/\d+$/)?.[0];
+                      const activeScanWorkers = (workerPool.scanWorkers || []).filter((w) => {
+                        const st = String(w.state || '').toLowerCase();
+                        return st === 'in_flight' || st === 'running' || st === 'scanning' || st === 'busy';
+                      });
+                      const isSelectedRunning = scanWorkerFilter !== 'all'
+                        ? activeScanWorkers.some((w) => w.worker_id === scanWorkerFilter)
+                        : scanServiceFilter === 'Scanner_Resolver_1'
+                          ? activeScanWorkers.some((w) => /_1$|_2$/.test(w.worker_id || ''))
+                          : scanServiceFilter === 'Scanner_Resolver_2'
+                            ? activeScanWorkers.some((w) => /_3$|_4$/.test(w.worker_id || ''))
+                            : activeScanWorkers.length > 0;
                       return (
-                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3rem 1rem' }}>
-                          <div>📡 Scanning workers standby (idle).</div>
-                          <div style={{ fontSize: '0.7rem', marginTop: '4px' }}>
-                            Live link scan &amp; gateway verification logs will stream here.
+                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3.5rem 1rem' }}>
+                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>{isSelectedRunning ? '📡' : '⏸️'}</div>
+                          <div style={{ fontWeight: 600, color: isSelectedRunning ? '#94a3b8' : '#f59e0b' }}>
+                            {!isSelectedRunning
+                              ? (scanWorkerFilter === 'all'
+                                  ? `${scanServiceFilter === 'all' ? 'Scanning workers' : scanServiceFilter}: Worker not running`
+                                  : `Scanning Worker ${num}: Worker not running`)
+                              : (scanWorkerFilter === 'all'
+                                  ? 'Scanning workers active — waiting for next log line.'
+                                  : `Scanning Worker ${num} active — waiting for next log line.`)}
+                          </div>
+                          <div style={{ fontSize: '0.72rem', marginTop: '4px', color: '#64748b' }}>
+                            Logs are strictly isolated per service and worker. Inactive services show "Worker not running".
                           </div>
                         </div>
                       );
                     }
 
-                    return logs.map((log, i) => (
-                      <div key={log.id || i} style={{ marginBottom: '4px', wordBreak: 'break-word' }}>
-                        <span style={{ color: '#475569', marginRight: '6px' }}>
-                          [{log.ts ? new Date(log.ts).toLocaleTimeString() : 'LIVE'}]
-                        </span>
-                        <span style={{
-                          color: '#38bdf8',
-                          fontWeight: 'bold',
-                          marginRight: '6px',
-                          background: 'rgba(56, 189, 248, 0.1)',
-                          padding: '1px 4px',
-                          borderRadius: '3px',
-                        }}>
-                          Step {log.step_index || 1}
-                        </span>
-                        <span style={{ color: '#cbd5e1' }}>
-                          {log.message}
-                        </span>
-                      </div>
-                    ));
-                  })()}
-                </div>
-              </div>
-            )}
+                    return logs.map((log, i) => {
+                      let tagLabel = 'Scan';
+                      let tagColor = '#38bdf8';
+                      const numMatch = (log.worker_num) || String(log.message || '').match(/Worker\s*(\d+)/i)?.[1];
+                      if (numMatch) {
+                        tagLabel = `Scan W${numMatch}`;
+                        tagColor = numMatch === '1' ? '#38bdf8' : (numMatch === '2' ? '#60a5fa' : '#2dd4bf');
+                      }
 
-            {/* ── BATCH 2: RESOLVING CLUSTER ──────────────────────────── */}
-            {(activeBatchView === 'all' || activeBatchView === 'resolving') && (
-              <div style={{
-                background: '#0b1120',
-                border: '1px solid rgba(168, 85, 247, 0.3)',
-                borderRadius: '8px',
-                display: 'flex',
-                flexDirection: 'column',
-                overflow: 'hidden',
-                boxShadow: '0 4px 14px rgba(0, 0, 0, 0.4)',
-              }}>
-                {/* Console Header */}
-                <div style={{
-                  background: 'linear-gradient(135deg, rgba(168, 85, 247, 0.12) 0%, rgba(15, 23, 42, 0.9) 100%)',
-                  padding: '10px 14px',
-                  borderBottom: '1px solid rgba(168, 85, 247, 0.25)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: '6px',
-                }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <span style={{
-                        width: '8px',
-                        height: '8px',
-                        borderRadius: '50%',
-                        background: (workerPool.resolvingActive || 0) > 0 ? '#c084fc' : '#64748b',
-                        boxShadow: (workerPool.resolvingActive || 0) > 0 ? '0 0 8px #c084fc' : 'none',
-                      }} />
-                      <strong style={{ color: '#c084fc', fontSize: '0.88rem' }}>
-                        BATCH 2: RESOLVING CLUSTER
-                      </strong>
-                    </div>
-                    <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '2px' }}>
-                      Workers 1–3 &bull; 4-Tier Engine &bull; QA Bank &amp; LLM Reasoning
-                    </div>
-                  </div>
-
-                  {/* Worker Sub-Filter */}
-                  <div style={{ display: 'flex', gap: '3px' }}>
-                    {[
-                      { id: 'all', label: 'All (1-3)' },
-                      { id: 'resolving_worker_1', label: 'W1' },
-                      { id: 'resolving_worker_2', label: 'W2' },
-                      { id: 'resolving_worker_3', label: 'W3' },
-                    ].map((w) => (
-                      <button
-                        key={w.id}
-                        type="button"
-                        onClick={() => setResolveWorkerFilter(w.id)}
-                        style={{
-                          padding: '2px 6px',
-                          fontSize: '0.7rem',
-                          borderRadius: '3px',
-                          border: '1px solid #334155',
-                          cursor: 'pointer',
-                          background: resolveWorkerFilter === w.id ? '#7c3aed' : '#1e293b',
-                          color: '#fff',
-                          fontWeight: resolveWorkerFilter === w.id ? 'bold' : 'normal',
-                        }}
-                      >
-                        {w.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Terminal Console Output */}
-                <div style={{
-                  padding: '10px 12px',
-                  maxHeight: activeBatchView === 'all' ? '540px' : '720px',
-                  minHeight: '380px',
-                  overflowY: 'auto',
-                  fontFamily: 'JetBrains Mono, Menlo, monospace',
-                  fontSize: '0.76rem',
-                  lineHeight: '1.5',
-                  background: '#020617',
-                  color: '#e2e8f0',
-                }}>
-                  {(() => {
-                    const logs = (batchLogs.resolving || []).filter((l) => {
-                      if (resolveWorkerFilter === 'all') return true;
-                      return String(l.message || '').includes(resolveWorkerFilter);
-                    });
-
-                    if (logs.length === 0) {
                       return (
-                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3rem 1rem' }}>
-                          <div>🧠 Resolving workers standby (idle).</div>
-                          <div style={{ fontSize: '0.7rem', marginTop: '4px' }}>
-                            4-Tier answer generation &amp; candidate QA bank logs will stream here.
-                          </div>
+                        <div key={log.id || i} style={{ marginBottom: '4px', wordBreak: 'break-word' }}>
+                          <span style={{ color: '#475569', marginRight: '6px' }}>
+                            [{log.ts ? new Date(log.ts).toLocaleTimeString() : 'LIVE'}]
+                          </span>
+                          <span style={{
+                            color: tagColor,
+                            fontWeight: 'bold',
+                            marginRight: '6px',
+                            background: 'rgba(56, 189, 248, 0.12)',
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            border: `1px solid ${tagColor}33`,
+                            fontSize: '0.7rem',
+                          }}>
+                            {tagLabel}
+                          </span>
+                          <span style={{ color: '#cbd5e1' }}>
+                            {log.message}
+                          </span>
                         </div>
                       );
-                    }
-
-                    return logs.map((log, i) => (
-                      <div key={log.id || i} style={{ marginBottom: '4px', wordBreak: 'break-word' }}>
-                        <span style={{ color: '#475569', marginRight: '6px' }}>
-                          [{log.ts ? new Date(log.ts).toLocaleTimeString() : 'LIVE'}]
-                        </span>
-                        <span style={{
-                          color: '#c084fc',
-                          fontWeight: 'bold',
-                          marginRight: '6px',
-                          background: 'rgba(168, 85, 247, 0.12)',
-                          padding: '1px 4px',
-                          borderRadius: '3px',
-                        }}>
-                          Step {log.step_index || 6}
-                        </span>
-                        <span style={{ color: '#cbd5e1' }}>
-                          {log.message}
-                        </span>
-                      </div>
-                    ));
+                    });
                   })()}
                 </div>
               </div>
@@ -1091,40 +2423,69 @@ export default function DeveloperDashboard() {
                         boxShadow: (workerPool.submittingActive || 0) > 0 ? '0 0 8px #34d399' : 'none',
                       }} />
                       <strong style={{ color: '#34d399', fontSize: '0.88rem' }}>
-                        BATCH 3: SUBMITTING CLUSTER
+                        POOL 2: SUBMITTING WORKERS (W1, W2, W3)
                       </strong>
                     </div>
                     <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '2px' }}>
-                      Workers 1–3 &bull; Workday Wizard Filling &bull; Proof Capture &amp; Submit
+                      3 Dedicated Workers &bull; Workday Wizard Filling &bull; Proof Capture &amp; Submit
                     </div>
                   </div>
 
-                  {/* Worker Sub-Filter */}
-                  <div style={{ display: 'flex', gap: '3px' }}>
-                    {[
-                      { id: 'all', label: 'All (1-3)' },
-                      { id: 'submitting_worker_1', label: 'W1' },
-                      { id: 'submitting_worker_2', label: 'W2' },
-                      { id: 'submitting_worker_3', label: 'W3' },
-                    ].map((w) => (
-                      <button
-                        key={w.id}
-                        type="button"
-                        onClick={() => setSubmitWorkerFilter(w.id)}
-                        style={{
-                          padding: '2px 6px',
-                          fontSize: '0.7rem',
-                          borderRadius: '3px',
-                          border: '1px solid #334155',
-                          cursor: 'pointer',
-                          background: submitWorkerFilter === w.id ? '#059669' : '#1e293b',
-                          color: '#fff',
-                          fontWeight: submitWorkerFilter === w.id ? 'bold' : 'normal',
-                        }}
-                      >
-                        {w.label}
-                      </button>
-                    ))}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-end' }}>
+                    {/* Separate Service Selector */}
+                    <div style={{ display: 'flex', gap: '4px' }}>
+                      {[
+                        { id: 'all', label: 'All Services' },
+                        { id: 'Submitting_1', label: 'Submitting 1 (W1-2)' },
+                        { id: 'Submitting_2', label: 'Submitting 2 (W3-4)' },
+                      ].map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => setSubmitServiceFilter(s.id)}
+                          style={{
+                            padding: '2px 7px',
+                            fontSize: '0.68rem',
+                            borderRadius: '3px',
+                            border: '1px solid #334155',
+                            cursor: 'pointer',
+                            background: submitServiceFilter === s.id ? '#059669' : '#0f172a',
+                            color: '#fff',
+                            fontWeight: submitServiceFilter === s.id ? 'bold' : 'normal',
+                          }}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                    {/* Worker Sub-Filter */}
+                    <div style={{ display: 'flex', gap: '4px' }}>
+                      {[
+                        { id: 'all', label: 'All Submissions (W1-4)' },
+                        { id: 'submitting_worker_1', label: 'Worker 1' },
+                        { id: 'submitting_worker_2', label: 'Worker 2' },
+                        { id: 'submitting_worker_3', label: 'Worker 3' },
+                        { id: 'submitting_worker_4', label: 'Worker 4' },
+                      ].map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => setSubmitWorkerFilter(w.id)}
+                          style={{
+                            padding: '3px 8px',
+                            fontSize: '0.72rem',
+                            borderRadius: '3px',
+                            border: '1px solid #334155',
+                            cursor: 'pointer',
+                            background: submitWorkerFilter === w.id ? '#059669' : '#1e293b',
+                            color: '#fff',
+                            fontWeight: submitWorkerFilter === w.id ? 'bold' : 'normal',
+                          }}
+                        >
+                          {w.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -1142,16 +2503,194 @@ export default function DeveloperDashboard() {
                 }}>
                   {(() => {
                     const logs = (batchLogs.submitting || []).filter((l) => {
+                      if (submitServiceFilter !== 'all') {
+                        if (l.service_name && l.service_name !== submitServiceFilter) return false;
+                        if (!l.service_name) {
+                          if (submitServiceFilter === 'Submitting_1' && (l.worker_num === 3 || l.worker_num === 4 || l.worker_id?.includes('worker_3') || l.worker_id?.includes('worker_4'))) return false;
+                          if (submitServiceFilter === 'Submitting_2' && (l.worker_num === 1 || l.worker_num === 2 || l.worker_id?.includes('worker_1') || l.worker_id?.includes('worker_2'))) return false;
+                        }
+                      }
                       if (submitWorkerFilter === 'all') return true;
-                      return String(l.message || '').includes(submitWorkerFilter);
+                      const num = submitWorkerFilter.match(/\d+$/)?.[0];
+                      if (l.worker_num && num && String(l.worker_num) === num) return true;
+                      if (l.worker_id && l.worker_id.includes(submitWorkerFilter)) return true;
+                      const m = String(l.message || '');
+                      return m.includes(submitWorkerFilter) ||
+                        m.includes(`Worker ${num}`) ||
+                        m.includes(`worker_${num}`) ||
+                        m.includes(`submitting_worker_${num}`) ||
+                        m.includes(`Submitting Worker ${num}`) ||
+                        m.includes(`[Worker ${num}]`);
+                    });
+
+                    if (logs.length === 0) {
+                      const num = submitWorkerFilter.match(/\d+$/)?.[0];
+                      const activeSubmitWorkers = (workerPool.submitWorkers || []).filter((w) => {
+                        const st = String(w.state || '').toLowerCase();
+                        return st === 'in_flight' || st === 'running' || st === 'applying' || st === 'busy';
+                      });
+                      const isSelectedRunning = submitWorkerFilter !== 'all'
+                        ? activeSubmitWorkers.some((w) => w.worker_id === submitWorkerFilter)
+                        : submitServiceFilter === 'Submitting_1'
+                          ? activeSubmitWorkers.some((w) => /_1$|_2$/.test(w.worker_id || ''))
+                          : submitServiceFilter === 'Submitting_2'
+                            ? activeSubmitWorkers.some((w) => /_3$|_4$/.test(w.worker_id || ''))
+                            : activeSubmitWorkers.length > 0;
+                      return (
+                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3.5rem 1rem' }}>
+                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>{isSelectedRunning ? '🚀' : '⏸️'}</div>
+                          <div style={{ fontWeight: 600, color: isSelectedRunning ? '#94a3b8' : '#f59e0b' }}>
+                            {!isSelectedRunning
+                              ? (submitWorkerFilter === 'all'
+                                  ? `${submitServiceFilter === 'all' ? 'Submitting workers' : submitServiceFilter}: Worker not running`
+                                  : `Submitting Worker ${num}: Worker not running`)
+                              : (submitWorkerFilter === 'all'
+                                  ? 'Submitting workers active — waiting for next log line.'
+                                  : `Submitting Worker ${num} active — waiting for next log line.`)}
+                          </div>
+                          <div style={{ fontSize: '0.72rem', marginTop: '4px', color: '#64748b' }}>
+                            Logs are strictly isolated per service and worker. Inactive services show "Worker not running".
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return logs.map((log, i) => {
+                      let tagLabel = 'Submit';
+                      let tagColor = '#34d399';
+                      const numMatch = (log.worker_num) || String(log.message || '').match(/(?:Worker\s*|submitting_worker_)(\d+)/i)?.[1];
+                      if (numMatch) {
+                        tagLabel = `Submit W${numMatch}`;
+                        tagColor = numMatch === '1' ? '#34d399' : (numMatch === '2' ? '#a3e635' : (numMatch === '3' ? '#2dd4bf' : '#38bdf8'));
+                      }
+
+                      return (
+                        <div key={log.id || i} style={{ marginBottom: '4px', wordBreak: 'break-word' }}>
+                          <span style={{ color: '#475569', marginRight: '6px' }}>
+                            [{log.ts ? new Date(log.ts).toLocaleTimeString() : 'LIVE'}]
+                          </span>
+                          <span style={{
+                            color: tagColor,
+                            fontWeight: 'bold',
+                            marginRight: '6px',
+                            background: 'rgba(16, 185, 129, 0.12)',
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            border: `1px solid ${tagColor}33`,
+                            fontSize: '0.7rem',
+                          }}>
+                            {tagLabel}
+                          </span>
+                          <span style={{ color: '#cbd5e1' }}>
+                            {log.message}
+                          </span>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              </div>
+            )}
+
+            {/* ── BATCH 2: RESOLVING CLUSTER (Optional Tab View) ──────────────────────────── */}
+            {activeBatchView === 'resolving' && (
+              <div style={{
+                background: '#0b1120',
+                border: '1px solid rgba(168, 85, 247, 0.3)',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                boxShadow: '0 4px 14px rgba(0, 0, 0, 0.4)',
+              }}>
+                {/* Console Header */}
+                <div style={{
+                  background: 'linear-gradient(135deg, rgba(168, 85, 247, 0.12) 0%, rgba(15, 23, 42, 0.9) 100%)',
+                  padding: '10px 14px',
+                  borderBottom: '1px solid rgba(168, 85, 247, 0.25)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '6px',
+                }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{
+                        width: '8px',
+                        height: '8px',
+                        borderRadius: '50%',
+                        background: (workerPool.resolvingActive || 0) > 0 ? '#c084fc' : '#64748b',
+                        boxShadow: (workerPool.resolvingActive || 0) > 0 ? '0 0 8px #c084fc' : 'none',
+                      }} />
+                      <strong style={{ color: '#c084fc', fontSize: '0.88rem' }}>
+                        POOL 1: RESOLVING WORKERS (W1, W2, W3)
+                      </strong>
+                    </div>
+                    <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '2px' }}>
+                      3 Dedicated Workers &bull; 4-Tier Answer Engine &bull; QA Bank &amp; LLM Reasoning
+                    </div>
+                  </div>
+
+                  {/* Worker Sub-Filter */}
+                  <div style={{ display: 'flex', gap: '4px' }}>
+                    {[
+                      { id: 'all', label: 'All Resolving (W1-3)' },
+                      { id: 'resolving_worker_1', label: 'Worker 1' },
+                      { id: 'resolving_worker_2', label: 'Worker 2' },
+                      { id: 'resolving_worker_3', label: 'Worker 3' },
+                    ].map((w) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() => setResolveWorkerFilter(w.id)}
+                        style={{
+                          padding: '3px 8px',
+                          fontSize: '0.72rem',
+                          borderRadius: '3px',
+                          border: '1px solid #334155',
+                          cursor: 'pointer',
+                          background: resolveWorkerFilter === w.id ? '#7c3aed' : '#1e293b',
+                          color: '#fff',
+                          fontWeight: resolveWorkerFilter === w.id ? 'bold' : 'normal',
+                        }}
+                      >
+                        {w.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Terminal Console Output */}
+                <div style={{
+                  padding: '10px 12px',
+                  maxHeight: '720px',
+                  minHeight: '380px',
+                  overflowY: 'auto',
+                  fontFamily: 'JetBrains Mono, Menlo, monospace',
+                  fontSize: '0.76rem',
+                  lineHeight: '1.5',
+                  background: '#020617',
+                  color: '#e2e8f0',
+                }}>
+                  {(() => {
+                    const logs = (batchLogs.resolving || []).filter((l) => {
+                      if (resolveWorkerFilter === 'all') return true;
+                      const num = resolveWorkerFilter.match(/\d+$/)?.[0];
+                      if (l.worker_num && num && String(l.worker_num) === num) return true;
+                      if (l.worker_id && l.worker_id.includes(resolveWorkerFilter)) return true;
+                      return String(l.message || '').includes(resolveWorkerFilter);
                     });
 
                     if (logs.length === 0) {
                       return (
-                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3rem 1rem' }}>
-                          <div>⚡ Submitting workers standby (idle).</div>
-                          <div style={{ fontSize: '0.7rem', marginTop: '4px' }}>
-                            Workday wizard steps &amp; screenshot proof confirmation logs will stream here.
+                        <div style={{ color: '#64748b', textAlign: 'center', padding: '3.5rem 1rem' }}>
+                          <div style={{ fontSize: '1.2rem', marginBottom: '6px' }}>🧠</div>
+                          <div style={{ fontWeight: 600, color: '#94a3b8' }}>
+                            Resolving workers standby (idle).
+                          </div>
+                          <div style={{ fontSize: '0.72rem', marginTop: '4px' }}>
+                            4-Tier answer generation &amp; candidate QA bank logs will stream here.
                           </div>
                         </div>
                       );
@@ -1163,14 +2702,16 @@ export default function DeveloperDashboard() {
                           [{log.ts ? new Date(log.ts).toLocaleTimeString() : 'LIVE'}]
                         </span>
                         <span style={{
-                          color: '#34d399',
+                          color: '#c084fc',
                           fontWeight: 'bold',
                           marginRight: '6px',
-                          background: 'rgba(16, 185, 129, 0.12)',
-                          padding: '1px 4px',
+                          background: 'rgba(168, 85, 247, 0.12)',
+                          padding: '1px 5px',
                           borderRadius: '3px',
+                          border: '1px solid rgba(168, 85, 247, 0.3)',
+                          fontSize: '0.7rem',
                         }}>
-                          Step {log.step_index || 8}
+                          Resolve
                         </span>
                         <span style={{ color: '#cbd5e1' }}>
                           {log.message}
@@ -1209,13 +2750,13 @@ export default function DeveloperDashboard() {
             <div className="video-kpi-box highlighted">
               <span className="vkpi-label">BALAJI'S ROSTER</span>
               <span className="vkpi-val">
-                {operators.filter((o) => o.manager_name.toLowerCase().includes('balaji')).length}
+                {operators.filter((o) => (o.manager_name && o.manager_name.toLowerCase().includes('balaji')) || o.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70').length}
               </span>
             </div>
             <div className="video-kpi-box highlighted">
               <span className="vkpi-label">RAMAKRISHNA'S ROSTER</span>
               <span className="vkpi-val">
-                {operators.filter((o) => o.manager_name.toLowerCase().includes('ramakrishna')).length}
+                {operators.filter((o) => (o.manager_name && o.manager_name.toLowerCase().includes('ramakrishna')) || o.manager_id === 'bebf9e8d-5bcc-4f77-b0a8-b8b80c3ca744').length}
               </span>
             </div>
           </div>
@@ -1234,9 +2775,9 @@ export default function DeveloperDashboard() {
               onChange={(e) => setManagerFilter(e.target.value)}
               className="video-select-filter"
             >
-              <option value="All">All Ops Managers</option>
-              <option value="Balaji">Balaji's Team (29 CAs)</option>
-              <option value="Ramakrishna">Ramakrishna's Team (30 CAs)</option>
+              <option value="All">All Ops Managers ({operators.length} CAs)</option>
+              <option value="Balaji">Balaji's Team ({operators.filter((o) => (o.manager_name && o.manager_name.toLowerCase().includes('balaji')) || o.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70').length} CAs)</option>
+              <option value="Ramakrishna">Ramakrishna's Team ({operators.filter((o) => (o.manager_name && o.manager_name.toLowerCase().includes('ramakrishna')) || o.manager_id === 'bebf9e8d-5bcc-4f77-b0a8-b8b80c3ca744').length} CAs)</option>
             </select>
             <span style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
               Showing {filteredOperators.length} of {operators.length} Career Associates
@@ -1340,12 +2881,13 @@ export default function DeveloperDashboard() {
               className="video-select-filter"
             >
               <option value="All">All Statuses</option>
-              <option value="queued">Queued</option>
-              <option value="started">Started</option>
-              <option value="in_progress">In Progress</option>
-              <option value="ready_for_review">Ready For Review</option>
+              <option value="ready_for_review">Ready For Review (In Queue)</option>
+              <option value="needs_answers">Needs Answers</option>
+              <option value="applying">Applying (In Progress)</option>
               <option value="submitted">Submitted</option>
+              <option value="already_applied">Already Applied</option>
               <option value="failed">Failed</option>
+              <option value="already_scanned">Already Scanned</option>
               <option value="skipped">Skipped</option>
             </select>
             <span style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
@@ -1462,6 +3004,38 @@ export default function DeveloperDashboard() {
                               </span>
                             );
                           }
+                          if (run.status?.toLowerCase() === 'already_scanned' || run.status?.toLowerCase() === 'scanned') {
+                            return (
+                              <span
+                                className="video-status-tag"
+                                style={{
+                                  background: 'rgba(59, 130, 246, 0.18)',
+                                  color: '#60a5fa',
+                                  border: '1px solid rgba(59, 130, 246, 0.4)',
+                                  fontWeight: 'bold',
+                                  letterSpacing: '0.5px'
+                                }}
+                              >
+                                ⚡ SCANNED
+                              </span>
+                            );
+                          }
+                          if (run.status?.toLowerCase() === 'already_applied') {
+                            return (
+                              <span
+                                className="video-status-tag"
+                                style={{
+                                  background: 'rgba(167, 139, 250, 0.18)',
+                                  color: '#a78bfa',
+                                  border: '1px solid rgba(167, 139, 250, 0.4)',
+                                  fontWeight: 'bold',
+                                  letterSpacing: '0.5px'
+                                }}
+                              >
+                                ⚡ ALREADY APPLIED
+                              </span>
+                            );
+                          }
                           return (
                             <span className={`video-status-tag ${run.status?.toLowerCase() || 'queued'}`}>
                               {run.status?.toUpperCase() || 'QUEUED'}
@@ -1473,7 +3047,7 @@ export default function DeveloperDashboard() {
                         {(() => {
                           const shot = extractFailureScreenshot(run);
                           if (!shot) return <span style={{ fontSize: '0.72rem', color: '#64748b' }}>—</span>;
-                          const isSuccess = ['submitted', 'reached_review', 'completed'].includes(run.status?.toLowerCase());
+                          const isSuccess = ['submitted', 'reached_review', 'completed', 'already_scanned', 'scanned', 'already_applied'].includes(run.status?.toLowerCase());
                           return (
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                               <button
@@ -1570,112 +3144,124 @@ export default function DeveloperDashboard() {
           </div>
 
           <div className="video-table-container" style={{ overflowX: 'auto', width: '100%' }}>
-            <table className="video-data-table" style={{ tableLayout: 'fixed', width: '100%', minWidth: '980px', borderCollapse: 'collapse' }}>
+            <table className="video-data-table" style={{ tableLayout: 'fixed', width: '100%', minWidth: '1080px', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th style={{ width: '15%' }}>CLIENT AWL-ID</th>
-                  <th style={{ width: '17%' }}>CA &amp; MANAGER</th>
-                  <th style={{ width: '13%' }}>JOB POSTING</th>
-                  <th style={{ width: '16%' }}>STOPPED AT</th>
-                  <th style={{ width: '23%' }}>FAILURE REASON</th>
-                  <th style={{ width: '11%' }}>SCREENSHOT</th>
-                  <th style={{ width: '8%' }}>ACTION</th>
+                  <th style={{ width: '15%' }}>JOB POSTING</th>
+                  <th style={{ width: '9%' }}>FAILED CLIENTS</th>
+                  <th style={{ width: '15%' }}>CLIENT ID (JSON)</th>
+                  <th style={{ width: '14%' }}>CA &amp; MANAGER</th>
+                  <th style={{ width: '13%' }}>STOPPED AT</th>
+                  <th style={{ width: '18%' }}>FAILURE REASON</th>
+                  <th style={{ width: '10%' }}>SCREENSHOT</th>
+                  <th style={{ width: '6%' }}>ACTION</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredFailedApps.length > 0 ? (
-                  filteredFailedApps.map((app) => {
-                    const normId = (app.applywizz_id || '').toUpperCase();
-                    const clientMeta = clientToCaMap.get(normId);
-                    const caEmail = (app.ca_id || clientMeta?.caEmail || 'sana@applywizz.com').toLowerCase().trim();
-                    const op = operatorMap.get(caEmail);
-                    const caName = op?.name || caEmail.split('@')[0];
-                    const mgrName = op?.manager_name || (op?.manager_id === '9dc9376e-fbc5-440b-932f-38da10b89a70' ? 'Balaji' : 'Ramakrishna Tejavath');
-                    const stoppedBlock = resolveStoppedBlock(app);
-                    const screenshotUrl = extractFailureScreenshot(app);
+                  filteredFailedApps.map((job) => {
+                    const stoppedBlock = job.stopped_at_step;
+                    const screenshotUrl = job.screenshot_url;
 
                     return (
-                      <tr key={app.id}>
-                        {/* 1. Client AWL-ID & Name */}
+                      <tr key={job.canonical_job_url || job.id}>
+                        {/* 1. Job Posting */}
                         <td>
-                          <div style={{ display: 'flex', flexDirection: 'column' }}>
-                            <a
-                              href={`https://www.apply-wizz.me/api/get-client-details?applywizz_id=${encodeURIComponent(app.applywizz_id)}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="app-id-tag"
-                              style={{ textDecoration: 'none', display: 'inline-block', width: 'fit-content' }}
-                              title="Open client in CRM"
-                            >
-                              {app.applywizz_id || 'UNKNOWN-ID'}
-                            </a>
-                            <span style={{ fontSize: '0.78rem', fontWeight: 'bold', color: '#f8fafc', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {clientMeta?.clientName || app.company || 'Client Profile'}
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <span style={{ fontWeight: 'bold', color: '#f8fafc', fontSize: '0.8rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={job.role_title}>
+                              {job.role_title}
                             </span>
+                            <span style={{ fontSize: '0.72rem', color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={job.company}>
+                              🏢 {job.company}
+                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
+                              <a
+                                href={job.job_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{
+                                  background: 'rgba(56, 189, 248, 0.1)',
+                                  border: '1px solid rgba(56, 189, 248, 0.3)',
+                                  color: '#38bdf8',
+                                  padding: '2px 6px',
+                                  borderRadius: '3px',
+                                  fontSize: '0.68rem',
+                                  fontWeight: 'bold',
+                                  textDecoration: 'none',
+                                }}
+                                title={job.job_url}
+                              >
+                                🔗 Open Link ↗
+                              </a>
+                            </div>
                           </div>
                         </td>
 
-                        {/* 2. CA & Manager */}
+                        {/* 2. Failed Client Count */}
+                        <td style={{ textAlign: 'center' }}>
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              minWidth: '38px',
+                              padding: '4px 10px',
+                              borderRadius: '12px',
+                              background: 'rgba(239, 68, 68, 0.15)',
+                              border: '1px solid rgba(239, 68, 68, 0.4)',
+                              color: '#ef4444',
+                              fontWeight: 'bold',
+                              fontSize: '0.85rem',
+                            }}
+                            title={`${job.failed_client_count} client(s) failed on this job posting`}
+                          >
+                            {job.failed_client_count}
+                          </span>
+                        </td>
+
+                        {/* 3. Client IDs in JSON format */}
+                        <td>
+                          <div
+                            style={{
+                              fontFamily: 'JetBrains Mono, monospace',
+                              fontSize: '0.72rem',
+                              color: '#38bdf8',
+                              background: 'rgba(15, 23, 42, 0.6)',
+                              padding: '4px 8px',
+                              borderRadius: '4px',
+                              border: '1px solid rgba(56, 189, 248, 0.2)',
+                              maxHeight: '48px',
+                              overflowY: 'auto',
+                              wordBreak: 'break-all',
+                            }}
+                            title={job.client_ids_json}
+                          >
+                            {job.client_ids_json}
+                          </div>
+                        </td>
+
+                        {/* 4. CA & Manager */}
                         <td>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                            <span style={{ fontWeight: 'bold', color: '#f1f5f9', fontSize: '0.8rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {caName}
-                            </span>
-                            <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.72rem', color: '#38bdf8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {caEmail}
+                            <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.72rem', color: '#cbd5e1', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={job.ca_display}>
+                              {job.ca_display || 'Multiple CAs'}
                             </span>
                             <span style={{
                               padding: '1px 6px',
                               borderRadius: '3px',
-                              fontSize: '0.7rem',
+                              fontSize: '0.68rem',
                               fontWeight: 'bold',
                               width: 'fit-content',
-                              background: mgrName.toLowerCase().includes('balaji') ? 'rgba(245, 158, 11, 0.15)' : 'rgba(16, 185, 129, 0.15)',
-                              color: mgrName.toLowerCase().includes('balaji') ? '#f59e0b' : '#10b981',
-                              border: mgrName.toLowerCase().includes('balaji') ? '1px solid rgba(245, 158, 11, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)',
+                              background: 'rgba(245, 158, 11, 0.15)',
+                              color: '#f59e0b',
+                              border: '1px solid rgba(245, 158, 11, 0.3)',
                             }}>
-                              {mgrName}
+                              {job.manager_display}
                             </span>
                           </div>
                         </td>
 
-                        {/* 3. Compact Clickable Job Link */}
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                            <a
-                              href={app.job_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              style={{
-                                background: 'rgba(56, 189, 248, 0.1)',
-                                border: '1px solid rgba(56, 189, 248, 0.3)',
-                                color: '#38bdf8',
-                                padding: '3px 8px',
-                                borderRadius: '4px',
-                                fontSize: '0.72rem',
-                                fontWeight: 'bold',
-                                textDecoration: 'none',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '3px',
-                                whiteSpace: 'nowrap',
-                              }}
-                              title={app.job_url}
-                            >
-                              🔗 Open Job ↗
-                            </a>
-                            <button
-                              type="button"
-                              onClick={() => navigator.clipboard.writeText(app.job_url)}
-                              style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: '0.75rem', padding: '2px' }}
-                              title="Copy full job URL"
-                            >
-                              📋
-                            </button>
-                          </div>
-                        </td>
-
-                        {/* 4. Stopped At Block */}
+                        {/* 5. Stopped At Block */}
                         <td>
                           <span style={{
                             padding: '3px 6px',
@@ -1695,10 +3281,10 @@ export default function DeveloperDashboard() {
                           </span>
                         </td>
 
-                        {/* 5. Failure Reason */}
+                        {/* 6. Failure Reason */}
                         <td>
                           <span style={{
-                            fontSize: '0.76rem',
+                            fontSize: '0.74rem',
                             color: '#cbd5e1',
                             display: '-webkit-box',
                             WebkitLineClamp: 2,
@@ -1706,18 +3292,18 @@ export default function DeveloperDashboard() {
                             overflow: 'hidden',
                             fontFamily: 'monospace',
                             lineHeight: '1.25',
-                          }} title={app.failure_reason || 'wizard_did_not_reach_review'}>
-                            {app.failure_reason || 'wizard_did_not_reach_review'}
+                          }} title={job.failure_reason}>
+                            {job.failure_reason}
                           </span>
                         </td>
 
-                        {/* 6. Failure Screenshot URL */}
+                        {/* 7. Failure Screenshot URL */}
                         <td>
                           {screenshotUrl ? (
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                               <button
                                 type="button"
-                                onClick={() => setSelectedErrorLog(app)}
+                                onClick={() => setSelectedErrorLog(job.sample_app || job)}
                                 style={{
                                   background: 'rgba(16, 185, 129, 0.15)',
                                   border: '1px solid rgba(16, 185, 129, 0.4)',
@@ -1759,11 +3345,11 @@ export default function DeveloperDashboard() {
                           )}
                         </td>
 
-                        {/* 7. Action: Inspect Log */}
+                        {/* 8. Action: Inspect Log */}
                         <td>
                           <button
                             type="button"
-                            onClick={() => setSelectedErrorLog(app)}
+                            onClick={() => setSelectedErrorLog(job.sample_app || job)}
                             style={{
                               background: 'rgba(59, 130, 246, 0.15)',
                               border: '1px solid rgba(59, 130, 246, 0.4)',
@@ -1785,7 +3371,7 @@ export default function DeveloperDashboard() {
                   })
                 ) : (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#10b981' }}>
+                    <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#10b981' }}>
                       {failedApps.length === 0 ? '✓ No failed applications recorded in this period.' : 'No errors match the current search or block filter.'}
                     </td>
                   </tr>
@@ -1801,7 +3387,7 @@ export default function DeveloperDashboard() {
         <div className="tab-body-fade">
           <div className="video-kpi-row">
             <div className="video-kpi-box">
-              <span className="vkpi-label">QUEUED TASKS</span>
+              <span className="vkpi-label">READY FOR REVIEW IN QUEUE</span>
               <span className="vkpi-val">{queueItems.length || kpis.queued}</span>
             </div>
             <div className="video-kpi-box">
@@ -1815,7 +3401,7 @@ export default function DeveloperDashboard() {
           </div>
 
           <div className="video-card-section" style={{ marginTop: '1rem' }}>
-            <span className="vcs-title">CURRENTLY QUEUED CANDIDATES &amp; WORKDAY JOB LINKS</span>
+            <span className="vcs-title">APPLICATIONS IN QUEUE READY FOR REVIEW</span>
             <div className="video-table-container" style={{ marginTop: '0.75rem' }}>
               <table className="video-data-table">
                 <thead>
@@ -1871,17 +3457,17 @@ export default function DeveloperDashboard() {
       {/* 5. DEBUGGER TAB */}
       {activeTab === 'Debugger' && (
         <div className="tab-body-fade">
-          <div className="debugger-search-row">
+          <div className="debug-view-search-row">
             <input
               type="text"
               value={debugSearch}
               onChange={(e) => setDebugSearch(e.target.value)}
               placeholder="Paste an application UUID or ApplyWizz ID (e.g. AWL-34133)..."
-              className="debugger-input"
+              className="debug-view-input"
             />
             <button
               type="button"
-              className="debugger-btn"
+              className="debug-view-btn"
               onClick={() => handleOpenDebugger(debugSearch)}
             >
               Inspect
@@ -1889,7 +3475,7 @@ export default function DeveloperDashboard() {
           </div>
 
           {selectedDebugApp ? (
-            <div className="debugger-detail-panel" style={{ marginTop: '1rem', background: '#0f172a', padding: '1.25rem', borderRadius: '8px' }}>
+            <div className="debug-view-detail-panel" style={{ marginTop: '1rem', background: '#0f172a', padding: '1.25rem', borderRadius: '8px' }}>
               <h3 style={{ color: '#38bdf8', marginBottom: '0.5rem' }}>
                 Application: {selectedDebugApp.id}
               </h3>

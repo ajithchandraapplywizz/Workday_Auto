@@ -732,7 +732,7 @@ export async function discoverFormFieldQuestions(page) {
         currentValue = dateSpin;
       }
       const hasRequiredMarker = Boolean(
-        field.querySelector('.required, .asterisk, [aria-required="true"], abbr[title*="required" i], [data-automation-id*="required"], [class*="required" i], [class*="asterisk" i], [class*="mandatory" i]')
+        field.querySelector('.required, .asterisk, [aria-required="true"], abbr[title*="required" i], [data-automation-id*="required"], [data-automation-id="formLabelRequired"], [data-automation-id*="Asterisk"], [aria-label*="required" i], [class*="required" i], [class*="asterisk" i], [class*="mandatory" i]')
         || field.getAttribute('aria-required') === 'true'
         || combo?.getAttribute('aria-required') === 'true'
         || textInput?.getAttribute('aria-required') === 'true'
@@ -907,15 +907,46 @@ export async function discoverFormFieldQuestions(page) {
       if (!key || seen.has(key)) continue;
 
       let fieldType = 'text';
+      let fieldOptions = [];
       const tag = (control.tagName || '').toLowerCase();
       if (tag === 'select' || control.getAttribute('role') === 'combobox' || control.getAttribute('aria-haspopup') === 'listbox'
         || control.matches?.('[data-automation-id="selectOne"], [data-automation-id="selectWidget"], button[aria-haspopup="listbox"]')) {
         fieldType = 'dropdown';
-      } else if (typeAttr === 'radio') fieldType = 'radio';
-      else if (typeAttr === 'checkbox') {
-        const cbs = groupRoot.querySelectorAll('input[type="checkbox"]');
+        if (tag === 'select') {
+          fieldOptions = Array.from(control.querySelectorAll('option'))
+            .map((o) => (o.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter((t) => t && !/^select(\s+one)?$/i.test(t));
+        }
+      } else if (tag === 'textarea') {
+        fieldType = 'textarea';
+      } else if (typeAttr === 'radio') {
+        fieldType = 'radio';
+        const radios = Array.from(groupRoot.querySelectorAll('input[type="radio"]'));
+        if (radios.length > 0) {
+          fieldOptions = radios.map((r) => {
+            const id = r.id;
+            const lab = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : r.closest('label');
+            return (lab?.textContent || r.getAttribute('aria-label') || r.value || '').replace(/\s+/g, ' ').trim();
+          }).filter((t) => t && t.length < 120);
+        }
+      } else if (typeAttr === 'checkbox') {
+        const cbs = Array.from(groupRoot.querySelectorAll('input[type="checkbox"]'));
         fieldType = cbs.length > 1 ? 'checkbox-group' : 'checkbox';
-      } else if (typeAttr === 'date' || control.getAttribute('role') === 'spinbutton') fieldType = 'date';
+        if (cbs.length > 0) {
+          fieldOptions = cbs.map((cb) => {
+            const id = cb.id;
+            const ariaLabelledBy = cb.getAttribute('aria-labelledby');
+            const lab = (id && document.querySelector(`label[for="${CSS.escape(id)}"]`))
+              || (ariaLabelledBy && document.getElementById(ariaLabelledBy))
+              || cb.closest('label')
+              || cb.parentElement?.querySelector('label')
+              || cb.closest('[data-automation-id*="checkbox"]')?.querySelector('label');
+            return (lab?.textContent || cb.getAttribute('aria-label') || cb.value || '').replace(/\s+/g, ' ').trim();
+          }).filter((t) => t && t.length < 120);
+        }
+      } else if (typeAttr === 'date' || control.getAttribute('role') === 'spinbutton') {
+        fieldType = 'date';
+      }
 
       const required = Boolean(
         control.getAttribute('aria-required') === 'true'
@@ -947,7 +978,7 @@ export async function discoverFormFieldQuestions(page) {
         labelCandidates: candidates.map((c) => c.text).slice(0, 8),
         elementText: cleanLabelText(control.textContent || control.getAttribute('aria-label') || ''),
         wdQId: markerId,
-        options: [],
+        options: fieldOptions,
         source: 'full_control_walk',
       });
     }
@@ -1400,6 +1431,16 @@ export async function locateWorkdayFieldByLabel(page, labelPattern, options = {}
       );
       if (!trigger) continue;
 
+      // STRICT SHIELD: Never select or return a Country Phone Code trigger
+      const triggerBlob = `${trigger.id || ''} ${trigger.name || ''} ${trigger.getAttribute('data-automation-id') || ''} ${trigger.getAttribute('aria-label') || ''}`.toLowerCase();
+      if (triggerBlob.includes('countryphonecode') || triggerBlob.includes('country-phone-code') || (triggerBlob.includes('country') && triggerBlob.includes('code') && triggerBlob.includes('phone'))) {
+        continue;
+      }
+      const phoneParent = formField.closest('[data-automation-id*="phoneNumberSection"], [data-automation-id*="phoneSection"]');
+      if (phoneParent && !pattern.includes('phone') && !pattern.includes('device')) {
+        continue;
+      }
+
       const rect = formField.getBoundingClientRect();
       candidates.push({
         trigger,
@@ -1454,12 +1495,13 @@ export async function readFieldState(page, field) {
       if (!root && selector) root = document.querySelector(selector);
       if (!root) return '';
 
-      // Checkbox group
-      if (cType === 'checkbox-group') {
+      // Checkbox / checkbox group (never fall through to input.value === 'on')
+      if (cType === 'checkbox-group' || cType === 'multi-checkbox' || cType === 'checkbox') {
         const cbs = Array.from(root.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
         const checkedLabels = cbs.filter(cb => cb.checked || cb.getAttribute('aria-checked') === 'true').map(cb => {
           const lbl = cb.id ? document.querySelector(`label[for="${CSS.escape(cb.id)}"]`) : cb.closest('label');
-          return (lbl?.textContent || cb.getAttribute('aria-label') || cb.value || '').trim();
+          const txt = (lbl?.textContent || cb.getAttribute('aria-label') || '').trim();
+          return txt || 'Yes';
         }).filter(Boolean);
         return checkedLabels.join(', ');
       }

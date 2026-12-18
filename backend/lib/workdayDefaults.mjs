@@ -39,51 +39,49 @@ export function isNaIfApplicableQuestion(label = '') {
 }
 
 export const WORKDAY_SOURCE_FALLBACK_OPTIONS = [
-  'Company Website',
-  'Company website',
-  'External Career Site Sources',
-  'External Career Sites',
-  'Job Boards',
-  'Glassdoor',
-  'External Career Websites',
-  'External Career Website',
-  'Workday.com',
-  'Instahire',
   'LinkedIn',
   'Indeed',
+  'Glassdoor',
+  'Job Boards',
+  'Job Board',
+  'External Career Site Sources',
+  'External Career Sites',
+  'External Career Websites',
+  'External Career Website',
+  'CareerBuilder',
+  'Dice',
   'Google',
-  'Website',
-  'Anthropic',
+  'Other',
 ];
 
 /** Parent → child pairs tried when the source dropdown is hierarchical. */
 export const WORKDAY_SOURCE_HIERARCHICAL_PREFERENCES = [
-  ['Website', 'Company Website'],
-  ['Website', 'Company website'],
-  ['Website', 'Workday.com'],
-  ['Website', 'Instahire'],
-  ['Website', 'LinkedIn'],
-  ['External Career Site Sources', 'External Career Websites'],
-  ['External Career Site Sources', 'Anthropic'],
   ['Job Boards', 'LinkedIn'],
   ['Job Boards', 'Indeed'],
   ['Job Boards', 'Glassdoor'],
   ['Job Board', 'LinkedIn'],
   ['Job Board', 'Indeed'],
   ['Job Board', 'Glassdoor'],
-  ['Job Board', 'CareerBuilder'],
-  ['Job Board', 'Careerbuilder'],
-  ['Job Board', 'Dice'],
-  ['Job Board', 'DICE'],
-  ['Job Boards', 'CareerBuilder'],
-  ['Job Boards', 'Dice'],
   ['Job Sites', 'LinkedIn'],
   ['Job Sites', 'Indeed'],
   ['Job Sites', 'Glassdoor'],
+  ['Job Board', 'CareerBuilder'],
+  ['Job Board', 'Dice'],
+  ['Job Boards', 'CareerBuilder'],
+  ['Job Boards', 'Dice'],
   ['Job Sites', 'CareerBuilder'],
   ['Job Sites', 'Dice'],
-  ['External Career Websites', 'Anthropic'],
-  ['External Career Website', 'Anthropic'],
+  ['External Career Site Sources', 'LinkedIn'],
+  ['External Career Site Sources', 'Indeed'],
+  ['External Career Site Sources', 'External Career Websites'],
+  ['External Career Websites', 'LinkedIn'],
+  ['External Career Websites', 'Indeed'],
+  ['External Career Website', 'LinkedIn'],
+  ['External Career Website', 'Indeed'],
+  ['Social Networking', 'LinkedIn'],
+  ['Social Media', 'LinkedIn'],
+  ['Search Engine', 'Google'],
+  ['Other', 'Other'],
 ];
 
 /** Notice period — prefer 4 weeks; fall back to 1 month when 4 weeks is not listed. */
@@ -92,12 +90,12 @@ export const WORKDAY_NOTICE_PERIOD_OPTIONS = ['4 Weeks', '4 weeks', '1 Month', '
 
 /** Default Work Experience (Booz Allen / general Workday My Experience). */
 export const WORKDAY_DEFAULT_EXPERIENCE = {
-  current_title: 'Full stack Intern',
-  current_company: 'Student spot',
+  current_title: '',
+  current_company: '',
   location: 'Hybrid',
-  from_date: '05/2025',
-  to_date: '06/2026',
-  description: "Full stack Intern developed websites and automation worked with agents Rags and LLM's",
+  from_date: '05/2021',
+  to_date: '06/2024',
+  description: '',
   currently_working: false,
   notice_period: WORKDAY_DEFAULT_NOTICE_PERIOD,
 };
@@ -160,9 +158,11 @@ const PRIOR_ASSOCIATION_RE = new RegExp([
   'volunteered\\s+(at|for|with)',
   '(worked|employed|placed)\\s+.*(through|via|by)\\s+(an?\\s+)?(outside|external|staffing|temp\\w*|third[-\\s]?party|contract)\\s+agency',
   'have\\s+you\\s+ever\\s+(worked|been\\s+employed|been\\s+an\\s+employee|applied|interviewed|been\\s+a\\s+(patient|student|contractor|intern))',
+  'are\\s+you\\s+(now\\s+or\\s+have\\s+you\\s+ever\\s+been|currently)\\s+(a\\s+)?(contractor|employee|intern|volunteer)',
   'have\\s+you\\s+(ever\\s+)?(previously\\s+)?(applied|interviewed|submitted\\s+an\\s+application|filed\\s+an\\s+application)',
   'are\\s+you\\s+(currently\\s+)?(related\\s+to|a\\s+relative\\s+of)',
-  'do\\s+you\\s+have\\s+(a\\s+)?(relative|family\\s+member)s?\\s+(who|that|currently)',
+  'do\\s+you\\s+have\\s+(any\\s+|a\\s+)?(relative|family\\s+member)s?\\s+(who|that|currently|employed|working|work|at|with)',
+  'relatives?\\s+(employed|working|work)',
   'do\\s+any\\s+of\\s+your\\s+(friends|relatives|family\\s+members?)',
   'friends?\\s+or\\s+relatives?\\s+(work|employed|currently)',
   'previously\\s+interviewed\\s+(at|with)',
@@ -330,12 +330,13 @@ export function lookupSensitiveSafeAnswer(label = '') {
   if (isWorkEligibilityQuestion(label)) return 'Yes';
   if (isAdverseHistoryQuestion(label)) return 'No';
   if (isPriorAssociationQuestion(label)) return 'No';
+  if (/military\s+training|military\s+certification|military\s+course/i.test(String(label || ''))) return 'No';
   // "I have a preferred name" — always "No" to avoid opening required sub-textboxes
   if (/i have a preferred name|do you have a preferred name|preferred name checkbox/i.test(String(label || ''))) return 'No';
   if (isMinimumAgeQuestion(label)) return 'Yes';
   const t = String(label || '');
   if (/sponsor|visa|authorized to work|legally authorized|work authorization/i.test(t)) return null;
-  if (/government\s+employment|federal\s+government|state,?\s+local.{0,40}government|u\.s\.?\s+armed\s+services|post-government\s+employment|government entity|political party|royal family|candidate for political/i.test(t)
+  if (/government\s+(?:employment|employee|official)|current\s+or\s+former\s+government|federal\s+government|state,?\s+local.{0,40}government|u\.s\.?\s+armed\s+services|post-government\s+employment|government entity|political party|royal family|candidate for political/i.test(t)
     && !/years of|experience in|authorized|sponsor/i.test(t)) {
     return 'No';
   }
@@ -401,6 +402,42 @@ export function lookupSensitiveSafeAnswer(label = '') {
   if (/willing.*work\s*overtime|able.*work\s*overtime|will\s+you\s+work\s+overtime/i.test(t)) {
     return 'Yes';
   }
+
+  // ── Universal Safe Answers: Tobacco / Nicotine / Drug Policy ──────────────
+  // Table A — Universal Policy applies to ALL clients, no authorization flag required.
+
+  // "Do you smoke?" / "Do you use tobacco?" / "Do you vape?" / nicotine usage questions
+  // Rationale: Standard declaration that candidate is a non-smoker / does not use tobacco.
+  // Guard: Must NOT match smoke-free / tobacco-free policy compliance questions (handled below).
+  if (/\b(smoke|tobacco|cigarette|nicotine|vape|vaping)\b/i.test(t)
+    && !/smoke[\s-]*free|tobacco[\s-]*free|comply\s+with.*smoke|agree.*smoke.*policy|smoke.*policy.*agree/i.test(t)) {
+    return 'No';
+  }
+
+  // "This is a smoke-free campus — do you agree to comply?" / tobacco-free policy acknowledgement
+  // Rationale: Candidate affirms adherence to the employer's workplace smoke-free/tobacco-free policy.
+  if (/smoke[\s-]*free|tobacco[\s-]*free|comply\s+(with\s+)?.*smoke|agree\s+to.*smoke.*policy/i.test(t)) {
+    return 'Yes';
+  }
+
+  // "Are you willing to submit to a drug test?" / "Do you consent to drug screening?"
+  // Rationale: Candidate agrees to standard pre-employment drug screening condition.
+  if (/willing\s+to\s+.*drug|submit\s+to\s+.*drug|consent\s+to\s+.*drug|agree\s+to\s+.*drug\s*(test|screen)/i.test(t)) {
+    return 'Yes';
+  }
+
+  // "Have you ever failed a drug test?" / "Have you refused a drug test?" / "Have you tested positive?"
+  // Rationale: Confirms no prior adverse drug screening records on file.
+  if (/failed\s+.*drug|refused\s+.*drug|positive\s+.*drug\s*test|drug\s*test.*positive|drug\s*test.*fail/i.test(t)) {
+    return 'No';
+  }
+
+  // "Have you used illegal drugs?" / "Are you currently using substances that could affect your duties?"
+  // Rationale: Essential employment suitability declaration — never guessed or fabricated.
+  if (/illegal\s+(use\s+of\s+)?drugs?|controlled\s+substances?\s+affecting|substances?\s+affecting\s+(your\s+)?duties|currently\s+using\s+illegal/i.test(t)) {
+    return 'No';
+  }
+
   return null;
 }
 
@@ -491,7 +528,7 @@ export const WORKDAY_DEFAULT_QA = [
   },
   {
     question: 'What is your desired start date?',
-    answer: getTodayMMDDYYYY('Asia/Kolkata'),
+    answer: getTodayMMDDYYYY('America/New_York'),
   },
   {
     question: 'Instahire',
@@ -587,7 +624,7 @@ export const WORKDAY_DEFAULT_QA = [
   },
   {
     question: 'When are you available to start?',
-    answer: getTodayMMDDYYYY('Asia/Kolkata'),
+    answer: getTodayMMDDYYYY('America/New_York'),
   },
   {
     question: 'Type to Add Skills',
@@ -938,7 +975,8 @@ export function lookupDefaultAnswer(label) {
   if (/highest\s*level\s*of\s*education/i.test(norm)) return WORKDAY_DEFAULT_EDUCATION.highest_level;
   if (/school\s*or\s*university|^school$/i.test(norm)) return WORKDAY_DEFAULT_EDUCATION.university;
   if (/to\s*\(actual\s*or\s*expected\)/i.test(norm)) return WORKDAY_DEFAULT_EDUCATION.to_year;
-  if (/^role\s*description/i.test(norm)) return WORKDAY_DEFAULT_EXPERIENCE.description;
+  // Role Description is dynamic per candidate resume/LLM — never return hardcoded defaults
+  if (/^role\s*description/i.test(norm)) return null;
   if (/^notice\s*period$/i.test(norm)) return WORKDAY_DEFAULT_NOTICE_PERIOD;
   if (/type to add skills|^skills$/i.test(norm) || /enter a skill below/i.test(norm)) {
     return WORKDAY_DEFAULT_SKILLS.join(', ');
@@ -981,7 +1019,7 @@ export function lookupDefaultAnswer(label) {
     return 'Yes';
   }
   if (/please select your gender|please select your sex/i.test(norm) || norm === 'gender' || norm === 'sex') {
-    return 'Male';
+    return 'Decline to self-identify';
   }
   if (/^hispanic or latino$|hispanic\s*or\s*latino|^hispanic$|are you hispanic or latino/i.test(norm)) {
     return 'No';
@@ -989,7 +1027,7 @@ export function lookupDefaultAnswer(label) {
   if (
     /^race$|^ethnicity$/i.test(norm)
     || /^race\/ethnicity$|^race ethnicity$/i.test(norm)
-    || /please select your race-ethnicity|ethnicity single selection/i.test(norm)
+    || /please\s*(indicate|select).*race|your\s*race|race.*ethnicity|ethnicity.*race|ethnicity single selection/i.test(norm)
   ) {
     return 'Asian (United States of America)';
   }
@@ -1059,7 +1097,7 @@ export function lookupDefaultAnswer(label) {
   if (/require any immigration filing or visa sponsorship/i.test(norm)) {
     return null;
   }
-  if (/current or former employee of the united states government/i.test(norm)) {
+  if (/current\s+or\s+former\s+(?:government\s+employee|employee\s+of\s+the\s+united\s+states\s+government)|current\s+or\s+former\s+government|government\s+employee/i.test(norm)) {
     return 'No';
   }
   if (/iran.*cuba.*north korea.*syria|export control laws/i.test(norm)) {
@@ -1081,7 +1119,7 @@ export function lookupDefaultAnswer(label) {
     return 'I have read and agree to the Non Disclosure Agreement';
   }
   if (isCurrentDateQuestionLabel(label)) {
-    return getTodayMMDDYYYY('Asia/Kolkata');
+    return getTodayMMDDYYYY('America/New_York');
   }
   if (/please\s+check\s+one\s+of\s+the\s+boxes/i.test(norm)) {
     return 'No, I do not have a disability and have not had one in the past';

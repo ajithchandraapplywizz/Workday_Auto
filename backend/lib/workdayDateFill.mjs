@@ -55,9 +55,14 @@ export function cleanSpinValue(raw = '') {
  * @param {{requireMonth?: boolean}} [opts]
  */
 export function strictDateMatch(actual, expected, opts = {}) {
-  const year = cleanSpinValue(actual?.year) || (String(actual?.text || '').match(/(1[89]\d{2}|20\d{2}|21\d{2})/) || [])[1] || '';
+  if (actual?.corrupted) return false;
+  const rawText = String(actual?.text || '').trim();
+  if (opts.requireMonth !== false && rawText && !/[/\-.]/.test(rawText) && /^\d{4,}$/.test(rawText)) {
+    return false;
+  }
+  const year = cleanSpinValue(actual?.year) || (rawText.match(/(1[89]\d{2}|20\d{2}|21\d{2})/) || [])[1] || '';
   const monthRaw = cleanSpinValue(actual?.month);
-  const fromText = String(actual?.text || '').match(/^(\d{1,2})\s*[/\-.]\s*(\d{4})$/);
+  const fromText = rawText.match(/^(\d{1,2})\s*[/\-.]\s*(\d{4})$/);
   const month = monthRaw || (fromText ? fromText[1] : '');
   const yearFinal = year || (fromText ? fromText[2] : '');
   if (String(yearFinal) !== String(expected.year)) return false;
@@ -163,20 +168,27 @@ export async function markDateWidget(page, opts) {
       let node = el;
       for (let depth = 0; depth < 40 && node; depth++) {
         const auto = (node.getAttribute?.('data-automation-id') || '').toLowerCase();
-        if (/certificat|licen[cs]|language|award|publication|affiliation|reference|socialnetwork|volunteer/.test(auto)) {
+        const id = (node.id || '').toLowerCase();
+        const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+        const aria = (node.getAttribute?.('aria-label') || '').toLowerCase();
+        const combined = `${auto} ${id} ${cls} ${aria}`;
+        if (/certificat|licen[cs]|language|award|publication|affiliation|reference|socialnetwork|volunteer/.test(combined)) {
           return 'optional';
         }
-        if (/workexperiencesection|work-experience-section|workexperiencepanelset|workexperienceitem/.test(auto)) {
+        if (/(^|[_-])work\s*experience|workexperience|work-experience|work_experience/.test(combined)) {
           return 'work';
         }
-        if (/educationsection|educationpanelset|educationitem/.test(auto)) return 'education';
+        if (/(^|[_-])education|educationsection|educationpanelset|educationitem/.test(combined)) {
+          return 'education';
+        }
         node = node.parentElement;
       }
       let nearest = '';
-      const headings = document.querySelectorAll('h1,h2,h3,h4,h5,legend,[data-automation-id*="title"],[data-automation-id*="heading"]');
+      const headings = document.querySelectorAll('h1,h2,h3,h4,h5,legend,[data-automation-id="panelTitle"],[data-automation-id="sectionTitle"],[data-automation-id="compositeHeader"],[data-automation-id="pageHeader"]');
       for (const h of headings) {
         const t = norm(h.textContent);
         if (!t || t.length > 60) continue;
+        if (/job\s*title|company|degree|school|university|field\s*of\s*study/i.test(t)) continue;
         if (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) nearest = t;
       }
       if (/work\s*experience/i.test(nearest)) return 'work';
@@ -205,23 +217,22 @@ export async function markDateWidget(page, opts) {
       if (el.type === 'hidden' || el.type === 'checkbox' || el.type === 'radio') return false;
       const auto = (el.getAttribute('data-automation-id') || '').toLowerCase();
       if (/dateicon|datepicker|calendar/.test(auto) && el.tagName === 'BUTTON') return false;
-      if (/datesectionmonth-display|datesectionyear-display|datesectionday-display/.test(auto)) return true;
       if (el.getAttribute('role') === 'spinbutton') return true;
       if (el.tagName === 'INPUT' && /dateSection|dateInput/i.test(auto)) return true;
       if (el.tagName === 'INPUT' && classify(el)) return true;
       if (el.tagName === 'INPUT' && /^(mm|yyyy|m|yy|dd)$/i.test(el.getAttribute('placeholder') || '')) return true;
+      if (el.isContentEditable && classify(el)) return true;
       return false;
     }
 
     function unwrapDateControl(el) {
       if (!el) return null;
-      if (isDateControl(el)) return el;
-      const auto = (el.getAttribute('data-automation-id') || '').toLowerCase();
-      if (/datesectionmonth|datesectionyear|datesectionday|dateinputwrapper|datesection/.test(auto)) {
+      if (el.tagName !== 'INPUT' && el.getAttribute?.('role') !== 'spinbutton') {
         const inner = el.querySelector('input:not([type="hidden"]), [role="spinbutton"]');
         if (inner && isDateControl(inner)) return inner;
         if (inner) return inner;
       }
+      if (isDateControl(el)) return el;
       return null;
     }
 
@@ -535,7 +546,12 @@ async function readSpinLocator(locator) {
   if (!(await locator.count())) return '';
   return await locator.evaluate((el) => {
     const junk = /^(m+|y+|d+|mm|yyyy|yy|dd|empty|select)$/i;
-    const raw = (el.value || el.getAttribute('aria-valuenow') || el.getAttribute('aria-valuetext') || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const input = el.tagName === 'INPUT' ? el : (el.querySelector('input:not([type="hidden"]), [role="spinbutton"]') || el);
+    // For <input>, prefer .value / aria-valuenow over textContent so empty inputs aren't misread
+    const raw = (input.tagName === 'INPUT'
+      ? (input.value || input.getAttribute('aria-valuenow') || input.getAttribute('aria-valuetext') || '')
+      : (input.getAttribute('aria-valuenow') || input.getAttribute('aria-valuetext') || input.value || input.textContent || '')
+    ).replace(/\s+/g, ' ').trim();
     return !raw || junk.test(raw) ? '' : raw;
   }).catch(() => '');
 }
@@ -557,33 +573,38 @@ async function typeSegment(page, locator, digits) {
   if (!(await locator.count())) return false;
   const wanted = String(digits);
 
-  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  // If locator points to a container/display div, resolve to the underlying input
+  const inputLoc = locator.locator('input:not([type="hidden"]), [role="spinbutton"]').first();
+  const target = (await inputLoc.count()) > 0 ? inputLoc : locator;
+
+  await target.scrollIntoViewIfNeeded().catch(() => {});
 
   // 1. Direct fast fill
-  await locator.click({ force: true }).catch(() => {});
-  await locator.fill(wanted).catch(() => {});
-  if (numbersEqual(await readSpinLocator(locator), wanted)) return true;
+  await target.click({ force: true }).catch(() => {});
+  await target.fill(wanted).catch(() => {});
+  if (numbersEqual(await readSpinLocator(target), wanted)) return true;
 
   // 2. Rapid keystrokes if spinbutton requires key sequence
-  await locator.click({ force: true }).catch(() => {});
-  await locator.press('Control+A').catch(() => {});
-  await locator.press('Backspace').catch(() => {});
-  await locator.pressSequentially(wanted, { delay: 15 }).catch(() => {});
-  if (numbersEqual(await readSpinLocator(locator), wanted)) return true;
+  await target.click({ force: true }).catch(() => {});
+  await target.press('Control+A').catch(() => {});
+  await target.press('Backspace').catch(() => {});
+  await target.pressSequentially(wanted, { delay: 15 }).catch(() => {});
+  if (numbersEqual(await readSpinLocator(target), wanted)) return true;
 
   // 3. DOM property setter fallback
-  await locator.evaluate((el, v) => {
-    el.focus();
+  await target.evaluate((el, v) => {
+    const input = el.tagName === 'INPUT' ? el : (el.querySelector('input:not([type="hidden"]), [role="spinbutton"]') || el);
+    input.focus();
     const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-    desc?.set?.call(el, v);
-    try { el.value = v; } catch { /* display div */ }
-    try { el.setAttribute('aria-valuenow', String(Number(v) || v)); } catch { /* ignore */ }
-    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') el.textContent = v;
-    el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    desc?.set?.call(input, v);
+    try { input.value = v; } catch { /* display div */ }
+    try { input.setAttribute('aria-valuenow', String(Number(v) || v)); } catch { /* ignore */ }
+    if (input.tagName !== 'INPUT' && input.tagName !== 'TEXTAREA') input.textContent = v;
+    input.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: v, inputType: 'insertText' }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
   }, wanted).catch(() => {});
-  return numbersEqual(await readSpinLocator(locator), wanted);
+  return numbersEqual(await readSpinLocator(target), wanted);
 }
 
 /**
@@ -630,6 +651,9 @@ export async function fillWorkdayDateField(page, opts) {
   const hasDay = (await dayLoc.count()) > 0;
 
   const before = await readMarkedDate(page);
+  if (opts?.preserveExisting && before?.year && (!(hasMonth || (hasSingle && mode === 'monthyear')) || before?.month)) {
+    return { ok: true, attempts: [`already filled (${before.text || `${before.month || ''}/${before.year}`}) — keeping existing`], after: before.text || '' };
+  }
   if (strictDateMatch(before, parsed, { requireMonth: hasMonth || (hasSingle && mode === 'monthyear') })) {
     return { ok: true, attempts: [`already ${before.text || parsed.padded}`], after: before.text || parsed.padded };
   }
@@ -657,10 +681,14 @@ export async function fillWorkdayDateField(page, opts) {
 
   if (hasMonth) {
     monthOk = await typeSegment(page, monthLoc, parsed.month);
+    await monthLoc.press('Tab').catch(() => {});
+    await page.waitForTimeout(30);
     attempts.push(`month ${parsed.month} ${monthOk ? '✓' : '✗'}`);
   }
   if (hasDay) {
     const dayOk = await typeSegment(page, dayLoc, '01');
+    await dayLoc.press('Tab').catch(() => {});
+    await page.waitForTimeout(30);
     attempts.push(`day 01 ${dayOk ? '✓' : '✗'}`);
   }
   if (hasYear) {
@@ -674,6 +702,7 @@ export async function fillWorkdayDateField(page, opts) {
   // Year edit can clear month — write month again, then year again if needed.
   if (hasMonth && !numbersEqual(await readSpinLocator(monthLoc), parsed.month)) {
     monthOk = await typeSegment(page, monthLoc, parsed.month);
+    await monthLoc.press('Tab').catch(() => {});
     attempts.push(`month rewrite ${parsed.month} ${monthOk ? '✓' : '✗'}`);
   }
   if (hasYear && !numbersEqual(await readSpinLocator(yearLoc), parsed.year)) {
@@ -681,6 +710,8 @@ export async function fillWorkdayDateField(page, opts) {
     attempts.push(`year rewrite ${parsed.year} ${yearOk ? '✓' : '✗'}`);
   }
 
+  await (hasYear ? yearLoc : monthLoc).press('Enter').catch(() => {});
+  await page.waitForTimeout(120);
   await (hasYear ? yearLoc : monthLoc).press('Tab').catch(() => {});
   await page.waitForTimeout(40);
 
@@ -689,7 +720,8 @@ export async function fillWorkdayDateField(page, opts) {
     attempts.push(`RESULT ${after.text || parsed.padded}`);
     return { ok: true, attempts, after: after.text || parsed.padded };
   }
-  if (monthOk && yearOk) {
+  const hasCorruptedSingle = Boolean(after?.text && needMonth && !/[/\-.]/.test(after.text) && /^\d{4,}$/.test(after.text.trim()));
+  if (monthOk && yearOk && !hasCorruptedSingle) {
     const text = needMonth ? parsed.padded : parsed.year;
     attempts.push(`segments verified ${text}`);
     return { ok: true, attempts, after: text };

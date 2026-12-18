@@ -99,17 +99,17 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
     }
   };
 
-  // Load candidate directory assigned to this CA on the active date (strictly yesterday / previous workday)
+  // Load candidate directory assigned to this CA on the active date
   const loadAssignedClients = async (overrideDate) => {
     setLoading(true);
-    const targetDate = overrideDate || getPreviousWorkdayDateStr();
+    const targetDate = overrideDate || date || getPreviousWorkdayDateStr();
     try {
       const res = await fetchAssignedClientsForCA({
         caEmail: sessionCaEmail,
         atDate: targetDate,
       });
 
-      // Keep activeWorkDate strictly locked to yesterday / previous workday
+      // Synchronize activeWorkDate with selected date
       setActiveWorkDate(targetDate);
       setIsFallbackDate(Boolean(res.isFallback));
 
@@ -124,7 +124,7 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
         }));
         setCandidates(mapped);
         if (mapped.length > 0) {
-          handleSelectCandidate(mapped[0]);
+          handleSelectCandidate(mapped[0], targetDate);
         }
       } else {
         setCandidates([]);
@@ -140,7 +140,7 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
   };
 
   useEffect(() => {
-    loadAssignedClients();
+    loadAssignedClients(date);
   }, [sessionCaEmail, date]);
 
   // On-demand live synchronization with CA portal
@@ -170,16 +170,17 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
   };
 
   // Handle selecting a candidate
-  const handleSelectCandidate = async (candidate) => {
+  const handleSelectCandidate = async (candidate, targetDateOverride) => {
     setSelectedCandidate(candidate);
     setLoadingDetails(true);
     setTraceLogs([]);
     setSelectedApp(null);
+    const effectiveDate = targetDateOverride || activeWorkDate || date;
 
     try {
       const [details, appsRes] = await Promise.all([
         fetchClientDetails(candidate.id),
-        fetchClientApplications(candidate.id),
+        fetchClientApplications(candidate.id, { dateStr: effectiveDate, timeframe }),
       ]);
 
       if (details.success && details.client) {
@@ -229,7 +230,10 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
 
     const refreshActiveCandidateApps = async () => {
       try {
-        const appsRes = await fetchClientApplications(selectedCandidate.id);
+        const appsRes = await fetchClientApplications(selectedCandidate.id, {
+          dateStr: activeWorkDate || date,
+          timeframe,
+        });
         if (!isMounted) return;
         if (appsRes.success && appsRes.applications) {
           setApplications(appsRes.applications);
@@ -251,7 +255,10 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
       }
     };
 
-    const intervalId = setInterval(refreshActiveCandidateApps, 2000);
+    const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      refreshActiveCandidateApps();
+    }, 10000);
     return () => {
       isMounted = false;
       clearInterval(intervalId);
@@ -282,7 +289,10 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
     }
 
     loadStats();
-    const intervalId = setInterval(loadStats, 5000);
+    const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadStats();
+    }, 15000);
     return () => {
       isMounted = false;
       clearInterval(intervalId);
@@ -291,7 +301,13 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
 
   // Overall counts for this CA in this period (Strictly verified submissions with screenshot proof from our Workday database)
   const totals = useMemo(() => {
-    const hasProof = (a) => Boolean(a.screenshot_url || a.screenshot_path || a.failure_screenshot_url);
+    const hasProof = (a) => Boolean(
+      a.application_submitted_screenshot_url ||
+      a.screenshot_url ||
+      a.screenshot_path ||
+      a.failure_screenshot_url ||
+      a.applied_screenshot
+    );
     const currentTotal = applications.length;
     const currentSubmitted = applications.filter((a) => (a.status === 'submitted' || a.status === 'completed') && hasProof(a)).length;
     const currentFailed = applications.filter((a) => a.status === 'failed').length;
@@ -727,13 +743,13 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
                         {(() => {
                           const displayableApps = applications.filter((app) => {
                             const raw = (app.status || '').toLowerCase().trim();
-                            return ['ready_for_review', 'ready_to_review', 'approved_for_submission', 'queued', 'applying', 'in_flight', 'submitted', 'completed', 'failed'].includes(raw);
+                            return ['ready_for_review', 'ready_to_review', 'approved_for_submission', 'queued', 'applying', 'in_flight', 'submitted', 'completed', 'already_applied', 'failed'].includes(raw);
                           });
 
                           return displayableApps.length > 0 ? (
                             displayableApps.map((app) => {
                               const rawStatus = (app.status || '').toLowerCase();
-                              const isSubmitted = rawStatus === 'submitted' || rawStatus === 'completed';
+                              const isSubmitted = rawStatus === 'submitted' || rawStatus === 'completed' || rawStatus === 'already_applied';
                               const isApplying = rawStatus === 'applying' || rawStatus === 'in_flight';
                               const isQueued = rawStatus === 'queued' || rawStatus === 'approved_for_submission';
                               const isFailed = rawStatus === 'failed';
@@ -777,7 +793,11 @@ export default function OperatorDashboard({ operatorView = 'dashboard' }) {
                                   <td style={{ color: '#cbd5e1' }}>{app.company || 'Workday Tenant'}</td>
                                   <td style={{ color: '#94a3b8' }}>{app.ats || 'Workday'}</td>
                                   <td>
-                                    {isSubmitted ? (
+                                    {rawStatus === 'already_applied' ? (
+                                      <span className="video-status-tag submitted" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                                        ✓ ALREADY APPLIED
+                                      </span>
+                                    ) : isSubmitted ? (
                                       <span className="video-status-tag submitted" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
                                         ✓ SUBMITTED
                                       </span>

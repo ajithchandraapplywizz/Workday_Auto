@@ -26,7 +26,7 @@ export async function askLlmFallback(candidateId, tenant, intentKey, field, live
   }
 
   const anthropic = new Anthropic({
-    apiKey: process.env.ANTHROPIC_API_KEY || process.env.LLM_API_KEY,
+    apiKey: process.env.CLAUDE_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.LLM_API_KEY,
   });
 
   const prompt = `You are a rigid AI assistant filling out a job application.
@@ -46,13 +46,12 @@ Output strict JSON matching this schema:
 
   callCount++;
   
-  let resultStr = '';
   try {
+    let resultStr = '';
     const msg = await anthropic.messages.create({
       model: process.env.LLM_FALLBACK_MODEL || 'claude-3-haiku-20240307',
       max_tokens: 300,
-      temperature: 0,
-      messages: [{ role: 'user', content: prompt }]
+      messages: [{ role: 'user', content: prompt }],
     });
     
     resultStr = msg.content[0].text;

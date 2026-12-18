@@ -7,28 +7,37 @@
   "main": "index.js",
   "workspaces": [
     "backend",
-    "frontend",
-    "workday-auto-apply"
+    "frontend"
   ],
   "scripts": {
     "start": "node index.js",
-    "postinstall": "true",
+    "postinstall": "node --version > nul 2>&1 || true",
     "setup": "node backend/cli.mjs setup",
     "scan": "node backend/cli.mjs scan",
     "fill": "node backend/cli.mjs fill",
     "apply": "node backend/cli.mjs apply",
     "batch": "node backend/cli.mjs batch",
     "queue": "node backend/cli.mjs queue",
+    "submit": "node backend/scripts/queue_daemon.mjs submit",
     "status": "node backend/cli.mjs status",
-    "test": "node --test backend/tests/clientQaRecord.test.mjs backend/tests/jobFormCache.test.mjs backend/tests/csvJobParser.test.mjs",
+    "test": "node --test --test-concurrency=1 backend/tests/clientQaRecord.test.mjs backend/tests/jobFormCache.test.mjs backend/tests/csvJobParser.test.mjs backend/tests/submissionAttempts.test.mjs backend/tests/alreadyAppliedHardening.test.mjs backend/tests/miniDomAgent.test.mjs",
+    "test:e2e-real": "node backend/scripts/e2e_real_apply_test.mjs",
     "backend:dev": "node backend/cli.mjs",
     "frontend:dev": "npm --prefix frontend start",
-    "dev": "node node_modules/vite/bin/vite.js frontend",
+    "build": "npm --prefix frontend run build",
+    "dev": "node index.js",
+    "dev:submitter": "node backend/scripts/queue_daemon.mjs submitter",
+    "dev:scanner": "node backend/scripts/queue_daemon.mjs scanner",
+    "dev:frontend": "npm --prefix frontend start",
     "lint": "eslint . --ext .js,.mjs",
     "typecheck": "node --check backend/cli.mjs"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.116.0",
     "dotenv": "^17.4.2",
+    "otplib": "^13.5.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
     "vite": "^8.3.0"

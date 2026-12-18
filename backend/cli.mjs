@@ -34,7 +34,7 @@ import { readClientJobsCsvFile, parseClientJobsCsvContent } from './lib/csvJobPa
 import { runWorkerPool, runQueueWorkerPool } from './lib/workerPool.mjs';
 import { ingestCsvToBatchQueue, getBatchQueueStats } from './lib/supabaseClient.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm } from './lib/jobFormCache.mjs';
-import { chromium } from 'playwright';
+import { chromium } from './lib/stealthBrowser.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -293,11 +293,11 @@ education:
   graduation_year: ""
 
 experience:
-  current_title: "Full stack intern"
-  current_company: "Student Spot"
-  location: "Hybrid"
-  from_date: "11/2022"
-  to_date: "05/2026"
+  current_title: ""
+  current_company: ""
+  location: ""
+  from_date: ""
+  to_date: ""
   description: ""
   currently_working: false
 
@@ -494,7 +494,7 @@ async function cmdApply(url, { isBatch = false } = {}) {
     process.exit(1);
   }
 
-  const isHeadless = process.argv.includes('--headless') || process.env.HEADLESS === 'true' || process.env.HEADLESS === '1';
+  const isHeadless = !process.argv.includes('--headed') && !process.argv.includes('--headful');
   const browser = await chromium.launch({ headless: isHeadless });
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
@@ -504,12 +504,17 @@ async function cmdApply(url, { isBatch = false } = {}) {
 
   try {
     let cacheHit = false;
+    let cacheResult = null;
     try {
-      const cacheResult = await checkAndPreResolveJobForClient({ jobUrl: url, profile });
-      cacheHit = cacheResult.hit;
+      cacheResult = await checkAndPreResolveJobForClient({ jobUrl: url, profile });
+      cacheHit = Boolean(cacheResult?.hit);
     } catch {}
 
     console.log('\n── Step 1: Scan form ──');
+    if (profile && typeof profile === 'object') {
+      profile._isSubmitter = true;
+      profile._isSubmission = true;
+    }
     const scan = await scanForm(url, {
       browser,
       context,
@@ -528,13 +533,19 @@ async function cmdApply(url, { isBatch = false } = {}) {
       console.log(`💼 Role: ${roleTitle}`);
     }
 
+    if (scan?.alreadyApplied || scan?.reason === 'already_applied') {
+      console.log('\nℹ️ Candidate has ALREADY APPLIED to this job — stopping cleanly.');
+      await Promise.race([browser.close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+      return 'already-applied';
+    }
+
     if (scan.authFailed || (scan.field_count === 0 && !await isWorkdayWizardVisible(page))) {
       // Check if wizard is reachable via Continue Application or reload before failing
       const wizardNow = await isWorkdayWizardVisible(page).catch(() => false);
       if (!wizardNow) {
         console.log('\n❌ Workday authentication could not be completed (account requires email verification or credentials invalid).');
         console.log('   Stopping pipeline cleanly.\n');
-        try { await browser.close(); } catch {}
+        await Promise.race([browser.close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
         return 'auth-failed';
       }
     }
@@ -824,7 +835,7 @@ async function cmdBatchWorkers(file) {
     }
   } catch {}
 
-  const isHeadless = process.argv.includes('--headless') || process.env.HEADLESS === 'true' || process.env.HEADLESS === '1';
+  const isHeadless = !process.argv.includes('--headed') && !process.argv.includes('--headful');
 
   await runWorkerPool(tasks, {
     concurrency: workerCount,
@@ -837,7 +848,7 @@ async function cmdBatchWorkers(file) {
 
 // ─── 10-WORKER SUPABASE QUEUE RUNNER ─────────────────────────────────────────
 async function cmdRunQueue() {
-  const isHeadless = process.argv.includes('--headless') || process.env.HEADLESS === 'true' || process.env.HEADLESS === '1';
+  const isHeadless = !process.argv.includes('--headed') && !process.argv.includes('--headful');
 
   await runQueueWorkerPool({
     concurrency: workerCount,
@@ -869,7 +880,7 @@ Usage:
     process.exit(1);
   }
 
-  const isHeadless = !demoHeaded && (process.argv.includes('--headless') || process.env.HEADLESS === 'true');
+  const isHeadless = !demoHeaded && !process.argv.includes('--headed') && !process.argv.includes('--headful');
   const { runDemoBatch } = await import('./lib/demoRunner.mjs');
 
   await runDemoBatch({
@@ -888,7 +899,7 @@ async function cmdQueueRun() {
   if (!url) {
     const { fetchPendingTasksForActiveCAs } = await import('./lib/supabaseClient.mjs');
     const tasks = await fetchPendingTasksForActiveCAs();
-    const firstTask = tasks.find((t) => t.applywizz_id === 'AWL-1568') || tasks[0];
+    const firstTask = tasks?.[0];
     url = firstTask?.job_url;
   }
 
@@ -900,7 +911,7 @@ Usage:
     process.exit(1);
   }
 
-  const isHeadless = !demoHeaded && (process.argv.includes('--headless') || process.env.HEADLESS === 'true');
+  const isHeadless = !demoHeaded && !process.argv.includes('--headed') && !process.argv.includes('--headful');
   const { runQueueBatchForUrl } = await import('./lib/queueBatchRunner.mjs');
 
   await runQueueBatchForUrl({
@@ -915,7 +926,9 @@ Usage:
 // ─── CLUSTER BATCH RUNNER (3 PARALLEL WORKERS ON TOP 3 LINKS) ───────────────
 async function cmdClusterRun() {
   // User explicitly wants HEADED only: defaults to false (HEADED browser), visible windows
-  const isHeadless = process.argv.includes('--headless') && !process.argv.includes('--headed');
+  const isHeadless = !process.argv.includes('--headed') && !process.argv.includes('--headful');
+  const targetUrlIdx = process.argv.findIndex((a) => a === '--url' || a === '--job-url');
+  const targetUrl = targetUrlIdx !== -1 ? process.argv[targetUrlIdx + 1] : null;
   const { runClusterBatchRunner } = await import('./lib/clusterBatchRunner.mjs');
 
   await runClusterBatchRunner({
@@ -924,6 +937,7 @@ async function cmdClusterRun() {
     headless: isHeadless,
     confirmSubmit,
     limitPerLink,
+    targetUrl,
     defaultPassword: workdayPassword || process.env.WORKDAY_PASSWORD || '',
   });
 }
@@ -1190,7 +1204,9 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(`\n❌ ${err.message}`);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch(err => {
+    console.error(`\n❌ ${err.message}`);
+    process.exit(1);
+  });

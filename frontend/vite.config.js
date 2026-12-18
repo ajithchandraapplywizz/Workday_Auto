@@ -17,11 +17,12 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port,
+    strictPort: false,
     host: '0.0.0.0',
     allowedHosts: true,
     proxy: {
       '/api/zoho-health': {
-        target: 'https://zoho-mail-reader.onrender.com',
+        target: 'https://mailreader.applywizz.ai',
         changeOrigin: true,
         rewrite: () => '/health',
       },
@@ -34,11 +35,12 @@ export default defineConfig({
   },
   preview: {
     port,
+    strictPort: false,
     host: '0.0.0.0',
     allowedHosts: true,
     proxy: {
       '/api/zoho-health': {
-        target: 'https://zoho-mail-reader.onrender.com',
+        target: 'https://mailreader.applywizz.ai',
         changeOrigin: true,
         rewrite: () => '/health',
       },

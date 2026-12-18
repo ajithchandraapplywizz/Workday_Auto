@@ -22,6 +22,20 @@ import {
 } from './supabaseClient.mjs';
 import { resolveClientAnswer } from './clientAnswer.mjs';
 import { normalizeLabel } from './qaStore.mjs';
+import { normalizeWorkdayStepName, getStepOrder } from './stateDetector.mjs';
+import { isSkippableUnimportantLabel } from './scanFieldFilter.mjs';
+
+function isNoiseFieldLabel(rawLabel = '') {
+  const s = String(rawLabel || '').trim();
+  if (!s) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return true;
+  if (/^current value is\b/i.test(s)) return true;
+  if (/press delete to clear value/i.test(s)) return true;
+  if (/^(multiselect input container|prompt selection label|items selected|settings selector button|language selector button)$/i.test(s)) return true;
+  if (/^(indicates a required field|application questions\s*\d+\s*of\s*\d*)$/i.test(s)) return true;
+  if (/dateSection(Month|Year|Day)/i.test(s)) return true;
+  return false;
+}
 
 /**
  * Checks if a job URL already has a cached form schema in Supabase.
@@ -32,9 +46,14 @@ import { normalizeLabel } from './qaStore.mjs';
  * @param {object} params.profile
  * @returns {Promise<{ hit: boolean, schema?: object, preResolvedCount: number }>}
  */
-export async function checkAndPreResolveJobForClient({ jobUrl, profile = {} }) {
+export async function checkAndPreResolveJobForClient({ jobUrl, profile = {}, runStartedAt = null }) {
   if (!jobUrl) return { hit: false, preResolvedCount: 0 };
-  const schema = await loadJobFormSchema(jobUrl);
+  if (!runStartedAt) {
+    const { getBotControl } = await import('./supabaseClient.mjs');
+    const bc = await getBotControl().catch(() => null);
+    runStartedAt = bc?.scan_run_started_at || null;
+  }
+  const schema = await loadJobFormSchema(jobUrl, { runStartedAt });
   if (!schema || !Array.isArray(schema.fields_schema) || !schema.fields_schema.length) {
     return { hit: false, preResolvedCount: 0 };
   }
@@ -188,8 +207,8 @@ export async function recordDiscoveredJobForm({
         isFullyAnswered: detailed.isFullyAnswered,
         unansweredCount: detailed.unansweredCount,
         status: detailed.isFullyAnswered ? 'ready_for_review' : 'needs_answers',
-      }).catch(() => {});
-    } catch {}
+      }).catch(() => { });
+    } catch { }
   }
 
   return success;
@@ -198,10 +217,12 @@ export async function recordDiscoveredJobForm({
 /**
  * Pre-resolve all required answers for a candidate with full metadata & source tagging.
  */
-export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile = {} }) {
+export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile = {}, options = {} }) {
   if (!schema?.fields_schema?.length) {
     return { answersMap: {}, structuredAnswers: [], unansweredQuestions: [], isFullyAnswered: false, unansweredCount: 0, status: 'needs_answers' };
   }
+  const blockUniversalYaml = Boolean(options?.blockUniversalYaml);
+  const stage = options?.stage || 'stage1';
   const answersMap = {};
   const structuredAnswers = [];
   const unansweredQuestions = [];
@@ -210,6 +231,7 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
 
   for (const field of schema.fields_schema) {
     const rawLabel = field.label || field.question_label || '';
+    if (isNoiseFieldLabel(rawLabel)) continue;
     const norm = field.normalized_label || normalizeLabel(rawLabel);
     if (!norm) continue;
 
@@ -228,6 +250,8 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
         tenant: schema.tenant,
         company: schema.company,
         forceLlm: true,
+        blockUniversalYaml,
+        stage,
       });
 
       if (resolved?.answer != null) {
@@ -245,9 +269,17 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
           sourceTag = 'Tier 3: CRM API';
           tier = 3;
           rawSource = 'api';
-        } else if (rawSource.includes('llm') || rawSource.includes('ai') || rawSource.includes('openrouter')) {
-          sourceTag = 'Tier 4: AI / LLM';
+        } else if (rawSource.includes('qa_bank') || rawSource.includes('qa bank')) {
+          sourceTag = 'Tier 4: QA Bank';
           tier = 4;
+          rawSource = 'qa_bank';
+        } else if (rawSource.includes('fuzzy') || rawSource.includes('semantic')) {
+          sourceTag = 'Tier 5: Semantic / Fuzzy Match';
+          tier = 5;
+          rawSource = 'fuzzy';
+        } else if (rawSource.includes('llm') || rawSource.includes('ai') || rawSource.includes('openrouter') || rawSource.includes('claude')) {
+          sourceTag = 'Tier 6: Claude Haiku LLM';
+          tier = 6;
           rawSource = 'llm';
           if (awlId && ansVal) {
             recordNovelQABankAnswer({
@@ -257,7 +289,7 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
               answer: ansVal,
               fieldType: field.field_type || 'text',
               source: 'llm',
-            }).catch(() => {});
+            }).catch(() => { });
           }
         } else {
           sourceTag = 'Tier 3: CRM API';
@@ -266,25 +298,117 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
         }
       }
 
-      // Robust Tier 4 resolution fallback: Ensure NO question is left unanswered
+      // Deterministic policy fallback ONLY for known universal/compliance/EEO/profile patterns.
+      // Never blindly pick options[0] or Yes for genuinely out-of-profile questions.
       if (!ansVal) {
         const rawOpts = Array.isArray(field.options) ? field.options : [];
         if (rawOpts.length > 0) {
           const yesOpt = rawOpts.find((o) => /^yes\b/i.test(String(o).trim()));
           const noOpt = rawOpts.find((o) => /^no\b/i.test(String(o).trim()));
-          if (/felon|convict|crime|terminat|fired|sue|litigat|conflict|non-?compet|non-?solicit/i.test(rawLabel) && noOpt) {
+          if (/family|romantic|relative|partner|felon|convict|crime|terminat|fired|sue|litigat|conflict|non-?compet|non-?solicit|debar|sanction/i.test(rawLabel) && noOpt) {
             ansVal = String(noOpt);
-          } else if (yesOpt) {
+          } else if (/terms|condition|certif|acknowledge|agree|consent|foregoing|privacy|policy|declaration|18\s*(?:or\s*older|years\s*of\s*age)|background\s*check|drug\s*(?:screen|test)/i.test(rawLabel) && !/first\s*name|last\s*name|full\s*name|signature\s*name|license|pilot|faa|cpa|npi/i.test(rawLabel) && yesOpt) {
             ansVal = String(yesOpt);
-          } else {
-            ansVal = String(rawOpts[0]);
+          } else if (/(?:how|where)\s*(?:did|do)\s*you\s*hear|hear\s*about\s*(?:us|this)|referral\s*source|^source$/i.test(rawLabel)) {
+            const pref = profile?.personal?.source || 'LinkedIn';
+            ansVal = String(rawOpts.find((o) => new RegExp(pref, 'i').test(String(o))) || rawOpts.find((o) => /linkedin|job\s*board|career/i.test(String(o))) || rawOpts[0]);
+          } else if (/disabilit/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /no,?\s*i\s*(?:do\s*not|don't)|^no\b/i.test(String(o).trim())) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/race|ethnicity|ethnic/i.test(rawLabel) && !/hispanic|latino/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /asian/i.test(String(o))) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/veteran/i.test(rawLabel)) {
+            ansVal = String(rawOpts.find((o) => /not\s*a(?:\s*protected)?\s*veteran|not\s*identify|^no\b/i.test(String(o).trim())) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
+          } else if (/gender|sex\b/i.test(rawLabel)) {
+            const g = profile?.eeo?.gender || profile?.gender || '';
+            ansVal = String((g && rawOpts.find((o) => new RegExp(`^${g}`, 'i').test(String(o).trim()))) || rawOpts.find((o) => /decline|not\s*wish|prefer\s*not/i.test(String(o))) || rawOpts[0]);
           }
-          sourceTag = 'Tier 4: AI / LLM';
-          tier = 4;
-          rawSource = 'llm';
+          if (ansVal) {
+            sourceTag = 'Tier 5: Policy Fallback';
+            tier = 5;
+            rawSource = 'policy_fallback';
+          }
+        } else {
+          // Freeform text / textarea fields
+          const lowerLabel = String(rawLabel).toLowerCase();
+          const spellMatch = rawLabel.match(/spell\s+[‘'"]?([a-zA-Z0-9_-]+)[’'"]?/i) || rawLabel.match(/type\s+(?:the\s+word\s+)?[‘'"]?([a-zA-Z0-9_-]+)[’'"]?/i);
+          if (spellMatch) {
+            ansVal = spellMatch[1];
+          } else if (/job\s*title|current\s*title|position/i.test(lowerLabel)) {
+            ansVal = profile?.experience?.current_title || profile?.experience?.role || profile?.personal?.job_title || profile?.job_title || profile?._roleTitle || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_experience'; }
+          } else if (/current\s*company|latest\s*company|^company(\s*name)?$/i.test(lowerLabel)) {
+            ansVal = profile?.experience?.current_company || profile?.experience?.company || profile?._company || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_experience'; }
+          } else if (/school|university|college|institution/i.test(lowerLabel)) {
+            ansVal = profile?.education?.university || profile?.education?.school || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_education'; }
+          } else if (/^degree$/i.test(lowerLabel)) {
+            ansVal = profile?.education?.degree || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_education'; }
+          } else if (/major|field\s*of\s*study/i.test(lowerLabel)) {
+            ansVal = profile?.education?.major || profile?.education?.field_of_study || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_education'; }
+          } else if (/first\s*name/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.first_name || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/last\s*name/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.last_name || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/phone|mobile/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.phone || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/email/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.email || profile?.company_email || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/regionsubdivision|state|province/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.state || profile?.personal?.region || profile?.state || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/if\s*yes|previous\s*company/i.test(lowerLabel)) {
+            ansVal = 'N/A';
+          } else if (/postal|zip/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.postal_code || profile?.personal?.zip || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/city/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.city || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/address/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.address_line_1 || profile?.personal?.address_line1 || profile?.personal?.address || null;
+            if (ansVal) { sourceTag = 'Tier 1: Profile Facts'; tier = 1; rawSource = 'profile_personal'; }
+          } else if (/salary|compensation/i.test(lowerLabel)) {
+            ansVal = profile?.salary_expectation || profile?.personal?.salary || '90000';
+            if (ansVal) { sourceTag = 'Tier 3: CRM Profile'; tier = 3; rawSource = 'profile_salary'; }
+          } else if (/(?:how|where)\s*(?:did|do)\s*you\s*hear|hear\s*about\s*(?:us|this)|referral\s*source|^source$/i.test(lowerLabel)) {
+            ansVal = profile?.personal?.source || profile?.qa_answers?.['how did you hear about us'] || 'LinkedIn';
+            sourceTag = 'Tier 1: Universal Source'; tier = 1; rawSource = 'universal_source';
+          } else if (/terms|condition|\bcertify\b|acknowledge|agree|consent|foregoing|privacy|policy|declaration/i.test(lowerLabel) && !/first\s*name|last\s*name|full\s*name|signature\s*name|license|certificate|number|pilot|faa|cpa|npi/i.test(lowerLabel)) {
+            ansVal = 'Yes';
+            sourceTag = 'Tier 1: Universal Terms'; tier = 1; rawSource = 'universal_terms';
+          } else if (/disabilit/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.disability_status || profile?.eeo?.disability || profile?.disability_status || profile?.disability || 'No, I do not have a disability';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/race|ethnicity|ethnic/i.test(lowerLabel) && !/hispanic|latino/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.race || profile?.race || 'Asian';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/hispanic|latino/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.hispanic_latino || 'No';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/veteran/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.veteran || profile?.veteran || 'I am not a protected veteran';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else if (/gender|sex\b/i.test(lowerLabel)) {
+            ansVal = profile?.eeo?.gender || profile?.gender || 'Decline to self-identify';
+            sourceTag = 'Tier 1: Profile EEO'; tier = 1; rawSource = 'profile_eeo';
+          } else {
+            ansVal = null;
+          }
+          if (ansVal && !sourceTag.includes('Tier')) {
+            sourceTag = 'Tier 5: Policy Fallback';
+            tier = 5;
+            rawSource = 'policy_fallback';
+          }
         }
       }
-    } catch {}
+    } catch { }
 
     const isRequired = Boolean(field.is_required || field.required);
     const isAnswered = Boolean(ansVal && ansVal.trim().length > 0);
@@ -304,6 +428,8 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
       answersMap[norm] = ansVal;
     }
 
+    const authenticStep = normalizeWorkdayStepName(field.step, rawLabel);
+
     structuredAnswers.push({
       question: rawLabel,
       question_normalized: norm,
@@ -313,18 +439,35 @@ export async function preResolveClientAnswersDetailed({ jobUrl, schema, profile 
       raw_source: rawSource,
       field_type: field.field_type || 'text',
       options: field.options || [],
-      step: field.step || 'Application',
+      step: authenticStep,
       is_required: isRequired,
       is_answered: isAnswered,
     });
   }
+
+  // Deduplicate and sort structuredAnswers strictly in Workday wizard sequence
+  const dedupedMap = new Map();
+  for (const item of structuredAnswers) {
+    const key = item.question_normalized || normalizeLabel(item.question);
+    if (!dedupedMap.has(key)) {
+      dedupedMap.set(key, item);
+    } else {
+      const existing = dedupedMap.get(key);
+      if (!existing.is_answered && item.is_answered) {
+        dedupedMap.set(key, item);
+      }
+    }
+  }
+  const sequentialStructuredAnswers = Array.from(dedupedMap.values()).sort(
+    (a, b) => getStepOrder(a.step) - getStepOrder(b.step)
+  );
 
   const isFullyAnswered = unansweredCount === 0;
   const status = isFullyAnswered ? 'ready_for_review' : 'needs_answers';
 
   return {
     answersMap,
-    structuredAnswers,
+    structuredAnswers: sequentialStructuredAnswers,
     unansweredQuestions,
     isFullyAnswered,
     unansweredCount,
@@ -355,8 +498,8 @@ export async function bulkPreResolveForJobUrl({ jobUrl, schema, loadProfileFn, a
     try {
       pendingTasks = await getPendingQueueTasksForUrl(jobUrl, allowedCandidateIds);
     } catch (err) {
-    console.log(`  ⚠️  bulkPreResolveForJobUrl: Could not fetch pending tasks — ${err.message}`);
-    return;
+      console.log(`  ⚠️  bulkPreResolveForJobUrl: Could not fetch pending tasks — ${err.message}`);
+      return;
     }
   }
 
@@ -385,7 +528,7 @@ export async function bulkPreResolveForJobUrl({ jobUrl, schema, loadProfileFn, a
         isFullyAnswered: detailed.isFullyAnswered,
         unansweredCount: detailed.unansweredCount,
         status: detailed.isFullyAnswered ? 'ready_for_review' : 'needs_answers',
-      }).catch(() => {});
+      }).catch(() => { });
 
       // Keep batch_job_queue synchronized
       await updateQueueTaskStatus(row.id, {

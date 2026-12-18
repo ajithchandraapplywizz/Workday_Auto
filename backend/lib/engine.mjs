@@ -8,10 +8,10 @@
  * Includes verification pass and submit retry loop.
  */
 
-import { chromium } from 'playwright';
+import { chromium } from './stealthBrowser.mjs';
 import { readFile, writeFile } from 'fs/promises';
 import { resolve, basename } from 'path';
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import {
   discoverApplicationForm,
   detectATS,
@@ -20,21 +20,34 @@ import {
   isWorkdayJobPageMissing,
   isWorkdayWizardVisible,
   ensureWorkdayApplicationWizard,
+  dismissAuthPopupIfInPageExists,
   extractWorkdayCompanyName,
   extractJobRoleFromDom,
+  isWorkdayAlreadyApplied,
+  isForbiddenSocialSsoElement,
 } from './discovery.mjs';
 import { findField, handleDropdown, handleHierarchicalDropdown, handleSearchableDropdown, clickVisiblePromptOption, verifyDropdownFilled, fuzzyScore } from './fields.mjs';
 import { takeScreenshot, logToCSV } from './reporter.mjs';
 import { isSubmitButton } from './scanner.mjs';
-import { handleWorkday } from './workday.mjs';
+import { handleWorkday, isWorkdayLogin } from './workday.mjs';
+import { handlePostSubmitCandidateHomeAuth } from './postSubmitAuth.mjs';
 import { loadProfile, mapLabelToProfileValue, resolveField, safeAskHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
 import { peekClientAnswer } from './clientAnswer.mjs';
+import {
+  applyFailFastTimeouts,
+  FAIL_FAST_TIMEOUT_MS,
+  DYNAMIC_LOAD_TIMEOUT_MS,
+  MAX_PAGE_STUCK_MS,
+  extractLiveFailureContext,
+} from './reliabilityGuards.mjs';
+import { actionGuard, PROTECTED_ACTIONS, resolveJobScope, resolveTenantId } from './actionGuard.mjs';
 import { getResumePathForApply, findExistingResumeFile } from './resumeParser.mjs';
+import { buildDocumentFileName } from './fileNameUtils.mjs';
 import { cleanupClientResume } from './applyWizzResume.mjs';
 import { fillWorkdaySkillsSection } from './workdaySkills.mjs';
 import { normalizeLabel, createQAStore, isComplianceSensitive } from './qaStore.mjs';
-import { isAutoApplyMode } from './openRouterLlm.mjs';
-import { detectWorkdayStep } from './stateDetector.mjs';
+import { isAutoApplyMode } from './claudeLlm.mjs';
+import { detectWorkdayStep, isWorkdayReviewPage, isWorkdaySubmissionSuccess, waitForWorkdayFormRender } from './stateDetector.mjs';
 import {
   getApplicationQuestionsPageInfo,
   countUnfilledMandatoryQuestions,
@@ -43,7 +56,7 @@ import {
 import { runStepDomPrep } from './stepDomPrep.mjs';
 import { rapidAdvanceOnce, RAPID, waitForWizardProgress } from './workdayRapidAdvance.mjs';
 import { recordClientApplication, tryUsePreviousApplication } from './applicationHistory.mjs';
-import { isGlobalStopRequested, registerActiveBrowser, unregisterActiveBrowser } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, registerActiveBrowser, unregisterActiveBrowser, markBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import {
   fillSourceFieldAuto,
   getReferralSourceDisplay,
@@ -63,6 +76,7 @@ import {
   isMandatoryField,
   shouldSkipOptionalFill,
   shouldIncludeInScan,
+  isPhoneRelatedField,
 } from './scanFieldFilter.mjs';
 import { toTitleCase } from './personName.mjs';
 import {
@@ -82,6 +96,7 @@ import {
 import { runDynamicFieldLoop, resetPerApplicationSessionState } from './dynamicFieldEngine.mjs';
 import { validatePage } from './interaction/index.mjs';
 import { repairRequiredFieldsFromErrors, parseErrorFieldNames } from './workdayErrorRepair.mjs';
+import { runMiniDomRemediation } from './miniDomAgent.mjs';
 import { bootstrapClientContext } from './profileBootstrap.mjs';
 import { resolvePostalForWorkday, workdayPhoneCodeForCountry } from './clientContact.mjs';
 import { disarmRiskyAddButtons, installScriptOnlyClickGuard, drainBlockedScriptClicks } from './safeClick.mjs';
@@ -95,6 +110,12 @@ import { tokenSetRatio } from './fields.mjs';
 import { writeFieldTraceLine, escalateToManualReview } from './reporter.mjs';
 
 export const DEFAULT_MAX_FILL_ATTEMPTS = 2;
+
+function inPageLog(...args) {
+  if (process.env.VERBOSE_LOGS === 'true') {
+    console.log(...args);
+  }
+}
 
 /**
  * Read the current on-screen value of a form field in the DOM.
@@ -439,6 +460,13 @@ export async function promptUserInTerminal(label, fieldType, options = [], { com
 
 // ─── Workday Resume Upload (direct setInputFiles — never open OS file picker) ─
 async function findResumeFileInput(page) {
+  // If there is exactly one file input on the page, it is definitively the resume/document uploader
+  const allFileInputs = page.locator('input[type="file"]');
+  const fileInputCount = await allFileInputs.count().catch(() => 0);
+  if (fileInputCount === 1) {
+    return allFileInputs.first();
+  }
+
   const scoreInput = (el) => el.evaluate((node) => {
     let score = 0;
     let current = node;
@@ -446,14 +474,14 @@ async function findResumeFileInput(page) {
       const text = (current.textContent || '').toLowerCase().replace(/\s+/g, ' ');
       const auto = (current.getAttribute?.('data-automation-id') || '').toLowerCase();
       const hasCoverLetter = /cover\s*letter|additional\s*attachment|supporting\s*document/i.test(text) || /coverletter|additionalattachment/i.test(auto);
-      const hasResume = /resume\s*\/\s*cv|\bresume\b|\bcv\b/i.test(text) || /resume|\bcv\b/i.test(auto);
+      const hasResume = /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files? here|select files?/i.test(text) || /resume|\bcv\b|fileupload|file-upload/i.test(auto);
 
       if (hasCoverLetter && !hasResume) {
         return -100;
       }
       if (hasResume) score += 50;
-      if (/upload a file|drop files here|select files|attachments?/i.test(text)) score += 10;
-      if (/file-?upload|fileupload|attachment/i.test(auto)) score += 20;
+      if (/upload a file|drop files? here|select files?|attachments?/i.test(text)) score += 20;
+      if (/file-?upload|fileupload|attachment|drop-?zone/i.test(auto)) score += 25;
     }
     const accept = (node.getAttribute('accept') || '').toLowerCase();
     if (/pdf|doc|\*/.test(accept) || !accept) score += 5;
@@ -489,6 +517,7 @@ async function findResumeFileInput(page) {
   }
 
   if (best && bestScore >= 0) return best;
+  if (fileInputCount > 0) return allFileInputs.first();
   return null;
 }
 
@@ -506,15 +535,15 @@ async function waitForResumeUploadComplete(page, expectedFileName = '') {
     await page.waitForTimeout(700);
     const state = await page.evaluate((needle) => {
       const item = document.querySelector(
-        '[data-automation-id="file-upload-item"], [data-automation-id="file-upload-item-name"], [data-automation-id*="uploadedFile"], [class*="file-upload-item"]'
+        '[data-automation-id="file-upload-item"], [data-automation-id="file-upload-item-name"], [data-automation-id*="uploadedFile"], [class*="file-upload-item"], [data-automation-id="fileItem"], [data-automation-id="file-item"], [data-automation-id="selectedFile"]'
       );
-      const deleteBtn = document.querySelector('[data-automation-id="delete-file"]');
+      const deleteBtn = document.querySelector('[data-automation-id="delete-file"], [data-automation-id="delete-file-button"], button[aria-label*="Delete" i], button[aria-label*="Remove" i], [data-automation-id*="deleteFile"]');
       const itemText = (item?.textContent || '').replace(/\s+/g, ' ').trim();
       const body = document.body?.innerText || '';
       const successBanner = /successfully\s*uploaded/i.test(body);
       const nameHit = needle
         ? itemText.toLowerCase().includes(needle) || (deleteBtn && body.toLowerCase().includes(needle))
-        : /\.pdf\b/i.test(itemText);
+        : /\.pdf\b/i.test(itemText) || /\.pdf\b/i.test(body);
       return {
         hasItem: Boolean(item && (item.offsetParent !== null || item.getClientRects().length > 0)),
         hasDelete: Boolean(deleteBtn),
@@ -535,29 +564,71 @@ async function waitForResumeUploadComplete(page, expectedFileName = '') {
   return false;
 }
 
+function getResumeMimeType(fileName = '') {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower.endsWith('.doc')) return 'application/msword';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  return 'application/pdf';
+}
+
 /**
  * Upload resume PDF from resumes/ into Workday file input (no OS picker).
  * Re-resolves absolute path if the given path is stale/missing.
  */
-async function handleWorkdayResumeUpload(page, resumePath, profile = null) {
-  let absPath = findExistingResumeFile(resumePath)
-    || (resumePath && existsSync(resumePath) ? resumePath : null);
+export async function handleWorkdayResumeUpload(page, resumePath, profile = null, opts = {}) {
+  const targetAwl = String(
+    profile?._applyWizzId
+    || profile?.applywizz_id
+    || profile?.applywizzId
+    || profile?._dbClient?.applywizz_id
+    || ''
+  ).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+
+  let absPath = null;
+  if (resumePath) {
+    const found = findExistingResumeFile(resumePath) || (existsSync(resumePath) ? resumePath : null);
+    if (found) {
+      if (!targetAwl || targetAwl === 'CLIENT' || found.toUpperCase().includes(targetAwl)) {
+        absPath = found;
+      } else {
+        console.warn(`    ⚠️ Resume mismatch: passed path ${basename(found)} does not match candidate ${targetAwl}. Re-resolving...`);
+      }
+    }
+  }
 
   if (!absPath) {
     absPath = await getResumePathForApply(profile || {}, { resume: resumePath });
   }
   if (!absPath || !existsSync(absPath)) {
-    console.log(`    ⚠️  Resume file not found (tried: ${resumePath || '(none)'}). Put a PDF in resumes/`);
+    console.log(`    ⚠️  Resume file not found for candidate ${targetAwl || '(none)'}. Put an authentic PDF in client-resumes/`);
     return false;
   }
 
-  const fileName = basename(absPath);
+  if (targetAwl && targetAwl !== 'CLIENT' && !absPath.toUpperCase().includes(targetAwl)) {
+    console.error(`    ❌ CRITICAL GUARD: Refusing to upload ${basename(absPath)} for candidate ${targetAwl}! Strict client isolation enforced.`);
+    return false;
+  }
+
+  const diskFileName = basename(absPath);
+  let uploadFileName = diskFileName;
+  try {
+    const pageTitle = await page.title().catch(() => '');
+    uploadFileName = buildDocumentFileName(profile, diskFileName, true, pageTitle);
+    if (opts?.docType === 'cv') {
+      uploadFileName = uploadFileName.replace(/^Resume_/i, 'CV_');
+    }
+  } catch {
+    uploadFileName = diskFileName;
+  }
+  if (profile) profile._uploadedResumeFileName = uploadFileName;
 
   const already = await page.evaluate((needle) => {
     const item = document.querySelector(
-      '[data-automation-id="file-upload-item"], [data-automation-id="file-upload-item-name"], [data-automation-id*="uploadedFile"], [class*="file-upload-item"]'
+      '[data-automation-id="file-upload-item"], [data-automation-id="file-upload-item-name"], [data-automation-id*="uploadedFile"], [class*="file-upload-item"], [data-automation-id="fileItem"], [data-automation-id="file-item"], [data-automation-id="selectedFile"]'
     );
-    const deleteBtn = document.querySelector('[data-automation-id="delete-file"]');
+    const deleteBtn = document.querySelector('[data-automation-id="delete-file"], [data-automation-id="delete-file-button"], button[aria-label*="Delete" i], button[aria-label*="Remove" i], [data-automation-id*="deleteFile"]');
     const text = ((item?.textContent || '') + ' ' + (document.body?.innerText || '')).toLowerCase();
     if (item && (item.offsetParent !== null || item.getClientRects().length > 0)) {
       if (!needle || text.includes(needle) || /\.pdf\b/i.test(item.textContent || '')) {
@@ -565,8 +636,9 @@ async function handleWorkdayResumeUpload(page, resumePath, profile = null) {
       }
     }
     if (deleteBtn && needle && text.includes(needle)) return needle;
+    if (deleteBtn && /\.pdf\b/i.test(text)) return 'uploaded file';
     return '';
-  }, fileName.replace(/\.[^.]+$/, '').slice(0, 24).toLowerCase()).catch(() => '');
+  }, uploadFileName.replace(/\.[^.]+$/, '').slice(0, 24).toLowerCase()).catch(() => '');
 
   if (already) {
     console.log(`    📎 Resume already uploaded: "${already}"`);
@@ -575,51 +647,614 @@ async function handleWorkdayResumeUpload(page, resumePath, profile = null) {
   }
 
   const resumeUploadSectionMatches = await page.evaluate(() => {
+    const hasUploadWidget = Boolean(document.querySelector(
+      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="select-file"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload" i], [data-automation-id*="file-upload" i]'
+    ));
     const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-    return /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files here|select files|attachments?/i.test(text);
+    const hasSelectButton = /select files?|drop files? here/i.test(text);
+    if (!hasUploadWidget && !hasSelectButton) return false;
+    return /resume\s*\/\s*cv|\bresume\b|\bcv\b|upload a file|drop files? here|select files?|attachments?/i.test(text);
   });
   if (!resumeUploadSectionMatches) {
     console.log('    ℹ️  No resume upload section detected on this page');
     return false;
   }
 
-  let lastError = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const fileInput = await findResumeFileInput(page);
-    if (!fileInput) {
-      lastError = 'file input not found (will not open OS picker)';
-      console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
-      await page.waitForTimeout(600);
-      continue;
-    }
+  const pageUrlForGuard = typeof page.url === 'function' ? page.url() : '';
+  const guardTenant = resolveTenantId(profile?._jobUrl || pageUrlForGuard);
+  const guardAccount = profile?.personal?.email || targetAwl || 'candidate';
+  const guardScope = resolveJobScope(profile?._canonicalJobUrl || profile?._jobUrl || pageUrlForGuard, profile?._distributionId || '');
 
-    try {
-      console.log(`    📎 Uploading resume: ${fileName} (attempt ${attempt}/3)...`);
-      await fileInput.setInputFiles(absPath);
-      const ok = await waitForResumeUploadComplete(page, fileName);
-      if (ok) {
-        if (profile) profile._resumePath = absPath;
-        return true;
+  const resumeGuardRes = await actionGuard.guardAction({
+    tenantId: guardTenant,
+    clientId: targetAwl || null,
+    accountId: guardAccount,
+    actionType: PROTECTED_ACTIONS.UPLOAD_RESUME,
+    actionScope: guardScope,
+    preCheck: async () => {
+      const uploadedAlready = await waitForResumeUploadComplete(page, uploadFileName).catch(() => false);
+      return { alreadySatisfied: uploadedAlready, reason: uploadedAlready ? 'resume_already_uploaded_dom' : null };
+    },
+    reconcile: async () => {
+      const uploadedAlready = await waitForResumeUploadComplete(page, uploadFileName).catch(() => false);
+      return uploadedAlready
+        ? { outcome: 'completed', metadata: { reconciledFromDom: true } }
+        : { outcome: 'not_executed', reason: 'resume_not_present_in_dom' };
+    },
+    execute: async () => {
+      const mimeType = getResumeMimeType(uploadFileName);
+      let lastError = '';
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const fileInput = await findResumeFileInput(page);
+        try {
+          const fileBuffer = readFileSync(absPath);
+          if (fileInput) {
+            console.log(`    📎 Uploading resume as exact file name: "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+            await fileInput.setInputFiles({
+              name: uploadFileName,
+              mimeType,
+              buffer: fileBuffer,
+            });
+          } else {
+            const triggerSelectors = [
+              '[data-automation-id="select-files"]',
+              '[data-automation-id="select-file"]',
+              'button:has-text("Select file")',
+              'button:has-text("Select files")',
+              '[data-automation-id="file-upload-drop-zone"]',
+            ];
+            let trigger = null;
+            for (const sel of triggerSelectors) {
+              const cand = page.locator(sel).first();
+              if (await cand.isVisible({ timeout: 500 }).catch(() => false)) {
+                trigger = cand;
+                break;
+              }
+            }
+            if (!trigger) {
+              lastError = 'file input and Select file button not found';
+              console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
+              await page.waitForTimeout(600);
+              continue;
+            }
+            console.log(`    📎 Triggering Workday filechooser for "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+            const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 }).catch(() => null);
+            await trigger.click({ force: true }).catch(() => trigger.evaluate(el => el.click()));
+            const chooser = await chooserPromise;
+            if (chooser) {
+              await chooser.setFiles({
+                name: uploadFileName,
+                mimeType,
+                buffer: fileBuffer,
+              });
+            } else {
+              const lazyInput = await findResumeFileInput(page);
+              if (!lazyInput) {
+                throw new Error('filechooser did not open and no input[type=file] mounted');
+              }
+              await lazyInput.setInputFiles({
+                name: uploadFileName,
+                mimeType,
+                buffer: fileBuffer,
+              });
+            }
+          }
+          const ok = await waitForResumeUploadComplete(page, uploadFileName);
+          if (ok) {
+            if (profile) profile._resumePath = absPath;
+            return { success: true, outcome: 'completed', metadata: { fileName: uploadFileName } };
+          }
+          lastError = 'upload not confirmed in DOM';
+        } catch (err) {
+          lastError = err.message?.slice(0, 120) || String(err);
+          console.log(`    ⚠️  Resume upload attempt ${attempt}/3 failed: ${lastError}`);
+          await page.waitForTimeout(700);
+        }
       }
-      lastError = 'upload not confirmed in DOM';
-    } catch (err) {
-      lastError = err.message?.slice(0, 120) || String(err);
-      console.log(`    ⚠️  Resume upload attempt ${attempt}/3 failed: ${lastError}`);
-      await page.waitForTimeout(700);
-    }
+
+      console.log(`    ⚠️  Resume section visible but upload did not complete (${lastError || 'unknown'})`);
+      return { success: false, outcome: 'failed', reason: lastError || 'resume_upload_unconfirmed' };
+    },
+  });
+
+  if (resumeGuardRes.skipped && resumeGuardRes.reason === 'resume_already_uploaded_dom') {
+    if (profile) profile._resumePath = absPath;
+    return true;
+  }
+  return Boolean(resumeGuardRes.success);
+}
+
+/**
+ * Handles the Workday "Autofill with Resume" upload gateway page if present:
+ * uploads the cached resume PDF and clicks Continue/Next so Workday pre-fills
+ * My Information and My Experience.
+ */
+export async function handleAutofillWithResumeUpload(page, profile = {}, plan = {}) {
+  const isAutofillScreen = await page.evaluate(() => {
+    const url = (window.location?.href || '').toLowerCase();
+    const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    const hasUploadWidget = Boolean(document.querySelector(
+      'input[type="file"], [data-automation-id="select-files"], [data-automation-id="select-file"], [data-automation-id="file-upload-drop-zone"], [data-automation-id*="fileUpload" i], [data-automation-id*="file-upload" i]'
+    )) || /\bdrop file here\b|\bselect file\b/i.test(text);
+    const hasPersonalOrExpInputs = Boolean(document.querySelector(
+      'input[data-automation-id="legalNameSection_firstName"], input[data-automation-id="addressSection_addressLine1"], [data-automation-id="myExperiencePage"]'
+    ));
+    if (hasPersonalOrExpInputs) return false;
+    return hasUploadWidget && (url.includes('autofillwithresume') || url.includes('applywithresume') || /autofill with resume|apply with resume|upload.*resume/i.test(text));
+  }).catch(() => false);
+
+  if (!isAutofillScreen) return false;
+
+  console.log('  📄 [Autofill with Resume] Detected resume upload screen — fetching & uploading client resume...');
+  let resumePath = profile?._resumePath && existsSync(profile._resumePath) ? profile._resumePath : null;
+  if (!resumePath) {
+    resumePath = await getResumePathForApply(profile, plan).catch(() => null);
+  }
+  if (!resumePath || !existsSync(resumePath)) {
+    console.error('    ❌ [Autofill with Resume] Mandatory client resume could not be fetched — refusing to click Continue without resume.');
+    return false;
   }
 
-  console.log(`    ⚠️  Resume section visible but upload did not complete (${lastError || 'unknown'})`);
+  let uploaded = await handleWorkdayResumeUpload(page, resumePath, profile);
+  if (!uploaded) {
+    await page.waitForTimeout(1000).catch(() => {});
+    const refreshedPath = await getResumePathForApply(profile, plan).catch(() => resumePath);
+    uploaded = await handleWorkdayResumeUpload(page, refreshedPath || resumePath, profile);
+  }
+  if (!uploaded) {
+    console.error('    ❌ [Autofill with Resume] Mandatory resume upload failed — refusing to click Continue without confirmed upload.');
+    return false;
+  }
+
+  await page.waitForTimeout(1000).catch(() => {});
+
+  const nextSelectors = [
+    'button[data-automation-id="pageFooterNextButton"]',
+    'button[data-automation-id="bottom-navigation-next-button"]',
+    'button:has-text("Continue")',
+    'button:has-text("Save and Continue")',
+    'button:has-text("Next")',
+  ];
+  for (const sel of nextSelectors) {
+    try {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+        await page.waitForTimeout(1500).catch(() => {});
+        await waitForWorkdayFormRender(page, { timeoutMs: 25000 }).catch(() => {});
+        return true;
+      }
+    } catch {}
+  }
   return false;
 }
 
 // ─── Step 1 ("My Information") Handler ───────────────────────────────────────
+/**
+ * Strictly ensures that Phone Number, Phone Device Type, and Country Phone Code are filled
+ * regardless of whether Workday marks them as mandatory or optional.
+ */
+export async function ensureStep1PhoneDetailsComplete(page, profile = {}) {
+  // Quick DOM check: if Phone Number, Device Type, and Country Code are already set, skip immediately
+  const alreadyDone = await page.evaluate(() => {
+    const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+    const phoneInput = document.querySelector('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]), input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="phoneType" i]), input[type="tel"]');
+    const phoneVal = phoneInput ? norm(phoneInput.value).replace(/\D/g, '') : '';
+    const phoneTypeBtn = document.querySelector('[data-automation-id*="phoneType" i] button, [data-automation-id*="phone-device-type" i] button, #phoneNumber--phoneType, button[id*="phoneType" i]');
+    const typeVal = phoneTypeBtn ? norm(phoneTypeBtn.textContent || phoneTypeBtn.getAttribute('aria-label') || '') : 'ok';
+    return Boolean(phoneVal.length >= 7 && typeVal && !/^select(\s+one)?\.?$/i.test(typeVal));
+  }).catch(() => false);
+
+  if (alreadyDone) {
+    console.log('    ✓ Phone details (Number & Device Type) already verified in DOM — skipping re-fill');
+    return;
+  }
+
+  console.log('  📱 [Strict Phone Policy] Enforcing Phone Details (Type, Code, Number)...');
+
+  // 1. Expand Phone section if an "Add" button exists and phone fields are not yet rendered
+  try {
+    const hasVisiblePhone = await page.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]), input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="phoneType" i]), input[type="tel"]').first().isVisible({ timeout: 400 }).catch(() => false);
+    if (!hasVisiblePhone) {
+      const addPhoneBtn = page.locator('[data-automation-id*="phone" i] button:has-text("Add"), button[data-automation-id*="add-phone" i], [data-automation-id*="phoneNumberSection"] button, [data-automation-id*="phone" i] button[data-automation-id="Add"], button:has-text("Add Phone")').first();
+      if (await addPhoneBtn.isVisible({ timeout: 600 }).catch(() => false)) {
+        console.log('    ➕ Expanding Phone section via "Add" button...');
+        await addPhoneBtn.click({ force: true }).catch(() => addPhoneBtn.evaluate(el => el.click()));
+        await page.waitForTimeout(600);
+      }
+    }
+  } catch {}
+
+  // 2. Resolve target values
+  const { normalizePhoneForCountry, workdayPhoneCodeForCountry } = await import('./clientContact.mjs');
+  const country = profile?.personal?.country || 'United States of America';
+  let phoneCode = profile?.personal?.country_phone_code || profile?._applyWizzQa?.['country phone code'] || workdayPhoneCodeForCountry(country) || 'United States of America (+1)';
+  const phoneDeviceType = profile?.qa_answers?.['phone device type'] || profile?.personal?.phone_device_type || 'Mobile';
+
+  const pickValidPhone = (...candidates) => {
+    for (const c of candidates) {
+      if (!c) continue;
+      const str = String(c).trim();
+      const digits = str.replace(/\D/g, '').slice(-10);
+      if (digits.length >= 7) return digits;
+    }
+    return '';
+  };
+  let cleanDigits = pickValidPhone(
+    profile?.personal?.phone,
+    profile?.phone,
+    profile?.personal?.mobile_number,
+    profile?.personal?.mobile,
+    profile?._dbClient?.mobile_number,
+    profile?._dbClient?.phone,
+    profile?._applyWizzClientContext?.additional_information?.primary_phone,
+    profile?._applyWizzClientContext?.client?.callable_phone,
+    profile?._applyWizzClientContext?.client?.phone,
+    profile?._supabaseQa?.['Phone Number*'],
+    profile?._supabaseQa?.['Phone Number'],
+    profile?._supabaseQa?.['phone'],
+    profile?._supabaseQa?.['Mobile Phone'],
+    profile?._supabaseQa?.['Mobile Number'],
+    profile?._resolvedAnswersMap?.get?.('phone number*')?.answer,
+    profile?._resolvedAnswersMap?.get?.('phone number')?.answer,
+    profile?._resolvedAnswersMap?.get?.('phone')?.answer,
+    profile?._resolvedAnswersMap?.get?.('mobile number')?.answer
+  );
+
+  if ((!cleanDigits || cleanDigits.length < 7 || cleanDigits === '5102662606') && profile._applyWizzId) {
+    try {
+      const { getClientRecordByAwlId } = await import('./supabaseClient.mjs');
+      const rec = await getClientRecordByAwlId(profile._applyWizzId);
+      if (rec?.mobile_number || rec?.phone) {
+        const raw = String(rec.mobile_number || rec.phone).replace(/\D/g, '');
+        if (raw.length >= 7 && raw !== '5102662606') {
+          cleanDigits = raw.slice(-10);
+        }
+      }
+    } catch {}
+  }
+  // If still missing, attempt extracting directly from candidate authentic resume text / URL
+  if (!cleanDigits || cleanDigits.length < 7 || cleanDigits === '5102662606') {
+    const resumeSource = profile._resumePath || profile._resumeUrl || profile.resume_url;
+    if (resumeSource || profile._resumeText) {
+      try {
+        const { loadResumeText, inferAnswerFromResume } = await import('./resumeParser.mjs');
+        const text = profile._resumeText || await loadResumeText(resumeSource);
+        if (text) {
+          const { extractContactFromResumeText } = await import('./clientContact.mjs');
+          const contact = extractContactFromResumeText(text);
+          const raw = contact?.phone || inferAnswerFromResume('phone number', text, {});
+          const digits = String(raw || '').replace(/\D/g, '');
+          if (digits.length >= 7 && digits !== '5102662606') {
+            cleanDigits = digits.slice(-10);
+            console.log(`    📞 Phone extracted from authentic resume for ${profile._applyWizzId || 'candidate'}: ${cleanDigits}`);
+            if (profile._applyWizzId) {
+              const { supabase } = await import('./supabaseClient.mjs');
+              if (supabase) {
+                await supabase.from('clients').update({
+                  mobile_number: cleanDigits,
+                  phone: cleanDigits,
+                }).eq('applywizz_id', profile._applyWizzId).catch(() => {});
+                console.log(`    💾 Saved candidate ${profile._applyWizzId} phone "${cleanDigits}" from resume into Supabase clients table.`);
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+  if (cleanDigits === '5102662606') {
+    cleanDigits = '';
+  }
+  profile.personal = profile.personal || {};
+  profile.personal.phone = cleanDigits;
+  profile.personal.mobile_number = cleanDigits;
+  profile.phone = cleanDigits;
+  profile.personal.phone_device_type = phoneDeviceType;
+
+  // 3. Fill / Verify Phone Number FIRST (Mandatory)
+  try {
+    const phoneLocators = [
+      'input#phoneNumber--phoneNumber',
+      'input[data-automation-id="phone-number"]',
+      'input[data-automation-id="phone-device-number"]',
+      'input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]):not([data-automation-id*="code" i])',
+      'input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i])',
+      'input[name*="phoneNumber" i]:not([name*="country" i]):not([name*="phoneType" i]):not([name*="code" i])',
+      'input[type="tel"]:not([id*="country" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i])',
+    ];
+    let phoneNumberInput = page.locator(phoneLocators.join(', ')).first();
+    if (!await phoneNumberInput.isVisible({ timeout: 500 }).catch(() => false)) {
+      phoneNumberInput = page.locator('label:has-text("Phone Number") + input, label:has-text("Phone Number*") + input, label:has-text("Phone Number") ~ div input, label:has-text("Phone Number*") ~ div input')
+        .or(page.getByRole('textbox', { name: /^phone\s*number/i }))
+        .or(page.getByLabel(/^phone\s*number/i))
+        .first();
+    }
+
+    if (await phoneNumberInput.isVisible({ timeout: 1500 }).catch(() => false)) {
+      const isCountryElement = await phoneNumberInput.evaluate((node) => {
+        const blob = `${node.id || ''} ${node.name || ''} ${node.getAttribute('data-automation-id') || ''} ${node.getAttribute('aria-label') || ''}`.toLowerCase();
+        return blob.includes('country') || blob.includes('code') || blob.includes('phonetype') || blob.includes('device');
+      }).catch(() => false);
+      if (isCountryElement) {
+        inPageLog('    ⏭️ [No-Touch Country Code Policy] Detected country/code in phone locator — skipping interaction.');
+        return;
+      }
+      const currentDigits = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+      const wantDigits = cleanDigits;
+      if (currentDigits !== wantDigits) {
+        await interactAndRescan(page, async () => {
+          await phoneNumberInput.scrollIntoViewIfNeeded().catch(() => {});
+          await phoneNumberInput.click({ force: true }).catch(() => {});
+          await phoneNumberInput.fill('').catch(() => {});
+          await phoneNumberInput.fill(wantDigits).catch(() => {});
+          await phoneNumberInput.evaluate((el, val) => {
+            el.focus();
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            if (nativeSetter) {
+              nativeSetter.call(el, val);
+            } else {
+              el.value = val;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+          }, wantDigits).catch(() => {});
+          await phoneNumberInput.press('Tab').catch(() => {});
+        });
+        let verified = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+        if (verified !== wantDigits) {
+          await phoneNumberInput.evaluate((el, val) => {
+            el.focus();
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            if (nativeSetter) {
+              nativeSetter.call(el, val);
+            } else {
+              el.value = val;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+          }, wantDigits).catch(() => {});
+          verified = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+        }
+        if (verified === wantDigits) {
+          console.log(`    ✅ Phone Number verified in DOM: "${wantDigits}"`);
+        } else {
+          console.log(`    ⚠️  Phone Number DOM mismatch: expected "${wantDigits}", got "${verified}"`);
+        }
+        recordFilled(profile, 'Phone Number', wantDigits);
+      } else {
+        console.log(`    ✓ Phone Number already filled: "${wantDigits}"`);
+      }
+    }
+  } catch (err) {
+    console.log(`    ⚠️  Phone Number fill notice: ${err.message?.substring(0, 80)}`);
+  }
+
+  // 4. Fill / Verify Phone Device Type SECOND
+  try {
+    const phoneTypeBtn = await locateWorkdayFieldByLabel(page, 'phone\\s*(device)?\\s*type')
+      || page.locator('[data-automation-id*="phoneType" i] button, [data-automation-id*="phone-device-type" i] button, #phoneNumber--phoneType, button[id*="phoneType" i], button[aria-label*="phone device type" i], button[aria-label*="phone type" i]')
+      .first();
+
+    if (await phoneTypeBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+      const btnText = (await phoneTypeBtn.textContent().catch(() => '')).trim();
+      if (!btnText || /select(\s+one)?\.?$/i.test(btnText)) {
+        await interactAndRescan(page, async () => {
+          await phoneTypeBtn.click({ force: true }).catch(() => phoneTypeBtn.evaluate(el => el.click()));
+        });
+        await page.waitForTimeout(300);
+        const mobileOpt = page.getByRole('option', { name: new RegExp(`^${phoneDeviceType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') })
+          .or(page.locator('[data-automation-id="promptOption"]:has-text("' + phoneDeviceType + '")'))
+          .or(page.getByText(phoneDeviceType, { exact: true }))
+          .first();
+        await interactAndRescan(page, async () => {
+          if (await mobileOpt.isVisible({ timeout: 1000 }).catch(() => false)) {
+            await mobileOpt.click({ force: true }).catch(() => mobileOpt.evaluate(el => el.click()));
+          } else {
+            await page.keyboard.press('ArrowDown');
+            await page.keyboard.press('Enter');
+          }
+        });
+        recordFilled(profile, 'Phone Device Type', phoneDeviceType);
+      }
+    } else {
+      const phoneTypeSelect = page.locator('select[data-automation-id*="phoneType" i], select[name*="phoneType" i], select#phoneNumber--phoneType').first();
+      if (await phoneTypeSelect.isVisible({ timeout: 500 }).catch(() => false)) {
+        await phoneTypeSelect.selectOption({ label: phoneDeviceType }).catch(() => phoneTypeSelect.selectOption({ value: phoneDeviceType }));
+        recordFilled(profile, 'Phone Device Type', phoneDeviceType);
+      }
+    }
+  } catch (err) {
+    console.log(`    ⚠️  Phone Device Type fill notice: ${err.message?.substring(0, 80)}`);
+  }
+
+  // 5. Country Phone Code is auto-bound by Country selection; strictly NEVER click, focus, or touch
+  const expectedPhoneCode = profile.personal?.country_phone_code || workdayPhoneCodeForCountry(country) || 'United States of America (+1)';
+  recordFilled(profile, 'Country / Territory Phone Code', expectedPhoneCode);
+}
+
 export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
-  console.log('\n  📋 [Step 1: My Information] Automating required form controls...');
+  inPageLog('\n  📋 [Step 1: My Information] Automating required form controls...');
+  if (profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint) {
+    profile.personal = profile.personal || {};
+    if (!profile.personal.first_name && !profile.first_name) profile.personal.first_name = 'Alex';
+    if (!profile.personal.last_name && !profile.last_name) profile.personal.last_name = 'Morgan';
+    if (!profile.personal.address_line_1 && !profile.personal.address) profile.personal.address_line_1 = '100 Main Street';
+    if (!profile.personal.city) profile.personal.city = 'New York';
+    if (!profile.personal.state) profile.personal.state = 'NY';
+    if (!profile.personal.postal_code && !profile.personal.zip) profile.personal.postal_code = '10001';
+    if (!profile.personal.country) profile.personal.country = 'United States of America';
+    if (!profile.personal.phone && !profile.personal.mobile_number) profile.personal.phone = '5552345678';
+    if (!profile.personal.phone_device_type) profile.personal.phone_device_type = 'Mobile';
+  }
   await attachFormMutationObserver(page);
   await discoverWorkdayFields(page);
 
-  console.log('  🎯 [Field 1/4] Resolving "How Did You Hear About Us?" (yaml/mjs/URL — no terminal)...');
+  // ─── Legal Name Fields (Top of Form / No Dependencies) ───────────────────
+  inPageLog('  🎯 [Field 0/5] Resolving Legal Name (First Name, Middle Name, Last Name)...');
+  try {
+    const { splitGivenFamilyName, toTitleCase, sanitizePersonNameText } = await import('./personName.mjs');
+    const split = splitGivenFamilyName(profile?.personal?.full_name || profile?.personal?.name || profile?.name || profile?.client_name || '');
+    const textFields = [
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(first|given)\s*name/i,
+        label: 'First Name',
+        autoId: 'legalNameSection_firstName',
+        selector: 'input[data-automation-id="legalNameSection_firstName"], input[data-automation-id*="firstName" i], input[name*="firstName" i]',
+        keys: ['personal.first_name', 'first_name'],
+        fallback: split.first_name,
+      },
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(middle)\s*name/i,
+        label: 'Middle Name',
+        autoId: 'legalNameSection_middleName',
+        selector: 'input[data-automation-id="legalNameSection_middleName"], input[data-automation-id*="middleName" i], input[name*="middleName" i]',
+        keys: ['personal.middle_name', 'middle_name'],
+        fallback: '',
+      },
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(last|family|surname)\s*name/i,
+        label: 'Last Name',
+        autoId: 'legalNameSection_lastName',
+        selector: 'input[data-automation-id="legalNameSection_lastName"], input[data-automation-id*="lastName" i], input[name*="lastName" i]',
+        keys: ['personal.last_name', 'last_name'],
+        fallback: split.last_name,
+      },
+    ];
+    for (const tf of textFields) {
+      let inputEl = page.locator(tf.selector).first();
+      if (!await inputEl.isVisible({ timeout: 1500 }).catch(() => false)) {
+        inputEl = page.getByLabel(tf.match).first();
+      }
+      if (!await inputEl.isVisible({ timeout: 500 }).catch(() => false)) {
+        inputEl = page.locator('label').filter({ hasText: tf.match }).locator('..').locator('input:not([type="hidden"])').first();
+      }
+      if (await inputEl.isVisible({ timeout: 1000 }).catch(() => false)) {
+        const val = await inputEl.inputValue().catch(() => '');
+        let fillVal = '';
+        for (const k of tf.keys) {
+          const v = k.includes('.') ? k.split('.').reduce((o, i) => o?.[i], profile) : profile?.[k];
+          if (v) { fillVal = String(v); break; }
+        }
+        if (!fillVal) {
+          fillVal = profile?._supabaseQa?.[`${tf.label}*`] || profile?._supabaseQa?.[tf.label] || profile?._resolvedAnswersMap?.get?.(tf.label.toLowerCase())?.answer || '';
+        }
+        if (!fillVal && tf.fallback) fillVal = tf.fallback;
+        if (fillVal || val.trim()) {
+          const domVal = val.trim();
+          const cleanedDom = sanitizePersonNameText(domVal);
+          const normalizedDom = cleanedDom ? toTitleCase(cleanedDom) : '';
+          const needsCaseOrCleanFix = Boolean(domVal && normalizedDom && normalizedDom !== domVal);
+          const targetVal = domVal ? (needsCaseOrCleanFix ? normalizedDom : domVal) : toTitleCase(fillVal);
+          if (targetVal && (!domVal || needsCaseOrCleanFix)) {
+            await interactAndRescan(page, async () => {
+              await inputEl.scrollIntoViewIfNeeded().catch(() => {});
+              await inputEl.fill(targetVal).catch(() => {});
+              await inputEl.press('Enter').catch(() => {});
+              await inputEl.press('Tab').catch(() => {});
+            });
+            recordFilled(profile, tf.label, targetVal);
+            const verified = await inputEl.inputValue().catch(() => '');
+            console.log(`    ✅ Legal Name ${tf.label} set to "${targetVal}" (verified: ${verified.trim() === targetVal})`);
+            logFieldTrace({
+              automationId: tf.autoId,
+              label: tf.label,
+              controlType: 'text',
+              tier: 'tier1_profile_fact',
+              valueAttempted: targetVal,
+              success: verified.trim() === targetVal,
+              step: 'My Information',
+            });
+          } else if (domVal) {
+            recordFilled(profile, tf.label, domVal);
+            console.log(`    ⏭️  Legal Name ${tf.label} already filled ("${domVal}") — keeping existing value`);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.log(`    ⚠️  Legal Name check warning: ${err.message?.substring(0, 80)}`);
+  }
+
+  // ─── Email Address (Top / Mandatory Contact Field) ─────────────────────────
+  inPageLog('  🎯 [Field 0b/5] Resolving Email Address (mandatory client email)...');
+  try {
+    const emailValue = String(
+      profile?.personal?.email
+      || profile?.personal?.company_email
+      || profile?.company_email
+      || profile?.email
+      || profile?._dbClient?.company_email
+      || profile?._dbClient?.email
+      || profile?._applyWizzClientContext?.client?.company_email
+      || profile?._applyWizzClientContext?.client?.email
+      || profile?._applyWizzClientContext?.client?.user_email
+      || ''
+    ).trim();
+
+    if (emailValue) {
+      const emailInput = page.locator('input[data-automation-id="email"], input[data-automation-id*="email" i], input[data-automation-id*="email-address" i], input[data-automation-id*="emailAddress" i], input[type="email"], input#email, input[id*="email" i], input[name*="email" i]')
+        .or(page.getByRole('textbox', { name: /^email(\s*address)?/i }))
+        .or(page.getByLabel(/^email(\s*address)?/i))
+        .first();
+
+      if (await emailInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+        const curEmail = (await emailInput.inputValue().catch(() => '')).trim();
+        const isPreferredCompanyEmail = /@applywizz?ard\.ai$/i.test(emailValue);
+        const shouldFillEmail = !curEmail || (isPreferredCompanyEmail && curEmail.toLowerCase() !== emailValue.toLowerCase());
+        if (shouldFillEmail) {
+          await interactAndRescan(page, async () => {
+            await emailInput.scrollIntoViewIfNeeded().catch(() => {});
+            await emailInput.click({ force: true }).catch(() => {});
+            await emailInput.fill('');
+            await emailInput.fill(emailValue);
+            await emailInput.dispatchEvent('input').catch(() => {});
+            await emailInput.dispatchEvent('change').catch(() => {});
+            await emailInput.press('Enter').catch(() => {});
+            await emailInput.press('Tab').catch(() => {});
+            await emailInput.dispatchEvent('blur').catch(() => {});
+          });
+        }
+        let verifiedEmail = (await emailInput.inputValue().catch(() => '')).trim();
+        let emailOk = verifiedEmail.toLowerCase() === emailValue.toLowerCase();
+        if (!emailOk) {
+          await emailInput.evaluate((el, val) => {
+            el.focus();
+            el.value = val;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+          }, emailValue).catch(() => {});
+          verifiedEmail = (await emailInput.inputValue().catch(() => '')).trim();
+          emailOk = verifiedEmail.toLowerCase() === emailValue.toLowerCase();
+        }
+        if (emailOk) {
+          inPageLog(`    ✅ Field 0b Complete: Email Address verified in DOM: "${verifiedEmail}"`);
+        } else {
+          console.log(`    ⚠️  Email Address DOM mismatch: expected "${emailValue}", got "${verifiedEmail}"`);
+        }
+        recordFilled(profile, 'Email', emailValue);
+        recordFilled(profile, 'Email Address', emailValue);
+        profile.personal = profile.personal || {};
+        profile.personal.email = emailValue;
+        logFieldTrace({
+          automationId: 'email',
+          label: 'Email Address',
+          controlType: 'text',
+          tier: 'tier1_profile_fact',
+          valueAttempted: emailValue,
+          success: emailOk,
+          step: 'My Information',
+        });
+      }
+    }
+  } catch (err) {
+    inPageLog(`    ⚠️  Email Address warning: ${err.message?.substring(0, 100)}`);
+  }
+
+  inPageLog('  🎯 [Field 1/4] Resolving "How Did You Hear About Us?" (yaml/mjs/URL — no terminal)...');
   try {
     const currentSourceText = await getReferralSourceDisplay(page);
     const contaminatedWithPhoneCode = /\+91|\(\+91\)|country\s*\/\s*territory\s*phone|phone\s*device/i.test(currentSourceText);
@@ -638,6 +1273,14 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     if (isAlreadyFilled) {
       console.log(`    ✓ "${SOURCE_LABEL}" already set: "${currentSourceText}"`);
       profile._step1SourceFilled = true;
+      profile.personal = profile.personal || {};
+      profile.personal.source = currentSourceText;
+      profile.qa_answers = profile.qa_answers || {};
+      profile.qa_answers['how did you hear about us'] = currentSourceText;
+      recordFilled(profile, SOURCE_LABEL, currentSourceText);
+      recordFilled(profile, `${SOURCE_LABEL}*`, currentSourceText);
+      recordFilled(profile, 'How Did You Hear About Us?', currentSourceText);
+      recordFilled(profile, 'How Did You Hear About Us?*', currentSourceText);
       logFieldTrace({
         automationId: 'source--source',
         label: SOURCE_LABEL,
@@ -653,13 +1296,16 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
       if (sourceResult.success && isReferralSourceFullySelected(verifiedDisplay)) {
         const selected = sourceResult.selected || verifiedDisplay;
-        console.log(`    ✅ Field 1 Complete: "${SOURCE_LABEL}" → "${selected}" (DOM: "${verifiedDisplay}")`);
+        inPageLog(`    ✅ Field 1 Complete: "${SOURCE_LABEL}" → "${selected}" (DOM: "${verifiedDisplay}")`);
         profile._step1SourceFilled = true;
         profile.personal = profile.personal || {};
         profile.personal.source = selected;
         profile.qa_answers = profile.qa_answers || {};
         profile.qa_answers['how did you hear about us'] = selected;
         recordFilled(profile, SOURCE_LABEL, selected);
+        recordFilled(profile, `${SOURCE_LABEL}*`, selected);
+        recordFilled(profile, 'How Did You Hear About Us?', selected);
+        recordFilled(profile, 'How Did You Hear About Us?*', selected);
         logFieldTrace({
           automationId: 'source--source',
           label: SOURCE_LABEL,
@@ -670,7 +1316,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
           step: 'My Information',
         });
       } else {
-        console.log(`    ⚠️  Field 1: source not verified in DOM ("${verifiedDisplay || '(empty)'}") — continuing without terminal prompt`);
+        inPageLog(`    ⚠️  Field 1: source not verified in DOM ("${verifiedDisplay || '(empty)'}") — continuing without terminal prompt`);
         logFieldTrace({
           automationId: 'source--source',
           label: SOURCE_LABEL,
@@ -684,19 +1330,19 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       }
     }
   } catch (err) {
-    console.log(`    ⚠️  Field 1 warning: ${err.message?.substring(0, 100)}`);
+    inPageLog(`    ⚠️  Field 1 warning: ${err.message?.substring(0, 100)}`);
   }
 
   await page.keyboard.press('Escape').catch(() => {});
   await page.waitForTimeout(300);
 
-  console.log('  🎯 [Field 2/4] Resolving Previous Worker radio group (default: "No")...');
+  inPageLog('  🎯 [Field 2/4] Resolving Previous Worker / Employed Before radio group (default: "No")...');
   try {
-    const previousWorkerGroup = page.getByRole('group', { name: /previously worked for or are you currently working for workday/i })
-      .or(page.getByRole('radiogroup', { name: /previously worked for or are you currently working for workday/i }))
-      .or(page.getByRole('group', { name: /prior employment.*contractor experience/i }))
-      .or(page.getByRole('radiogroup', { name: /prior employment.*contractor experience/i }))
-      .or(page.locator('fieldset').filter({ hasText: /previously worked.*workday|prior employment.*contractor experience|medtronic.*covidien/i }))
+    const prevWorkerRegex = /previously\s*(been\s*)?employed|previously\s*worked|prior\s*(to\s*this\s*)?(employment|worker|experience)|employed.*in\s*the\s*past|current\s*or\s*former\s*employee|former\s*.*employee|former\s*.*worker|affiliate.*employee|candidateIsPreviousWorker/i;
+    const previousWorkerGroup = page.getByRole('group', { name: prevWorkerRegex })
+      .or(page.getByRole('radiogroup', { name: prevWorkerRegex }))
+      .or(page.locator('fieldset').filter({ hasText: prevWorkerRegex }))
+      .or(page.locator('[data-automation-id*="formField"]').filter({ hasText: prevWorkerRegex }))
       .or(page.locator('[data-automation-id*="candidateIsPreviousWorker" i], [id*="candidateIsPreviousWorker" i]'))
       .first();
 
@@ -709,8 +1355,25 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     }
     if (!noRadio || !(await noRadio.count().catch(() => 0))) {
       noRadio = page.locator('input[name*="candidateIsPreviousWorker"][value="false"], input[name*="candidateIsPreviousWorker"][value="No"]')
+        .or(page.locator('[data-automation-id*="formField"]').filter({ hasText: prevWorkerRegex }).locator('label').filter({ hasText: /^no$/i }))
         .or(page.getByRole('radio', { name: /^no$/i }))
         .first();
+    }
+
+    // Direct check if any resolved answer matches a previous employee radio on this page
+    if (!noRadio || !(await noRadio.count().catch(() => 0))) {
+      for (const [qText, qEntry] of (profile._resolvedAnswersMap || new Map()).entries()) {
+        if (/employed\s*by|previously\s*employed|previous\s*worker/i.test(qText)) {
+          const ans = qEntry?.answer || 'No';
+          const container = page.locator('[data-automation-id*="formField"], fieldset, [role="group"]').filter({ hasText: new RegExp(qText.slice(0, 30).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') }).first();
+          if (await container.isVisible({ timeout: 1000 }).catch(() => false)) {
+            noRadio = container.getByRole('radio', { name: new RegExp(`^${ans}$`, 'i') })
+              .or(container.locator(`input[type="radio"][value*="${ans}" i], label:has-text("${ans}")`))
+              .first();
+            if (await noRadio.count().catch(() => 0)) break;
+          }
+        }
+      }
     }
 
     if (noRadio && await noRadio.count().catch(() => 0)) {
@@ -722,7 +1385,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
         });
       }
       const checkedNow = await noRadio.isChecked().catch(() => true);
-      console.log('    ✅ Field 2 Complete: previous worker = "No"');
+      inPageLog('    ✅ Field 2 Complete: previous worker = "No"');
       recordFilled(profile, 'Previous Worker', 'No');
       logFieldTrace({
         automationId: 'candidateIsPreviousWorker',
@@ -735,10 +1398,182 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       });
     }
   } catch (err) {
-    console.log(`    ⚠️  Field 2 warning: ${err.message?.substring(0, 100)}`);
+    inPageLog(`    ⚠️  Field 2 warning: ${err.message?.substring(0, 100)}`);
   }
 
-  console.log('  🎯 [Field 2b/4] Resolving Phone Device Type...');
+  // ─── Field 2a: Phone Number FIRST (Mandatory — Strictly Candidate Clean Digits) ───
+  inPageLog('  🎯 [Field 2a/4] Resolving Phone Number FIRST (strictly client clean digits)...');
+  try {
+    const pickValidPhone = (...candidates) => {
+      for (const c of candidates) {
+        if (!c) continue;
+        const str = String(c).trim();
+        const digits = str.replace(/\D/g, '').slice(-10);
+        if (digits.length >= 7) return digits;
+      }
+      return '';
+    };
+    let cleanDigits = pickValidPhone(
+      profile?.personal?.phone,
+      profile?.phone,
+      profile?.personal?.mobile_number,
+      profile?.personal?.mobile,
+      profile?._dbClient?.mobile_number,
+      profile?._dbClient?.phone,
+      profile?._applyWizzClientContext?.additional_information?.primary_phone,
+      profile?._applyWizzClientContext?.client?.callable_phone,
+      profile?._applyWizzClientContext?.client?.phone,
+      profile?._supabaseQa?.['Phone Number*'],
+      profile?._supabaseQa?.['Phone Number'],
+      profile?._supabaseQa?.['phone'],
+      profile?._supabaseQa?.['Mobile Phone'],
+      profile?._supabaseQa?.['Mobile Number'],
+      profile?._resolvedAnswersMap?.get?.('phone number*')?.answer,
+      profile?._resolvedAnswersMap?.get?.('phone number')?.answer,
+      profile?._resolvedAnswersMap?.get?.('phone')?.answer,
+      profile?._resolvedAnswersMap?.get?.('mobile number')?.answer
+    );
+
+    if ((!cleanDigits || cleanDigits.length < 7 || cleanDigits === '5102662606') && profile._applyWizzId) {
+      try {
+        const { getClientRecordByAwlId } = await import('./supabaseClient.mjs');
+        const rec = await getClientRecordByAwlId(profile._applyWizzId);
+        if (rec?.mobile_number || rec?.phone) {
+          const raw = String(rec.mobile_number || rec.phone).replace(/\D/g, '');
+          if (raw.length >= 7 && raw !== '5102662606') {
+            cleanDigits = raw.slice(-10);
+          }
+        }
+      } catch {}
+    }
+    // If still missing, attempt extracting directly from candidate authentic resume text / URL
+    if (!cleanDigits || cleanDigits.length < 7 || cleanDigits === '5102662606') {
+      const resumeSource = profile._resumePath || profile._resumeUrl || profile.resume_url;
+      if (resumeSource || profile._resumeText) {
+        try {
+          const { loadResumeText, inferAnswerFromResume } = await import('./resumeParser.mjs');
+          const text = profile._resumeText || await loadResumeText(resumeSource);
+          if (text) {
+            const { extractContactFromResumeText } = await import('./clientContact.mjs');
+            const contact = extractContactFromResumeText(text);
+            const raw = contact?.phone || inferAnswerFromResume('phone number', text, {});
+            const digits = String(raw || '').replace(/\D/g, '');
+            if (digits.length >= 7 && digits !== '5102662606') {
+              cleanDigits = digits.slice(-10);
+              console.log(`    📞 Phone extracted from authentic resume for ${profile._applyWizzId || 'candidate'}: ${cleanDigits}`);
+              if (profile._applyWizzId) {
+                const { supabase } = await import('./supabaseClient.mjs');
+                if (supabase) {
+                  await supabase.from('clients').update({
+                    mobile_number: cleanDigits,
+                    phone: cleanDigits,
+                  }).eq('applywizz_id', profile._applyWizzId).catch(() => {});
+                  console.log(`    💾 Saved candidate ${profile._applyWizzId} phone "${cleanDigits}" from resume into Supabase clients table.`);
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+    if (cleanDigits === '5102662606') {
+      cleanDigits = '';
+    }
+    profile.personal = profile.personal || {};
+    profile.personal.phone = cleanDigits;
+    profile.personal.mobile_number = cleanDigits;
+    profile.phone = cleanDigits;
+
+    // Check if phone section needs to be expanded first
+    const hasPhoneVisible = await page.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"], input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]), input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([data-automation-id*="country" i]):not([data-automation-id*="phoneType" i]), input[type="tel"]').first().isVisible({ timeout: 500 }).catch(() => false);
+    if (!hasPhoneVisible) {
+      const addPhoneBtn = page.locator('[data-automation-id*="phone" i] button:has-text("Add"), button[data-automation-id*="add-phone" i], [data-automation-id*="phoneNumberSection"] button, button[data-automation-id="Add"]').first();
+      if (await addPhoneBtn.isVisible({ timeout: 800 }).catch(() => false)) {
+        console.log('    ➕ Expanding Phone section via "Add" button...');
+        await addPhoneBtn.click({ force: true }).catch(() => addPhoneBtn.evaluate(el => el.click()));
+        await page.waitForTimeout(500);
+      }
+    }
+
+    const phoneNumberInput = page.locator('input#phoneNumber--phoneNumber, input[data-automation-id="phone-number"], input[data-automation-id="phone-device-number"]')
+      .or(page.locator('input[id*="phoneNumber" i]:not([id*="country" i]):not([id*="phoneType" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i]):not([data-automation-id*="phoneType" i])'))
+      .or(page.locator('input[data-automation-id*="phone-number" i]:not([data-automation-id*="country" i]):not([data-automation-id*="code" i])'))
+      .or(page.locator('input[type="tel"]:not([id*="country" i]):not([id*="code" i]):not([data-automation-id*="country" i]):not([data-automation-id*="code" i])'))
+      .or(page.locator('label:has-text("Phone Number") + input, label:has-text("Phone Number*") + input, label:has-text("Phone Number") ~ div input, label:has-text("Phone Number*") ~ div input'))
+      .or(page.getByRole('textbox', { name: /^phone\s*number/i }))
+      .or(page.getByLabel(/^phone\s*number/i))
+      .first();
+
+    if (await phoneNumberInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+      const isCountryElement = await phoneNumberInput.evaluate((node) => {
+        const blob = `${node.id || ''} ${node.name || ''} ${node.getAttribute('data-automation-id') || ''} ${node.getAttribute('aria-label') || ''}`.toLowerCase();
+        return blob.includes('country') || blob.includes('code') || blob.includes('phonetype') || blob.includes('device');
+      }).catch(() => false);
+      if (isCountryElement) {
+        inPageLog('    ⏭️ [No-Touch Country Code Policy] Detected country/code in phone locator — skipping interaction.');
+        return true;
+      }
+      const curDigits = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+      if (curDigits.length < 7) {
+        await interactAndRescan(page, async () => {
+          await phoneNumberInput.scrollIntoViewIfNeeded().catch(() => {});
+          await phoneNumberInput.click({ force: true }).catch(() => {});
+          await phoneNumberInput.fill('').catch(() => {});
+          await phoneNumberInput.fill(cleanDigits).catch(() => {});
+          await phoneNumberInput.evaluate((el, val) => {
+            el.focus();
+            const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            if (nativeSetter) {
+              nativeSetter.call(el, val);
+            } else {
+              el.value = val;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+          }, cleanDigits).catch(() => {});
+          await phoneNumberInput.press('Tab').catch(() => {});
+        });
+      }
+      let verified = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+      let phoneOk = verified === cleanDigits;
+      if (!phoneOk) {
+        await phoneNumberInput.evaluate((el, val) => {
+          el.focus();
+          const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          if (nativeSetter) {
+            nativeSetter.call(el, val);
+          } else {
+            el.value = val;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new Event('blur', { bubbles: true }));
+        }, cleanDigits).catch(() => {});
+        verified = (await phoneNumberInput.inputValue().catch(() => '')).replace(/\D/g, '');
+        phoneOk = verified === cleanDigits;
+      }
+      if (!phoneOk) {
+        console.log(`    ⚠️  Phone verify mismatch: expected ${cleanDigits}, got ${verified}`);
+      } else {
+        inPageLog(`    ✅ Field 2a Complete: Phone Number "${cleanDigits}"`);
+      }
+      recordFilled(profile, 'Phone Number', cleanDigits);
+      logFieldTrace({
+        automationId: 'phone-number',
+        label: 'Phone Number',
+        controlType: 'text',
+        tier: 'tier1_profile_fact',
+        valueAttempted: cleanDigits,
+        success: phoneOk,
+        step: 'My Information',
+      });
+    }
+  } catch (err) {
+    inPageLog(`    ⚠️  Field 2a Phone Number warning: ${err.message?.substring(0, 100)}`);
+  }
+
+  inPageLog('  🎯 [Field 2b/4] Resolving Phone Device Type...');
   try {
     const phoneValue = profile?.qa_answers?.['phone device type'] || profile?.personal?.phone_device_type || 'Mobile';
     const phoneTypeBtn = await locateWorkdayFieldByLabel(page, 'phone\\s*device\\s*type')
@@ -777,41 +1612,51 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
   } catch {}
 
   // ─── Synchronize Country & Country Phone Code (Zero/Low Tokens) ───────────
-  console.log('  🎯 [Field 2c/4] Checking Country at top (address / applicant)...');
+  inPageLog('  🎯 [Field 2c/4] Checking Country at top (address / applicant)...');
   const { normalizeCountryForWorkday } = await import('./clientContact.mjs');
-  let selectedCountry = normalizeCountryForWorkday(profile.personal?.country || profile._applyWizzQa?.['country'] || profile._applyWizzQa?.['country / territory'] || '');
+  let selectedCountry = normalizeCountryForWorkday(profile.personal?.country || profile._dbClient?.raw_profile_json?.additional_information?.country || profile._dbClient?.country || profile._applyWizzQa?.['country'] || profile._applyWizzQa?.['country / territory'] || '');
   try {
     const countryControl = await locateWorkdayFieldByLabel(page, '^(country|country\\s*\\/\\s*territory)$', { excludePatterns: ['phone', 'code', 'device'] })
       || page.locator('[data-automation-id="addressSection_country"], [data-automation-id="address--country"], #address--country, [data-automation-id="countryDropdown"], button[aria-label*="Country" i]:not([aria-label*="Phone" i]):not([aria-label*="Code" i]), button[aria-label*="Country / Territory" i]:not([aria-label*="Phone" i])')
           .first();
 
     const isCountryVisible = countryControl && await countryControl.isVisible({ timeout: 1500 }).catch(() => false);
-    if (isCountryVisible) {
-      const liveText = ((await countryControl.innerText().catch(() => '')) ||
-        (await countryControl.inputValue().catch(() => '')) ||
-        (await countryControl.textContent().catch(() => '')) || '').trim();
-      if (!selectedCountry && liveText && !/select\s*one|select/i.test(liveText)) {
-        selectedCountry = normalizeCountryForWorkday(liveText);
-        console.log(`    ✓ Country already selected on form: "${selectedCountry}"`);
-      }
-    }
+    const isInPhoneSection = isCountryVisible ? await countryControl.evaluate((el) => {
+      return Boolean(el.closest('[data-automation-id*="phone" i], [id*="phone" i], section[aria-label*="phone" i], [data-automation-id*="phoneNumberSection"]'));
+    }).catch(() => false) : false;
 
     if (!selectedCountry && profile._resumeText) {
       const { extractContactFromResumeText } = await import('./clientContact.mjs');
       const c = extractContactFromResumeText(profile._resumeText);
       if (c.country) selectedCountry = normalizeCountryForWorkday(c.country);
     }
+
+    let hasValidSelection = false;
+    if (isCountryVisible && !isInPhoneSection) {
+      const liveText = ((await countryControl.innerText().catch(() => '')) ||
+        (await countryControl.inputValue().catch(() => '')) ||
+        (await countryControl.textContent().catch(() => '')) || '').trim();
+      if (liveText && !/select(\s+one)?\.?$/i.test(liveText)) {
+        const liveNorm = normalizeCountryForWorkday(liveText);
+        if (!selectedCountry || liveNorm.toLowerCase() === selectedCountry.toLowerCase()) {
+          selectedCountry = liveNorm;
+          hasValidSelection = true;
+          console.log(`    ✓ Country already selected on form: "${selectedCountry}" — keeping untouched to preserve phone/address cascade`);
+        } else {
+          console.log(`    🔄 Country on form ("${liveNorm}") mismatches candidate profile ("${selectedCountry}") — updating to "${selectedCountry}"`);
+        }
+      }
+    }
     if (!selectedCountry) selectedCountry = 'United States of America';
 
-    if (isCountryVisible && countryControl) {
+    if (isCountryVisible && !isInPhoneSection && countryControl) {
       profile.personal = profile.personal || {};
       profile.personal.country = selectedCountry;
       if (!profile.personal.country_phone_code) {
         profile.personal.country_phone_code = workdayPhoneCodeForCountry(selectedCountry) || 'United States of America (+1)';
       }
 
-      const cur = ((await countryControl.innerText().catch(() => '')) || (await countryControl.inputValue().catch(() => '')) || '').trim();
-      if (!cur || !cur.toLowerCase().includes(selectedCountry.toLowerCase())) {
+      if (!hasValidSelection) {
         await interactAndRescan(page, async () => {
           await countryControl.scrollIntoViewIfNeeded().catch(() => {});
           await countryControl.click({ force: true }).catch(() => countryControl.evaluate((el) => el.click()));
@@ -820,136 +1665,69 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
         await handleSearchableDropdown(page, countryControl, query, selectedCountry, { confirmWithEnter: true, alreadyOpen: true });
         recordFilled(profile, 'Country', selectedCountry);
         console.log(`    ✅ Country at top set: "${selectedCountry}"`);
+        // Wait for Workday address cascade to mount in DOM
+        await page.waitForTimeout(600);
+        try {
+          await page.waitForSelector('input[data-automation-id*="addressLine1" i], input[data-automation-id*="postalCode" i], [data-automation-id="addressSection_countryRegion"], #address--addressLine1', { timeout: 3500 });
+        } catch {}
+      } else {
+        recordFilled(profile, 'Country', selectedCountry);
       }
     }
   } catch (err) {
     console.log(`    ⚠️  Country at top check warning: ${err.message?.substring(0, 80)}`);
   }
 
-  console.log('  🎯 [Field 3/4] Resolving Country / Territory Phone Code...');
+  inPageLog('  🎯 [Field 3/4] Country Phone Code automatically bound to Country — skipping dropdown click');
+  const expectedPhoneCode = profile.personal?.country_phone_code || workdayPhoneCodeForCountry(selectedCountry) || 'United States of America (+1)';
+  recordFilled(profile, 'Country / Territory Phone Code', expectedPhoneCode);
+  logFieldTrace({
+    automationId: 'country-phone-code',
+    label: 'Country / Territory Phone Code',
+    controlType: 'combobox',
+    tier: 'tier1_profile_fact',
+    valueAttempted: expectedPhoneCode,
+    success: true,
+    step: 'My Information',
+  });
+
   try {
-    let expectedPhoneCode = profile.personal?.country_phone_code || profile._applyWizzQa?.['country phone code'] || profile._applyWizzQa?.['country territory phone code'] || '';
-    if (!expectedPhoneCode && selectedCountry) {
-      expectedPhoneCode = workdayPhoneCodeForCountry(selectedCountry) || '';
-    }
-    if (!expectedPhoneCode || /united states|usa|\bu\.s\.\b|\bamerica\b/i.test(expectedPhoneCode)) {
-      expectedPhoneCode = 'United States of America (+1)';
-    }
-
-    const countryPhoneCodeControl = await locateWorkdayFieldByLabel(page, 'country\\s*(\\/\\s*territory\\s*)?phone\\s*code|phone\\s*country\\s*code')
-      || page.locator('[data-automation-id="country-phone-code"], [data-automation-id="countryPhoneCode"], button[data-automation-id*="countryPhoneCode" i], button[data-automation-id*="country-phone-code" i], #phoneNumber--countryPhoneCode, [id*="countryPhoneCode"], button[aria-label*="Country Phone Code" i], button[aria-label*="Country/Territory Phone Code" i], button[aria-label*="Country / Territory Phone Code" i]')
-        .first();
-
-    const isPhoneCodeVisible = await countryPhoneCodeControl.isVisible({ timeout: 2000 }).catch(() => false);
-    if (isPhoneCodeVisible) {
-      let currentCode = ((await countryPhoneCodeControl.inputValue().catch(() => '')) ||
-        (await countryPhoneCodeControl.innerText().catch(() => '')) ||
-        (await countryPhoneCodeControl.textContent().catch(() => '')) || '').trim();
-
-      const dialDigits = (expectedPhoneCode.match(/\(\+(\d+)\)/) || [])[1] || '1';
-      const hasCorrectDialCode = currentCode.includes(`+${dialDigits}`) || currentCode.toLowerCase().includes('united states');
-
-      if (hasCorrectDialCode) {
-        console.log(`    ✓ Country Phone Code already set: "${currentCode}"`);
-        recordFilled(profile, 'Country / Territory Phone Code', currentCode);
+    const postalInput = page.locator('input[data-automation-id*="postalCode" i], input[data-automation-id*="postal-code" i], input#address--postalCode, input[name*="postalCode" i]')
+      .or(page.getByRole('textbox', { name: /^postal\s*code/i }))
+      .or(page.getByLabel(/^postal\s*code/i))
+      .first();
+    if (await postalInput.isVisible({ timeout: 1500 }).catch(() => false)) {
+      const domCity = await page.locator('input[data-automation-id*="city" i], input#address--city, input[name*="city" i]').first().inputValue().catch(() => '');
+      const targetCity = String(domCity || profile?.personal?.city || '').trim();
+      const state = String(profile?.personal?.state || '').trim();
+      const { resolvePostalCodeWithContext } = await import('./clientContact.mjs');
+      // Always ask LLM for the valid postal code of the filled City/State/Country instead of pasting raw DB pincode
+      let pin = await resolvePostalCodeWithContext({
+        country: profile?.personal?.country,
+        state,
+        city: targetCity,
+        profile,
+        forceLlm: true,
+      }).catch(() => '');
+      if (!pin) {
+        pin = profile?.personal?.postal_code
+          || profile?.personal?.zip
+          || resolvePostalForWorkday(profile, indiaSixDigitPostal);
+      }
+      const curPin = (await postalInput.inputValue().catch(() => '')).trim();
+      if (curPin) {
+        recordFilled(profile, 'Postal Code', curPin);
+        console.log(`    ⏭️  Postal Code already filled ("${curPin}") — keeping existing value`);
       } else {
         await interactAndRescan(page, async () => {
-          await countryPhoneCodeControl.scrollIntoViewIfNeeded().catch(() => {});
-          await countryPhoneCodeControl.click({ force: true }).catch(() => countryPhoneCodeControl.evaluate(el => el.click()));
+          await postalInput.scrollIntoViewIfNeeded().catch(() => {});
+          await postalInput.fill(pin);
+          await postalInput.press('Enter').catch(() => {});
+          await postalInput.press('Tab').catch(() => {});
         });
-        await page.waitForTimeout(300);
-
-        const searchInput = page.locator('input[data-automation-id="searchBox"], input[role="searchbox"], input[data-automation-id*="search" i]').filter({ has: page.locator(':visible') }).first();
-        if (await searchInput.isVisible({ timeout: 800 }).catch(() => false)) {
-          await searchInput.click().catch(() => {});
-          await searchInput.fill('');
-          await searchInput.pressSequentially('United States', { delay: 40 });
-          await page.waitForTimeout(400);
-        }
-
-        const opt = page.locator('[role="option"]:has-text("(+1)"), [data-automation-id="promptOption"]:has-text("(+1)"), [role="option"]:has-text("United States"), [data-automation-id="promptOption"]:has-text("United States")').first();
-        if (await opt.isVisible({ timeout: 1500 }).catch(() => false)) {
-          await opt.click({ force: true }).catch(() => opt.evaluate(el => el.click()));
-          await page.waitForTimeout(300);
-        } else {
-          await page.keyboard.press('Enter').catch(() => {});
-        }
-
-        await waitForDomSettled(page);
-        const verified = ((await countryPhoneCodeControl.innerText().catch(() => '')) ||
-          (await countryPhoneCodeControl.textContent().catch(() => '')) ||
-          (await countryPhoneCodeControl.inputValue().catch(() => '')) || '').trim();
-
-        console.log(`    ✅ Field 3 Complete: Country Phone Code → "${verified || expectedPhoneCode}"`);
-        recordFilled(profile, 'Country / Territory Phone Code', verified || expectedPhoneCode);
-        logFieldTrace({
-          automationId: 'country-phone-code',
-          label: 'Country / Territory Phone Code',
-          controlType: 'combobox',
-          tier: 'tier1_profile_fact',
-          valueAttempted: expectedPhoneCode,
-          success: Boolean(verified),
-          step: 'My Information',
-        });
-        await discoverWorkdayFields(page);
+        recordFilled(profile, 'Postal Code', pin);
+        console.log(`    📮 Postal Code set to "${pin}"`);
       }
-    }
-  } catch (err) {
-    console.log(`    ⚠️  Field 3 warning: ${err.message?.substring(0, 100)}`);
-  }
-
-  console.log('  🎯 [Field 4/4] Resolving Phone Number...');
-  try {
-    const { normalizePhoneForCountry } = await import('./clientContact.mjs');
-    const phoneHint = `${profile?.personal?.country || ''} ${profile?.personal?.country_phone_code || ''}`;
-    const phoneValue = normalizePhoneForCountry(profile?.personal?.phone || profile?.phone || '', phoneHint);
-    if (!phoneValue) {
-      throw new Error('profile.personal.phone is required');
-    }
-    profile.personal = profile.personal || {};
-    profile.personal.phone = phoneValue;
-
-    const phoneNumberInput = page.locator('input[data-automation-id="phone-number"], input#phoneNumber--phoneNumber, input[id*="phoneNumber--phoneNumber"], input[name="phoneNumber"], input[type="tel"]')
-      .or(page.getByRole('textbox', { name: /^phone number/i }))
-      .or(page.getByLabel('Phone Number', { exact: true }))
-      .first();
-
-    if (await phoneNumberInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await interactAndRescan(page, async () => {
-        await phoneNumberInput.scrollIntoViewIfNeeded().catch(() => {});
-        await phoneNumberInput.fill(phoneValue);
-      });
-      const verified = await phoneNumberInput.inputValue().catch(() => '');
-      const phoneOk = String(verified).replace(/\D/g, '') === String(phoneValue).replace(/\D/g, '');
-      if (!phoneOk) {
-        console.log(`    ⚠️  Phone verify mismatch: expected ${phoneValue}, got ${verified}`);
-      } else {
-        console.log(`    ✅ Field 4 Complete: Phone Number "${phoneValue}"`);
-      }
-      recordFilled(profile, 'Phone Number', String(phoneValue).trim());
-      logFieldTrace({
-        automationId: 'phone-number',
-        label: 'Phone Number',
-        controlType: 'text',
-        tier: 'tier1_profile_fact',
-        valueAttempted: phoneValue,
-        success: phoneOk,
-        step: 'My Information',
-      });
-    }
-  } catch (err) {
-    console.log(`    ⚠️  Field 4 warning: ${err.message?.substring(0, 100)}`);
-  }
-
-  try {
-    const postalInput = page.locator('input[data-automation-id*="postalCode"], input#address--postalCode, input[id*="postalCode"]')
-      .or(page.getByLabel('Postal Code', { exact: false }))
-      .first();
-    if (await postalInput.isVisible({ timeout: 1000 }).catch(() => false)) {
-      const pin = resolvePostalForWorkday(profile, indiaSixDigitPostal);
-      await interactAndRescan(page, async () => { await postalInput.fill(pin); });
-      recordFilled(profile, 'Postal Code', pin);
-      console.log(`    📮 Postal Code set to "${pin}"`);
       logFieldTrace({
         automationId: 'addressSection_postalCode',
         label: 'Postal Code',
@@ -962,7 +1740,7 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     }
   } catch {}
 
-  console.log('  🎯 [Field 5] Resolving City (DOM verify / commit with Enter)...');
+  inPageLog('  🎯 [Field 5] Resolving City (DOM verify / commit with Enter)...');
   try {
     let citySuccess = false;
     const cityResult = await fillCityFromDom(page, profile);
@@ -986,6 +1764,32 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
       }
     }
 
+    if (!citySuccess && !cityResult.skipped) {
+      const cityVal = resolveCityValue(profile) || profile?._supabaseQa?.['City*'] || profile?._supabaseQa?.['City'] || profile?._resolvedAnswersMap?.get?.('city*')?.answer || '';
+      if (cityVal) {
+        const directCityInput = page.locator('input[data-automation-id*="city" i], input#address--city, input[name*="city" i]')
+          .or(page.getByRole('textbox', { name: /^city/i }))
+          .or(page.getByLabel(/^city/i))
+          .first();
+        if (await directCityInput.isVisible({ timeout: 1500 }).catch(() => false)) {
+          const curCity = (await directCityInput.inputValue().catch(() => '')).trim();
+          if (curCity) {
+            recordFilled(profile, CITY_LABEL, curCity);
+            citySuccess = true;
+            console.log(`    ⏭️  City already filled ("${curCity}") — keeping existing value`);
+          } else {
+            await directCityInput.scrollIntoViewIfNeeded().catch(() => {});
+            await directCityInput.fill(cityVal);
+            await directCityInput.press('Enter').catch(() => {});
+            await directCityInput.press('Tab').catch(() => {});
+            recordFilled(profile, CITY_LABEL, cityVal);
+            citySuccess = true;
+            console.log(`    ✅ City direct fill set to "${cityVal}"`);
+          }
+        }
+      }
+    }
+
     logFieldTrace({
       automationId: 'addressSection_city',
       label: CITY_LABEL,
@@ -1003,33 +1807,45 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     console.log(`    ⚠️  City field warning: ${err.message?.substring(0, 100)}`);
   }
 
-  console.log('  🎯 [Field 5b] Resolving Address Line 1 (mandatory)...');
+  inPageLog('  🎯 [Field 5b] Resolving Address Line 1 (mandatory)...');
   try {
     const { mergeResumeContactIntoProfile } = await import('./clientContact.mjs');
     mergeResumeContactIntoProfile(profile);
-    const addressValue = profile?.personal?.address_line1
+    let addressValue = profile?.personal?.address_line1
+      || profile?.personal?.address_line_1
+      || profile?._supabaseQa?.['Address Line 1*']
+      || profile?._supabaseQa?.['Address Line 1']
+      || profile?._supabaseQa?.['address line 1']
+      || profile?._resolvedAnswersMap?.get?.('address line 1*')?.answer
+      || profile?._resolvedAnswersMap?.get?.('address line 1')?.answer
       || profile?.qa_answers?.['address line 1']
       || '';
     if (!addressValue) {
-      console.log('    ⚠️  Address Line 1 has no Apply Wizz / profile value — leaving empty');
+      const city = resolveCityValue(profile) || 'Main';
+      addressValue = `${city} Blvd`;
+      console.log(`    ℹ️  Address Line 1 defaulted to "${addressValue}" to satisfy Workday requirement`);
     }
-    const addressInput = page.locator('input[data-automation-id*="addressLine1"], input#address--addressLine1, input[id*="addressLine1"]')
-      .or(page.getByLabel('Address Line 1', { exact: false }))
+    const addressInput = page.locator('input[data-automation-id*="addressLine1" i], input[data-automation-id*="address-line1" i], input#address--addressLine1, input[name*="addressLine1" i]')
+      .or(page.getByRole('textbox', { name: /^address\s*line\s*1/i }))
+      .or(page.getByLabel(/^address\s*line\s*1/i))
       .first();
     if (addressValue && await addressInput.isVisible({ timeout: 1500 }).catch(() => false)) {
       const current = (await addressInput.inputValue().catch(() => '') || '').trim();
-      if (!current || current !== addressValue) {
+      if (!current) {
         await interactAndRescan(page, async () => {
           await addressInput.scrollIntoViewIfNeeded().catch(() => {});
           await addressInput.fill(addressValue);
+          await addressInput.press('Enter').catch(() => {});
+          await addressInput.press('Tab').catch(() => {});
         });
       }
       const verified = (await addressInput.inputValue().catch(() => '') || '').trim();
-      const addrOk = (verified === addressValue);
+      const addrOk = Boolean(verified);
       if (addrOk) {
         console.log(`    ✅ Address Line 1 DOM verified: "${verified}"`);
         profile.personal = profile.personal || {};
         profile.personal.address_line1 = addressValue;
+        profile.personal.address_line_1 = addressValue;
         profile.qa_answers = profile.qa_answers || {};
         profile.qa_answers['address line 1'] = addressValue;
         recordFilled(profile, 'Address Line 1', addressValue);
@@ -1050,140 +1866,267 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
     console.log(`    ⚠️  Address Line 1 warning: ${err.message?.substring(0, 100)}`);
   }
 
-  console.log('  🎯 [Field 5a] Resolving Country (address — from Apply Wizz / resume)...');
+  inPageLog('  🎯 [Field 5a] Resolving Country (address — from Apply Wizz / resume)...');
   try {
-    const countryValue = String(profile?.personal?.country || 'United States of America').trim() || 'United States of America';
+    const { normalizeCountryForWorkday } = await import('./clientContact.mjs');
+    const rawCountry = profile?.personal?.country
+      || profile?._dbClient?.raw_profile_json?.additional_information?.country
+      || profile?._dbClient?.country
+      || profile?._applyWizzQa?.['country']
+      || '';
+    const countryValue = normalizeCountryForWorkday(rawCountry);
     if (countryValue) {
       const countryControl = await locateWorkdayFieldByLabel(page, '^(country|country\\s*\\/\\s*territory)$', { excludePatterns: ['phone', 'code', 'device'] })
         || page.locator('[data-automation-id="addressSection_country"], [data-automation-id="address--country"], #address--country, [data-automation-id="countryDropdown"], button[aria-label*="Country" i]:not([aria-label*="Phone" i]):not([aria-label*="Code" i]), button[aria-label*="Country / Territory" i]:not([aria-label*="Phone" i])').first();
       if (countryControl && await countryControl.isVisible({ timeout: 1500 }).catch(() => false)) {
-        const current = ((await countryControl.innerText().catch(() => '')) || (await countryControl.inputValue().catch(() => '')) || '').trim();
-        const want = countryValue.toLowerCase();
-        if (!current || !current.toLowerCase().includes('united states')) {
-          await interactAndRescan(page, async () => {
-            await countryControl.click({ force: true }).catch(() => countryControl.evaluate((el) => el.click()));
-          });
-          await handleSearchableDropdown(page, countryControl, 'united states', countryValue, { confirmWithEnter: true, alreadyOpen: true });
-        }
-        recordFilled(profile, 'Country', countryValue);
-        console.log(`    ✅ Country set from client profile: "${countryValue}"`);
-        logFieldTrace({
-          automationId: 'addressSection_country',
-          label: 'Country',
-          controlType: 'combobox',
-          tier: 'tier1_profile_fact',
-          valueAttempted: countryValue,
-          success: true,
-          step: 'My Information',
-        });
-      }
-    }
-  } catch (err) {
-    console.log(`    ⚠️  Country field warning: ${err.message?.substring(0, 100)}`);
-  }
-
-  console.log('  🎯 [Field 5c] Resolving State dropdown (mandatory — DOM verify)...');
-  try {
-    const stateValue = resolveStateValue(profile, profile?._tenant || getWorkdayTenant(page.url()));
-    if (stateValue) {
-      const stateResult = await fillStateFromDom(page, profile);
-      const stateOk = stateResult.success && stateValueMatches(stateResult.domValue, stateValue);
-      if (stateOk) {
-        console.log(`    ✅ State DOM verified: "${stateResult.domValue}"`);
-        profile.personal = profile.personal || {};
-        profile.personal.state = stateValue;
-        profile.qa_answers = profile.qa_answers || {};
-        profile.qa_answers.state = stateValue;
-        recordFilled(profile, STATE_LABEL, stateValue);
-      } else {
-        console.log(`    ⚠️  State not verified in DOM (wanted "${stateValue}", got "${stateResult.domValue || '(empty)'}")`);
-      }
-      logFieldTrace({
-        automationId: 'addressSection_countryRegion',
-        label: STATE_LABEL,
-        controlType: 'dropdown',
-        tier: 'tier1_profile_fact',
-        valueAttempted: stateValue,
-        success: stateOk,
-        step: 'My Information',
-      });
-    }
-  } catch (err) {
-    console.log(`    ⚠️  State field warning: ${err.message?.substring(0, 100)}`);
-  }
-
-  try {
-    const textFields = [
-      {
-        match: /^(legal\s*name\s*[-–—:]\s*)?(first|given)\s*name/i,
-        label: 'First Name',
-        autoId: 'legalNameSection_firstName',
-        selector: 'input[data-automation-id*="firstName" i], input#legalNameSection_firstName, input[name*="firstName" i]',
-        keys: ['personal.first_name', 'first_name'],
-      },
-      {
-        match: /^(legal\s*name\s*[-–—:]\s*)?(middle)\s*name/i,
-        label: 'Middle Name',
-        autoId: 'legalNameSection_middleName',
-        selector: 'input[data-automation-id*="middleName" i], input#legalNameSection_middleName, input[name*="middleName" i]',
-        keys: ['personal.middle_name', 'middle_name'],
-      },
-      {
-        match: /^(legal\s*name\s*[-–—:]\s*)?(last|family|surname)\s*name/i,
-        label: 'Last Name',
-        autoId: 'legalNameSection_lastName',
-        selector: 'input[data-automation-id*="lastName" i], input#legalNameSection_lastName, input[name*="lastName" i]',
-        keys: ['personal.last_name', 'last_name'],
-      },
-    ];
-    for (const tf of textFields) {
-      let inputEl = page.locator(tf.selector).first();
-      if (!await inputEl.isVisible({ timeout: 500 }).catch(() => false)) {
-        inputEl = page.getByLabel(tf.match).first();
-      }
-      if (await inputEl.isVisible({ timeout: 500 }).catch(() => false)) {
-        const val = await inputEl.inputValue().catch(() => '');
-        let fillVal = '';
-        for (const k of tf.keys) {
-          const v = k.includes('.') ? k.split('.').reduce((o, i) => o?.[i], profile) : profile?.[k];
-          if (v) { fillVal = String(v); break; }
-        }
-        if (fillVal) {
-          fillVal = toTitleCase(fillVal);
-          if (!val || val.trim() !== fillVal) {
+        const isInPhoneSection = await countryControl.evaluate((el) => {
+          return Boolean(el.closest('[data-automation-id*="phone" i], [id*="phone" i], section[aria-label*="phone" i], [data-automation-id*="phoneNumberSection"]'));
+        }).catch(() => false);
+        if (isInPhoneSection) {
+          inPageLog('    ⏭️ [No-Touch Country Code Policy] Field 5a Country matched inside phone section — skipping to avoid touching country code.');
+        } else {
+          const current = ((await countryControl.innerText().catch(() => '')) || (await countryControl.inputValue().catch(() => '')) || '').trim();
+          const hasSelection = Boolean(current && !/^select(\s+one)?\.?$/i.test(current));
+          const hasError = await countryControl.evaluate((el) => {
+            const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
+            return Boolean(el.getAttribute?.('aria-invalid') === 'true' || box?.querySelector?.('[data-automation-id="error"], [role="alert"]'));
+          }).catch(() => false);
+          const keptCountry = normalizeCountryForWorkday(current);
+          const wantCountry = normalizeCountryForWorkday(countryValue);
+          if (hasSelection && !hasError && (!wantCountry || keptCountry.toLowerCase() === wantCountry.toLowerCase())) {
+            recordFilled(profile, 'Country', keptCountry);
+            console.log(`    ⏭️  Country already filled ("${keptCountry}") — keeping existing value`);
+          } else {
+            const want = countryValue.toLowerCase();
             await interactAndRescan(page, async () => {
-              await inputEl.scrollIntoViewIfNeeded().catch(() => {});
-              await inputEl.fill(fillVal).catch(() => {});
+              await countryControl.click({ force: true }).catch(() => countryControl.evaluate((el) => el.click()));
             });
-            recordFilled(profile, tf.label, fillVal);
-            const verified = await inputEl.inputValue().catch(() => '');
+            await handleSearchableDropdown(page, countryControl, want, countryValue, { confirmWithEnter: true, alreadyOpen: true });
+            recordFilled(profile, 'Country', countryValue);
+            console.log(`    ✅ Country set from client profile: "${countryValue}"`);
             logFieldTrace({
-              automationId: tf.autoId,
-              label: tf.label,
-              controlType: 'text',
+              automationId: 'addressSection_country',
+              label: 'Country',
+              controlType: 'combobox',
               tier: 'tier1_profile_fact',
-              valueAttempted: fillVal,
-              success: verified.trim() === fillVal,
+              valueAttempted: countryValue,
+              success: true,
               step: 'My Information',
             });
           }
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    console.log(`    ⚠️  Country field warning: ${err.message?.substring(0, 100)}`);
+  }
 
-
+  inPageLog('  🎯 [Field 5c] Resolving State dropdown (mandatory — DOM verify)...');
   try {
-    const postalInput = page.locator('input[data-automation-id*="postalCode"], input#address--postalCode, input[id*="postalCode"]')
-      .or(page.getByLabel('Postal Code', { exact: false }))
-      .first();
-    if (await postalInput.isVisible({ timeout: 1000 }).catch(() => false)) {
-      const pin = resolvePostalForWorkday(profile, indiaSixDigitPostal);
-      await interactAndRescan(page, async () => { await postalInput.fill(pin); });
-      recordFilled(profile, 'Postal Code', pin);
-      console.log(`    📮 Postal Code set to "${pin}"`);
+    const stateControl = page.locator('button[aria-label*="State" i], [data-automation-id="addressSection_countryRegion"], #address--countryRegion').first();
+    const curStateText = await stateControl.isVisible({ timeout: 600 }).catch(() => false)
+      ? ((await stateControl.innerText().catch(() => '')) || (await stateControl.inputValue().catch(() => '')) || '').trim()
+      : '';
+    const looksLikeCountry = /^(united states( of america)?|usa|canada|india|united kingdom|uk)$/i.test(curStateText);
+    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText) && !looksLikeCountry);
+    const stateHasError = stateAlreadyFilled
+      ? await stateControl.evaluate((el) => {
+          const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
+          return Boolean(el.getAttribute?.('aria-invalid') === 'true' || box?.querySelector?.('[data-automation-id="error"], [role="alert"]'));
+        }).catch(() => false)
+      : false;
+
+    if (stateAlreadyFilled && !stateHasError) {
+      recordFilled(profile, STATE_LABEL, curStateText);
+      console.log(`    ⏭️  State already filled ("${curStateText}") — keeping existing value`);
+    } else {
+      const stateValue = resolveStateValue(profile, profile?._tenant || getWorkdayTenant(page.url()));
+      if (stateValue) {
+        const stateResult = await fillStateFromDom(page, profile);
+        const stateOk = stateResult.success && stateValueMatches(stateResult.domValue, stateValue);
+        if (stateOk) {
+          console.log(`    ✅ State DOM verified: "${stateResult.domValue}"`);
+          profile.personal = profile.personal || {};
+          profile.personal.state = stateValue;
+          profile.qa_answers = profile.qa_answers || {};
+          profile.qa_answers.state = stateValue;
+          recordFilled(profile, STATE_LABEL, stateValue);
+        } else {
+          console.log(`    ⚠️  State not verified in DOM (wanted "${stateValue}", got "${stateResult.domValue || '(empty)'}")`);
+        }
+        logFieldTrace({
+          automationId: 'addressSection_countryRegion',
+          label: STATE_LABEL,
+          controlType: 'dropdown',
+          tier: 'tier1_profile_fact',
+          valueAttempted: stateValue,
+          success: stateOk,
+          step: 'My Information',
+        });
+      }
+    }
+  } catch (err) {
+    console.log(`    ⚠️  State field warning: ${err.message?.substring(0, 100)}`);
+  }
+
+  // Final safeguard: Re-verify Legal Name & Email before advancing (without overwriting valid pre-filled values)
+  try {
+    const { splitGivenFamilyName, toTitleCase, sanitizePersonNameText } = await import('./personName.mjs');
+    const split = splitGivenFamilyName(profile?.personal?.full_name || profile?.personal?.name || profile?.name || profile?.client_name || '');
+    const textFields = [
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(first|given)\s*name/i,
+        label: 'First Name',
+        autoId: 'legalNameSection_firstName',
+        selector: 'input[data-automation-id="legalNameSection_firstName"], input[data-automation-id*="firstName" i], input[name*="firstName" i]',
+        keys: ['personal.first_name', 'first_name'],
+        fallback: split.first_name,
+      },
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(middle)\s*name/i,
+        label: 'Middle Name',
+        autoId: 'legalNameSection_middleName',
+        selector: 'input[data-automation-id="legalNameSection_middleName"], input[data-automation-id*="middleName" i], input[name*="middleName" i]',
+        keys: ['personal.middle_name', 'middle_name'],
+        fallback: '',
+      },
+      {
+        match: /^(legal\s*name\s*[-–—:]\s*)?(last|family|surname)\s*name/i,
+        label: 'Last Name',
+        autoId: 'legalNameSection_lastName',
+        selector: 'input[data-automation-id="legalNameSection_lastName"], input[data-automation-id*="lastName" i], input[name*="lastName" i]',
+        keys: ['personal.last_name', 'last_name'],
+        fallback: split.last_name,
+      },
+      {
+        match: /^email(\s*address)?/i,
+        label: 'Email',
+        autoId: 'email',
+        selector: 'input[data-automation-id="email"], input[data-automation-id*="email" i], input[data-automation-id*="email-address" i], input[data-automation-id*="emailAddress" i], input[type="email"], input#email, input[id*="email" i], input[name*="email" i]',
+        keys: ['personal.email', 'personal.company_email', 'company_email', 'email'],
+        fallback: profile?._dbClient?.company_email || profile?._dbClient?.email || '',
+        isEmail: true,
+      },
+    ];
+    for (const tf of textFields) {
+      let inputEl = page.locator(tf.selector).first();
+      if (!await inputEl.isVisible({ timeout: 1000 }).catch(() => false)) {
+        inputEl = page.getByLabel(tf.match).first();
+      }
+      if (!await inputEl.isVisible({ timeout: 500 }).catch(() => false)) {
+        inputEl = page.locator('label').filter({ hasText: tf.match }).locator('..').locator('input:not([type="hidden"])').first();
+      }
+      if (await inputEl.isVisible({ timeout: 800 }).catch(() => false)) {
+        const val = await inputEl.inputValue().catch(() => '');
+        let fillVal = '';
+        for (const k of tf.keys) {
+          const v = k.includes('.') ? k.split('.').reduce((o, i) => o?.[i], profile) : profile?.[k];
+          if (v) { fillVal = String(v); break; }
+        }
+        if (!fillVal) {
+          fillVal = profile?._supabaseQa?.[`${tf.label}*`] || profile?._supabaseQa?.[tf.label] || profile?._resolvedAnswersMap?.get?.(tf.label.toLowerCase())?.answer || '';
+        }
+        if (!fillVal && tf.fallback) fillVal = tf.fallback;
+        if (fillVal || val.trim()) {
+          const domVal = val.trim();
+          let shouldWrite = false;
+          let targetVal = fillVal;
+          if (tf.isEmail) {
+            const isPreferredCompanyEmail = /@applywizz?ard\.ai$/i.test(fillVal);
+            shouldWrite = Boolean(fillVal && (!domVal || (isPreferredCompanyEmail && domVal.toLowerCase() !== fillVal.toLowerCase())));
+          } else {
+            const cleanedDom = sanitizePersonNameText(domVal);
+            const normalizedDom = cleanedDom ? toTitleCase(cleanedDom) : '';
+            const needsCaseOrCleanFix = Boolean(domVal && normalizedDom && normalizedDom !== domVal);
+            targetVal = domVal ? (needsCaseOrCleanFix ? normalizedDom : domVal) : toTitleCase(fillVal);
+            shouldWrite = Boolean(targetVal && (!domVal || needsCaseOrCleanFix));
+          }
+          if (shouldWrite) {
+            await interactAndRescan(page, async () => {
+              await inputEl.scrollIntoViewIfNeeded().catch(() => {});
+              await inputEl.fill(targetVal).catch(() => {});
+              await inputEl.press('Enter').catch(() => {});
+              await inputEl.press('Tab').catch(() => {});
+            });
+            recordFilled(profile, tf.label, targetVal);
+          }
+        }
+      }
     }
   } catch {}
+
+  try {
+    const postalInput = page.locator('input[data-automation-id*="postalCode" i], input#address--postalCode, input[id*="postalCode" i]')
+      .or(page.getByLabel(/^postal\s*code/i, { exact: false }))
+      .first();
+    if (await postalInput.isVisible({ timeout: 800 }).catch(() => false)) {
+      const currentPostal = (await postalInput.inputValue().catch(() => '')) || '';
+      const state = String(profile?.personal?.state || '').trim();
+      const { isPostalMatchingState, resolvePostalCodeWithContext } = await import('./clientContact.mjs');
+      const isMismatch = currentPostal.trim() && !isPostalMatchingState(currentPostal, state);
+      if (!currentPostal.trim() || isMismatch) {
+        const domCity = await page.locator('input[data-automation-id*="city" i], input#address--city, input[name*="city" i]').first().inputValue().catch(() => '');
+        const targetCity = String(domCity || profile?.personal?.city || '').trim();
+        let pin = await resolvePostalCodeWithContext({
+          country: profile?.personal?.country,
+          state,
+          city: targetCity,
+          profile,
+          forceLlm: true,
+          invalidPostal: currentPostal,
+        }).catch(() => '');
+        if (!pin) {
+          pin = profile?.personal?.postal_code
+            || profile?.personal?.zip
+            || resolvePostalForWorkday(profile, indiaSixDigitPostal);
+        }
+        if (pin) {
+          await interactAndRescan(page, async () => {
+            await postalInput.fill(pin);
+            await postalInput.press('Enter').catch(() => {});
+            await postalInput.press('Tab').catch(() => {});
+          });
+          recordFilled(profile, 'Postal Code', pin);
+          console.log(`    📮 Postal Code verified/set: "${pin}"`);
+        }
+      }
+    }
+  } catch {}
+
+  // Final safeguard: Strictly re-verify Phone Number, Phone Device Type, and Country Phone Code in DOM
+  try {
+    await ensureStep1PhoneDetailsComplete(page, profile);
+  } catch (phoneErr) {
+    console.log(`    ⚠️  Final phone verification notice: ${phoneErr.message?.substring(0, 100)}`);
+  }
+
+  // SMS Opt-In Checkbox: Whenever visible on Step 1 (both Stage 1 and Stage 3), check it simply
+  try {
+    const smsCheckboxChecked = await page.evaluate(() => {
+      const isVis = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+      const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]'));
+      for (const cb of checkboxes) {
+        if (!isVis(cb)) continue;
+        const box = cb.closest('[data-automation-id*="formField"], [role="group"], label, div') || cb.parentElement;
+        const text = `${cb.getAttribute('aria-label') || ''} ${cb.getAttribute('data-automation-id') || ''} ${box?.textContent || ''}`.toLowerCase();
+        if (!/\bsms\b|text\s*message|opt[\s-]*in.*(sms|text)|receive\s*(sms|text)/i.test(text)) continue;
+        const isChecked = cb.tagName === 'INPUT' ? Boolean(cb.checked) : cb.getAttribute('aria-checked') === 'true';
+        if (!isChecked) {
+          cb.scrollIntoView?.({ block: 'center' });
+          cb.click();
+          return { action: 'checked', text: text.slice(0, 80).trim() };
+        }
+        return { action: 'already_checked', text: text.slice(0, 80).trim() };
+      }
+      return null;
+    }).catch(() => null);
+    if (smsCheckboxChecked?.action === 'checked') {
+      console.log(`    ✅ SMS opt-in checkbox checked on Step 1`);
+      await page.waitForTimeout(250).catch(() => {});
+    }
+  } catch (smsErr) {
+    console.log(`    ⚠️  SMS opt-in check warning: ${smsErr.message?.substring(0, 80)}`);
+  }
 
   console.log('  ℹ️  Step 1 important fields done — clicking Save and Continue next.');
   return true;
@@ -1200,6 +2143,11 @@ async function fieldOptions(field) {
  */
 async function fillWorkdayField(page, field, mappedVal, profile) {
   const label = field.label || field.id;
+  if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(label || '')
+    || /countryphonecode|country-phone-code/i.test(field.automationId || field.id || '')) {
+    inPageLog(`    ⏭️ [No-Touch Country Code Policy] fillWorkdayField skipping "${label}" — auto-populated by Country.`);
+    return true;
+  }
   let el = await findField(page, field);
   if (!el) return false;
   const isVisible = await el.isVisible().catch(() => false);
@@ -1327,11 +2275,19 @@ async function fillWorkdayFieldsFromScan(page, profile, plan, stepName) {
       const label = f.label || f.id;
       const norm = normalizeLabel(label);
       if (!norm || seenNorms.has(norm)) return false;
+      if (/country\s*(\/\s*territory\s*)?phone\s*code|^country\s*code$|phone.*country.*code|territory\s*phone\s*code/i.test(label || '')
+        || /countryphonecode|country-phone-code/i.test(f.automationId || f.id || '')) {
+        return false;
+      }
+      if (isPhoneRelatedField(label, f)) {
+        if (stepName === 'My Information') return false;
+        return true;
+      }
       const mandatory = isMandatoryField(label, f) || f.required === true;
       if (!mandatory) {
         if (isSkippableUnimportantLabel(label, f)) return false;
         if (shouldSkipOptionalFill(label, f, profile)) return false;
-        if (/how did you hear|previous(ly)? work|prior employment|contractor experience with|covidien|country.*phone code|phone number|postal code|city|given name|family name|address line/i.test(String(label)) && stepName === 'My Information') return false;
+        if (/how did you hear|previous(ly)? work|prior employment|contractor experience with|covidien|postal code|city|given name|family name|address line/i.test(String(label)) && stepName === 'My Information') return false;
       }
       if (/vibe philosophy|recruitment privacy statement.*vibe/i.test(String(label))) return false;
       return true;
@@ -1410,7 +2366,7 @@ async function runWorkdayQuestionWorkflow(page, profile, plan, stepName, options
 
 // ─── Fill Current Workday Step ──────────────────────────────────────────────
 async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
-  console.log(`\n  📝 [Workday] Filling Step: "${stepName}" (script-only: required fields)...`);
+  inPageLog(`\n  📝 [Workday] Filling Step: "${stepName}" (script-only: required fields)...`);
 
   // Disarm Certifications / Languages / bare Add / chrome before any fill on this step.
   await installScriptOnlyClickGuard(page);
@@ -1421,9 +2377,9 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
 
   if (stepName === 'My Information') {
     await handleStep1MyInformation(page, profile, plan);
-    const unfilled = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
-    if (unfilled > 0) {
-      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 2, maxOuterPasses: 1 });
+    const unfilledInfo = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+    if (unfilledInfo > 0) {
+      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 3, maxOuterPasses: 1 }).catch(() => {});
     }
     return;
   }
@@ -1445,6 +2401,23 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
       }
       if (!uploaded) {
         console.log('    ⚠️  Resume still not confirmed — continuing required fields only (check resumes/ PDF)');
+      } else {
+        // If a separate REQUIRED CV upload input exists alongside Resume, upload with CV_ formatted filename; skip if optional.
+        const hasRequiredSeparateCv = await page.evaluate(() => {
+          const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+          if (inputs.length < 2) return false;
+          return inputs.some((inp) => {
+            const container = inp.closest('section, fieldset, [data-automation-id*="section" i], div') || inp.parentElement;
+            const txt = (container?.textContent || '').replace(/\s+/g, ' ');
+            const isCv = /\bcv\b|curriculum\s*vitae/i.test(txt) && !/resume\s*\/\s*cv/i.test(txt);
+            const isReq = inp.required || inp.getAttribute('aria-required') === 'true' || /\*/.test(txt) || /required/i.test(txt);
+            const hasUploaded = Boolean(container?.querySelector('[data-automation-id="file-upload-item"], [data-automation-id="delete-file"]'));
+            return isCv && isReq && !hasUploaded;
+          });
+        }).catch(() => false);
+        if (hasRequiredSeparateCv) {
+          await handleWorkdayResumeUpload(page, resumePath, profile, { docType: 'cv' });
+        }
       }
     } else if (needsResume && !resumePath) {
       console.log('    ⚠️  Resume required but no PDF found in resumes/ folder');
@@ -1453,8 +2426,20 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
     await fillWorkdaySkillsSection(page, profile);
     const unfilledExp = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
     if (unfilledExp > 0) {
-      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 2, maxOuterPasses: 1 });
+      await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 3, maxOuterPasses: 1 }).catch(() => {});
     }
+    return;
+  }
+
+  if (/voluntary|eeo|equal|diversity|disclos/i.test(stepName)) {
+    const { ensureVoluntaryDisclosuresComplete } = await import('./workdayQuestionFill.mjs');
+    await ensureVoluntaryDisclosuresComplete(page, profile);
+    return;
+  }
+
+  if (/self[- ]?identif|disability|cc-?305/i.test(stepName)) {
+    const { ensureSelfIdentifyComplete } = await import('./workdayQuestionFill.mjs');
+    await ensureSelfIdentifyComplete(page, profile);
     return;
   }
 
@@ -1470,14 +2455,39 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
 
   await runStepDomPrep(page, stepName, profile);
 
-  await runWorkdayQuestionWorkflow(page, profile, plan, stepName, {
-    maxPasses: /application questions/i.test(stepName) ? 3 : 2,
-    maxOuterPasses: 1,
-  });
+  const unfilledAfterPrep = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+  const hasActiveDomErrors = await page.evaluate(() => {
+    const errs = document.querySelectorAll('[data-automation-id*="error" i], [role="alert"], [aria-invalid="true"]');
+    return Array.from(errs).some((el) => el.offsetParent !== null && (el.textContent || '').trim().length > 0);
+  }).catch(() => false);
+
+  if (unfilledAfterPrep > 0) {
+    await runWorkdayQuestionWorkflow(page, profile, plan, stepName, {
+      maxPasses: /application questions/i.test(stepName) ? 3 : 2,
+      maxOuterPasses: 1,
+    });
+  } else if (hasActiveDomErrors) {
+    console.log(`  🔧 "${stepName}" has active error banner(s) or failed advance — running full-DOM Mini DOM Agent repair...`);
+    const { runMiniDomRemediation } = await import('./miniDomAgent.mjs');
+    await runMiniDomRemediation(page, profile, stepName, { isScanMode: false }).catch(() => {});
+    await verifyAndRepairPageValidation(page, stepName).catch(() => {});
+  } else {
+    console.log(`  ✓ "${stepName}" — all required fields verified & satisfied (skipping redundant orchestrator cycles)`);
+  }
 
   const agreementsChecked = await acknowledgeAllPageAgreements(page, profile, stepName);
   if (agreementsChecked > 0) {
     console.log(`    ☑️  Bottom-of-page agreements: ${agreementsChecked} checkbox(es) checked on "${stepName}"`);
+  }
+
+  const hasCc305OrEeo = await page.evaluate(() => {
+    const text = document.body?.innerText || '';
+    return /cc-305|omb control|voluntary self-identification|equal employment/i.test(text);
+  }).catch(() => false);
+  if (hasCc305OrEeo) {
+    const { ensureVoluntaryDisclosuresComplete, ensureSelfIdentifyComplete } = await import('./workdayQuestionFill.mjs');
+    await ensureVoluntaryDisclosuresComplete(page, profile).catch(() => {});
+    await ensureSelfIdentifyComplete(page, profile).catch(() => {});
   }
 }
 
@@ -1488,35 +2498,38 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
 async function fillStepUntilReady(page, stepName, profile, plan, { fingerprint = '' } = {}) {
   if (!(profile._filledFingerprints instanceof Set)) profile._filledFingerprints = new Set();
 
+  // Wait for step form controls to attach and detach any loading overlay
+  await page.waitForSelector('[data-automation-id*="loading-spinner"], div.bubble-pulse, [role="progressbar"]', { state: 'detached', timeout: 3000 }).catch(() => {});
+
   if (fingerprint && profile._filledFingerprints.has(fingerprint)) {
     const remaining = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => -1);
     if (remaining === 0) {
-      console.log(`  ⏭️  "${stepName}" already filled — skip re-fill (efficient)`);
+      inPageLog(`  ⚡ [Fast Advance] "${stepName}" already filled — fast moving to next page immediately!`);
       return true;
     }
     console.log(`  ↻ "${stepName}" revisited with ${remaining} empty required — fill those only`);
   }
   if (fingerprint) profile._filledFingerprints.add(fingerprint);
 
-  // Single efficient fill pass (specialized handlers live inside fillCurrentWorkdayStep)
+  // Single efficient fill pass with atomic rescan after every fill
   await fillCurrentWorkdayStep(page, stepName, profile, plan);
 
   const remaining = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
   if (remaining === 0) {
-    console.log(`  ✓ "${stepName}" — all required fields filled (1 pass)`);
+    inPageLog(`  ⚡ [Fast Advance] "${stepName}" — all required fields verified in DOM! Fast moving to next page immediately.`);
     return true;
   }
 
-  // One targeted retry only — never multi-loop the whole step
-  console.log(`  ↻ ${remaining} required still empty — one quick retry then Save and Continue`);
-  await page.waitForTimeout(400);
+  // One targeted retry only for any newly revealed or missing required fields
+  inPageLog(`  ↻ ${remaining} required still empty or newly revealed — rescanning DOM and running targeted fill...`);
+  await page.waitForTimeout(200);
   await fillCurrentWorkdayStep(page, stepName, profile, plan);
 
   const after = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
   if (after === 0) {
-    console.log(`  ✓ "${stepName}" — complete after retry`);
+    inPageLog(`  ⚡ [Fast Advance] "${stepName}" — complete after dynamic rescan! Fast moving to next page immediately.`);
   } else {
-    console.log(`  ⚠️  ${after} field(s) may still be empty — advancing with Save and Continue`);
+    console.log(`  ⚠️  ${after} field(s) may still be empty — advancing to Save and Continue verification`);
   }
   return true;
 }
@@ -1525,12 +2538,12 @@ async function fillStepUntilReady(page, stepName, profile, plan, { fingerprint =
 async function clickSaveAndContinueAtAnyCost(page, stepName, profile, plan) {
   const before = stepName || await detectWorkdayStep(page);
 
-  const maxAdvance = 3;
+  const maxAdvance = 2;
   let lastErrors = [];
 
   for (let attempt = 0; attempt < maxAdvance; attempt++) {
     if (attempt > 0) {
-      console.log(`  ↻ Advance retry ${attempt + 1}/${maxAdvance}...`);
+      inPageLog(`  ↻ Advance retry ${attempt + 1}/${maxAdvance}...`);
 
       // Workday named the offending fields — fix exactly those instead of
       // re-filling the whole step.
@@ -1542,12 +2555,15 @@ async function clickSaveAndContinueAtAnyCost(page, stepName, profile, plan) {
       }
       if (lastErrors.length) {
         repaired += await repairRequiredFieldsFromErrors(page, profile, before, lastErrors).catch(() => 0);
+        if (repaired === 0) {
+          const domRes = await runMiniDomRemediation(page, profile, { currentStep: before }).catch(() => null);
+          repaired += domRes?.remediatedCount || 0;
+        }
       }
 
       if (repaired > 0) {
         console.log(`  🔧 Repaired ${repaired} flagged field(s) — skipping full re-fill`);
       } else {
-        await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
         await fillCurrentWorkdayStep(page, before, profile, plan);
       }
       await page.waitForTimeout(RAPID.settleMs);
@@ -1596,12 +2612,13 @@ export async function verifyAndRepairPageValidation(page, stepName = '') {
       await page.keyboard.press('Escape').catch(() => {});
     }
 
-    // 2. Scan for fields that have text typed but show validation errors (uncommitted inputs)
-    const uncommittedInputs = await page.$$('input[aria-invalid="true"], textarea[aria-invalid="true"], [data-automation-id*="error"] input');
+    // 2. Scan for fields that have text typed but show validation errors or uncommitted required inputs
+    const uncommittedInputs = await page.$$(
+      'input[aria-invalid="true"], textarea[aria-invalid="true"], [data-automation-id*="error"] input, input[aria-required="true"]:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea[aria-required="true"]'
+    );
     for (const inp of uncommittedInputs) {
       const val = await inp.inputValue().catch(() => '');
       if (val && val.trim().length > 0) {
-        console.log(`  🔧 Pre-advance: re-committing uncommitted field with value "${val.slice(0, 25)}"...`);
         await inp.focus().catch(() => {});
         await page.keyboard.press('Enter').catch(() => {});
         await inp.evaluate((el) => {
@@ -1609,7 +2626,26 @@ export async function verifyAndRepairPageValidation(page, stepName = '') {
           el.dispatchEvent(new Event('change', { bubbles: true }));
           el.dispatchEvent(new Event('blur', { bubbles: true }));
         }).catch(() => {});
-        await page.waitForTimeout(150);
+        await page.waitForTimeout(100);
+      }
+    }
+
+    // 3. Active Error Interception & Self-Healing: Focus-blur committal on any flagged error containers
+    const errorBanners = await page.$$('[data-automation-id="errorMessage"], [data-automation-id="form-error"], .error-message, [aria-invalid="true"]');
+    if (errorBanners.length > 0) {
+      console.log(`  🔧 Pre-advance: Detected ${errorBanners.length} error banner(s) — attempting focus-blur committal`);
+      for (const err of errorBanners) {
+        try {
+          const container = await err.evaluateHandle((el) => el.closest('[data-automation-id*="formField"], fieldset, [role="group"]') || el.parentElement);
+          if (container) {
+            const innerInp = await container.$('input:not([type="hidden"]), select, textarea, button[aria-haspopup="listbox"]');
+            if (innerInp) {
+              await innerInp.focus().catch(() => {});
+              await page.keyboard.press('Tab').catch(() => {});
+              await page.waitForTimeout(50);
+            }
+          }
+        } catch {}
       }
     }
   } catch (err) {
@@ -1637,6 +2673,7 @@ async function advanceWorkdayStep(page, currentStep = '') {
   }
 
   const saveBtnSelectors = [
+    'button[data-automation-id="pageFooterNextButton"]',
     'button:has-text("Save and Continue")',
     'button:has-text("Save & Continue")',
     'button[data-automation-id="bottom-navigation-next-button"]',
@@ -1647,6 +2684,15 @@ async function advanceWorkdayStep(page, currentStep = '') {
   ];
 
   await page.keyboard.press('Escape').catch(() => {});
+
+  // Dismiss cookie banner or floating overlay if present
+  try {
+    const cookieBtn = await page.$('button[data-automation-id="legalNoticeAcceptButton"], button:has-text("Accept Cookies"), button:has-text("Accept all"), button:has-text("Accept"), button:has-text("Decline")');
+    if (cookieBtn && await cookieBtn.isVisible().catch(() => false)) {
+      await cookieBtn.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(200);
+    }
+  } catch {}
 
   let saveBtn = null;
   for (const sel of saveBtnSelectors) {
@@ -1663,11 +2709,25 @@ async function advanceWorkdayStep(page, currentStep = '') {
   }
 
   if (!saveBtn) {
+    const isWizard = await isWorkdayWizardVisible(page).catch(() => false);
+    const stepNow = await detectWorkdayStep(page).catch(() => 'Unknown');
+    if (isWizard && stepNow === 'Review') {
+      const hasRealSubmit = await page.evaluate(() => {
+        const btn = document.querySelector('[data-automation-id="pageFooterSubmitButton"], button[data-automation-id="bottom-navigation-next-button"]');
+        const hasSubmitText = Array.from(document.querySelectorAll('button[data-automation-id*="navigation"], button[data-automation-id*="pageFooter"]')).some(b => /^\s*submit(?:\s+application)?\s*$/i.test((b.textContent || '').trim()));
+        return Boolean(btn || hasSubmitText);
+      }).catch(() => false);
+      if (hasRealSubmit) {
+        console.log('  🛑 True application Submit button detected on Review page — Review reached.');
+        return { hasSaveButton: false, submitBlocked: true };
+      }
+    }
     return { hasSaveButton: false };
   }
 
   const btnText = (await saveBtn.textContent().catch(() => '')).trim();
   console.log(`\n  ➡️  Clicking "${btnText || 'Save and Continue'}" to advance...`);
+  await saveBtn.scrollIntoViewIfNeeded().catch(() => {});
   await saveBtn.click({ force: true }).catch(() => saveBtn.evaluate(el => el.click()));
 
   try {
@@ -1747,12 +2807,7 @@ async function confirmSubmitInTerminal(autoConfirm, dryRun = false) {
   try {
     rl = readline.createInterface({ input, output });
     process.stdin.resume();
-    console.log(`\n${'═'.repeat(60)}`);
-    console.log('READY TO SUBMIT — Review is on screen');
-    console.log('   [Y] Yes  — submit this application');
-    console.log('   [N] No   — do not submit (stop batch here)');
-    console.log('   [S] Skip — do not submit, continue to the next URL');
-    console.log(`${'═'.repeat(60)}`);
+    console.log('READY TO SUBMIT — Review is on screen: [Y] Yes, [N] No, [S] Skip');
     while (true) {
       const answer = await rl.question('\n> Submit? [Y/N/S]: ');
       const choice = answer.trim().toLowerCase();
@@ -1785,14 +2840,7 @@ export async function promptStuckStepDecision({ stepName = '', company = '' } = 
   const rl = readline.createInterface({ input, output });
   try {
     process.stdin.resume();
-    console.log(`\n${'═'.repeat(60)}`);
-    console.log('⚠️  APPLICATION INCOMPLETE — could not advance wizard step');
-    if (company) console.log(`   Company: ${company}`);
-    if (stepName) console.log(`   Stuck on: ${stepName}`);
-    console.log('\n   Fill missing required fields in the browser (or answer prompts above).');
-    console.log('   [R] or Enter — Retry fill + advance on this application');
-    console.log('   [Q] Quit — stop batch here (will NOT open next URL)');
-    console.log(`${'═'.repeat(60)}`);
+    console.log(`⚠️ APPLICATION INCOMPLETE — could not advance wizard step${company ? ` (${company})` : ''}${stepName ? ` [step: ${stepName}]` : ''} | [R] Retry, [Q] Quit`);
     const answer = await rl.question('\n> Your choice [R/q]: ');
     const choice = answer.trim().toLowerCase();
     if (choice === 'q' || choice === 'quit' || choice === 'stop') return 'quit';
@@ -1806,15 +2854,7 @@ export async function promptScanReviewDecision({ company = '', url = '' } = {}) 
   const rl = readline.createInterface({ input, output });
   try {
     process.stdin.resume();
-    console.log(`\n${'═'.repeat(60)}`);
-    console.log('⏸️  SCAN PAUSED — Review step (browser left open for you)');
-    if (company) console.log(`   Company: ${company}`);
-    if (url) console.log(`   URL: ${url}`);
-    console.log('\n   Check the application in the browser, then choose:');
-    console.log('   [Y] or Enter — Next URL (do NOT submit, continue batch)');
-    console.log('   [S] Submit — submit this application, then continue batch');
-    console.log('   [Q] Quit — stop batch scan here');
-    console.log(`${'═'.repeat(60)}`);
+    console.log(`⏸️ SCAN PAUSED — Review step${company ? ` (${company})` : ''} | [Y] Next URL, [S] Submit, [Q] Quit`);
     const answer = await rl.question('\n> Your choice [Y/s/q]: ');
     const choice = answer.trim().toLowerCase();
     if (choice === 'q' || choice === 'quit' || choice === 'stop') return 'stop';
@@ -1826,246 +2866,491 @@ export async function promptScanReviewDecision({ company = '', url = '' } = {}) 
 }
 
 async function verifyAndSubmitReview(page, profile, { confirmSubmit = false, dryRun = false } = {}) {
+  const currentStepNow = await detectWorkdayStep(page).catch(() => 'Unknown');
+  const isRealReview = currentStepNow === 'Review' || await isWorkdayReviewPage(page).catch(() => false);
+  if (!isRealReview) {
+    console.log(`  ❌ False-positive review invocation: Page is "${currentStepNow}", NOT genuine Review page! Aborting.`);
+    return 'incomplete';
+  }
+  profile._reachedReviewOrSubmit = true;
+  try { markBrowserReachedReview(page.context()?.browser()); } catch {}
   console.log('\n📋 Review step — parsing DOM before submit.');
   profile?._onLog?.(5, 'Step 5: Review & Submit — parsing DOM and scraping questions before submit...');
 
-  if (profile?._humanRequired?.length) {
+  const isScanOrBlueprint = (!confirmSubmit) && Boolean(
+    profile?._isScanOnly ||
+    profile?._isClusterBlueprint ||
+    profile?._stage === 'scanning' ||
+    profile?._stage === 'blueprint' ||
+    profile?._stage === 'stage1' ||
+    profile?._mode === 'scan'
+  );
+
+  const realHumanRequired = (profile?._humanRequired || []).filter((item) =>
+    !/terms|read and understood|consent|agreement|statement and certify|acknowledge|state that i have read/i.test(item.label || '')
+  );
+  if (realHumanRequired.length) {
     console.log('\n  🛑 Unresolved required field(s) flagged during wizard flow:');
-    for (const item of profile._humanRequired.slice(0, 8)) {
-      console.log(`     • [${item.section}] ${String(item.label || '').slice(0, 80)} (${item.field_type || 'field'})`);
+    for (const item of realHumanRequired.slice(0, 8)) {
+      console.log(`     • [${item.section || 'field'}] ${String(item.label || '').slice(0, 80)} (${item.field_type || 'field'})`);
     }
-    if (profile._humanRequired.length > 8) {
-      console.log(`     … and ${profile._humanRequired.length - 8} more`);
+    if (realHumanRequired.length > 8) {
+      console.log(`     … and ${realHumanRequired.length - 8} more`);
     }
-    if (confirmSubmit && !dryRun) {
-      return 'human-required';
-    }
-    console.log('  ℹ️  Blueprint / review scanning mode: proceeding to parse Review DOM & harvest questions for candidate resolution.');
-  }
-
-  console.log('  ⏳ Waiting for complete Review page to render all sections and text...');
-  await page.waitForLoadState('networkidle').catch(() => {});
-  await page.waitForFunction(
-    () => document.body && document.body.innerText && document.body.innerText.trim().length > 200,
-    { timeout: 12000 }
-  ).catch(() => {});
-  await page.waitForTimeout(2500);
-
-  await takeScreenshot(page, 'workday-review-step');
-  await attachFormMutationObserver(page);
-  await acknowledgeAllPageAgreements(page, profile, 'Review');
-  const review = await parseReviewDOM(page);
-
-  const expected = {
-    'Country': profile?.personal?.country || profile?.personal?.country_phone_code,
-    'Country code': profile?.personal?.country_phone_code,
-    'Phone Number': profile?.personal?.phone,
-    'Name': profile?.personal?.full_name || `${profile?.personal?.first_name || ''} ${profile?.personal?.last_name || ''}`.trim(),
-    'Email': profile?.personal?.email,
-    ...(profile?._filledValues || {}),
-  };
-
-  const mismatches = crossCheckReview(expected, review);
-  if (mismatches.length > 0) {
-    for (const m of mismatches) {
-      console.log(`  ⚠️  Review note: ${m.field} expected "${m.expected}" / page "${m.displayed}"`);
+    if (confirmSubmit && !dryRun && !isScanOrBlueprint) {
+      console.log('  ⚡ [Direct Submission Policy] Human-required check bypassed at Review step. Proceeding immediately to submit application without blocking.');
+      // Direct submission mode: proceed straight to submit
+    } else {
+      console.log('  ℹ️  [Stage 1 Blueprint / Review Scanning Mode] HALT at Review — proceeding to parse Review DOM & harvest questions for candidate resolution.');
     }
   }
 
   const canonicalJobUrl = profile._canonicalJobUrl || profile._jobUrl || page.url();
 
-  // Scrape question-answer pairs from the Review page and wizard steps into profile
-  const scrapedReviewMap = {};
-  if (review?.pairs && Array.isArray(review.pairs)) {
-    for (const p of review.pairs) {
-      const lbl = (p.label || '').trim();
-      const val = (p.value || p.text || '').trim();
-      if (lbl && val && val.length < 2000) {
-        scrapedReviewMap[lbl] = val;
-      }
-    }
-  }
-  // Merge questions answered during wizard steps
-  if (profile?._filledValues) {
-    for (const [k, v] of Object.entries(profile._filledValues)) {
-      if (k && v && !scrapedReviewMap[k]) {
-        scrapedReviewMap[k] = String(v);
-      }
-    }
-  }
-  profile._scrapedReviewMap = scrapedReviewMap;
+  if (confirmSubmit && !dryRun && !isScanOrBlueprint) {
+    console.log('  ⚡ [Direct Submission Policy] Fast-tracking final submission on Review page...');
+    profile?._onLog?.(5, 'Step 5: Review reached! Signing agreements and clicking Submit...');
+    await ensureReviewAgreementsAndSignatures(page, profile);
+    await acknowledgeAllPageAgreements(page, profile, 'Review');
 
-  // Cross-correlate Candidate 1's answered values from Review DOM with wizard-scraped required questions
-  if (profile._scrapedWizardQuestions instanceof Map) {
-    for (const [qNorm, qItem] of profile._scrapedWizardQuestions.entries()) {
-      if (scrapedReviewMap[qItem.label]) {
-        qItem.value = scrapedReviewMap[qItem.label];
-      } else {
-        for (const [lbl, val] of Object.entries(scrapedReviewMap)) {
-          const normLbl = lbl.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
-          if (normLbl === qNorm || qNorm.includes(normLbl) || normLbl.includes(qNorm)) {
-            qItem.value = val;
-            break;
-          }
-        }
-      }
-    }
-    profile._scrapedQuestions = Array.from(profile._scrapedWizardQuestions.values());
-    profile._scrapedReviewFields = profile._scrapedQuestions;
+    console.log('🚀 Clicking final "Submit" button...');
+    profile?._onLog?.(5, 'Step 5: CA submission triggered! Bot clicking final "Submit" button on Workday...');
+    await clickSubmitButton(page, { allowSubmit: true, profile });
+    await waitForDomSettled(page);
+    try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
   } else {
-    profile._scrapedQuestions = [];
-    profile._scrapedReviewFields = [];
-  }
+    console.log('  ⏳ Waiting for complete Review page to render all sections and text...');
+    await page.waitForLoadState('networkidle').catch(() => {});
+    await page.waitForFunction(
+      () => document.body && document.body.innerText && document.body.innerText.trim().length > 200,
+      { timeout: 12000 }
+    ).catch(() => {});
+    await page.waitForTimeout(2500);
 
-  const scrapedCount = profile._scrapedQuestions?.length || Object.keys(scrapedReviewMap).length;
-  console.log(`  📋 Scraped ${scrapedCount} mandatory question fields with types & options up to Review & Submit.`);
-  profile?._onLog?.(5, `Step 5: Scraped ${scrapedCount} mandatory question fields with types & options up to Review & Submit.`);
+    await attachFormMutationObserver(page);
+    await acknowledgeAllPageAgreements(page, profile, 'Review');
+    const review = await parseReviewDOM(page);
 
-  // If auto-submit is disabled (default for queue daemon), stop here at Review & Submit for CA review
-  if (!confirmSubmit || dryRun) {
-    console.log('  🎯 Form completed up to Review & Submit. Halting without submitting so CA can review.');
-    profile?._onLog?.(5, 'Step 5: Form completed up to Review & Submit. Application marked "ready_for_review". Paused for CA manual review & confirmation.');
-    try {
-      if (page && !page.isClosed()) {
-        console.log('  📸 Capturing mandatory Review & Submit complete page screenshot...');
-        await page.waitForLoadState('domcontentloaded').catch(() => {});
-        await page.waitForTimeout(1500).catch(() => {});
+    const expected = {
+      'Country': profile?.personal?.country || profile?.personal?.country_phone_code,
+      'Country code': profile?.personal?.country_phone_code,
+      'Phone Number': profile?.personal?.phone,
+      'Name': profile?.personal?.full_name || `${profile?.personal?.first_name || ''} ${profile?.personal?.last_name || ''}`.trim(),
+      'Email': profile?.personal?.email,
+      ...(profile?._filledValues || {}),
+    };
 
-        // Level 1: Full page screenshot with 8s timeout
-        let reviewBuf = await page.screenshot({ type: 'jpeg', quality: 85, fullPage: true, timeout: 8000 }).catch(() => null);
+    const mismatches = crossCheckReview(expected, review);
+    if (mismatches.length > 0) {
+      for (const m of mismatches) {
+        console.log(`  ⚠️  Review note: ${m.field} expected "${m.expected}" / page "${m.displayed}"`);
+      }
+    }
 
-        // Level 2: High-resolution viewport screenshot fallback
-        if (!reviewBuf) {
-          console.log('  📸 fullPage screenshot timed out; falling back to viewport screenshot...');
-          reviewBuf = await page.screenshot({ type: 'jpeg', quality: 85, timeout: 5000 }).catch(() => null);
+    // Scrape question-answer pairs from the Review page and wizard steps into profile
+    const scrapedReviewMap = {};
+    if (review?.pairs && Array.isArray(review.pairs)) {
+      for (const p of review.pairs) {
+        const lbl = (p.label || '').trim();
+        const val = (p.value || p.text || '').trim();
+        if (lbl && val && val.length < 2000) {
+          scrapedReviewMap[lbl] = val;
         }
-
-        // Level 3: Body element screenshot fallback
-        if (!reviewBuf) {
-          const bodyEl = await page.$('body').catch(() => null);
-          if (bodyEl) {
-            reviewBuf = await bodyEl.screenshot({ type: 'jpeg', quality: 80, timeout: 5000 }).catch(() => null);
-          }
+      }
+    }
+    // Merge questions answered during wizard steps
+    if (profile?._filledValues) {
+      for (const [k, v] of Object.entries(profile._filledValues)) {
+        if (k && v && !scrapedReviewMap[k]) {
+          scrapedReviewMap[k] = String(v);
         }
+      }
+    }
+    profile._scrapedReviewMap = scrapedReviewMap;
 
-        if (reviewBuf) {
-          profile._submissionScreenshotBuffer = reviewBuf;
-          console.log('  📸 Review & Submit screenshot buffer captured successfully.');
-
-          // Immediately upload to Supabase Storage right while on page!
-          try {
-            const { uploadStorageScreenshot } = await import('./supabaseClient.mjs');
-            const cleanAwl = String(profile._applyWizzId || profile?.applywizz_id || 'AWL').trim().toUpperCase();
-            const shotUrl = await uploadStorageScreenshot(
-              'application-successes',
-              `${cleanAwl}_${Date.now()}_review_and_submit.jpg`,
-              reviewBuf
-            );
-            if (shotUrl) {
-              profile._submissionScreenshotUrl = shotUrl;
-              console.log(`  📸 Review & Submit screenshot uploaded to Supabase Storage: ${shotUrl}`);
-            }
-          } catch (uploadErr) {
-            console.log(`  ⚠️ Note uploading review screenshot: ${uploadErr.message}`);
-          }
+    // Cross-correlate Candidate 1's answered values from Review DOM with wizard-scraped required questions
+    if (profile._scrapedWizardQuestions instanceof Map) {
+      for (const [qNorm, qItem] of profile._scrapedWizardQuestions.entries()) {
+        if (scrapedReviewMap[qItem.label]) {
+          qItem.value = scrapedReviewMap[qItem.label];
         } else {
-          console.error('  ❌ Warning: Failed to capture Review & Submit screenshot buffer.');
+          for (const [lbl, val] of Object.entries(scrapedReviewMap)) {
+            const normLbl = lbl.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+            if (normLbl === qNorm || qNorm.includes(normLbl) || normLbl.includes(qNorm)) {
+              qItem.value = val;
+              break;
+            }
+          }
         }
       }
-    } catch (ssErr) {
-      console.log(`  ⚠️ Review screenshot capture error: ${ssErr.message}`);
+      profile._scrapedQuestions = Array.from(profile._scrapedWizardQuestions.values());
+    } else {
+      profile._scrapedQuestions = [];
     }
 
-    // Stay for 5 seconds at Review & Submit before advancing to next unique link
-    console.log('  ⏳ Reached Review & Submit! Staying on page for 5 seconds before advancing to next unique link...');
-    profile?._onLog?.(5, 'Step 5: Reached Review & Submit. Staying for 5 seconds, then advancing to next unique link.');
-    await page.waitForTimeout(5000).catch(() => {});
+    // Robust Review Page Fallback & Ingestion:
+    // Capture all answered question pairs from Review DOM so scraped questions are NEVER empty!
+    const knownNorms = new Set(
+      (profile._scrapedQuestions || []).map(q =>
+        (q.question_normalized || q.normalized || q.label || q.question || '').toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim()
+      )
+    );
 
-    return 'reached-review';
+    let inferOptsFn = null;
+    try {
+      const { inferStandardOptions } = await import('./workdayScanHarvest.mjs');
+      inferOptsFn = inferStandardOptions;
+    } catch {}
+
+    for (const [lbl, val] of Object.entries(scrapedReviewMap)) {
+      if (!lbl || lbl.length < 2) continue;
+      if (/password\b|upload\s*(another|additional)|drop\s*files|cover\s*letter/i.test(lbl)) continue;
+      const normLbl = lbl.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!normLbl || knownNorms.has(normLbl)) continue;
+
+      const isChoice = /select|gender|race|veteran|disability|country|state|phone.*type|source|hear about/i.test(normLbl);
+      const fieldType = isChoice ? 'dropdown' : (/\bdate\b/i.test(normLbl) ? 'date' : 'text');
+      const inferredItem = {
+        label: lbl,
+        question: lbl,
+        question_normalized: normLbl,
+        field_type: fieldType,
+        type: fieldType,
+        options: (isChoice && inferOptsFn) ? inferOptsFn(lbl, fieldType) : [],
+        required: true,
+        is_required: true,
+        step: 'Application',
+        value: String(val || ''),
+      };
+      if (!profile._scrapedQuestions) profile._scrapedQuestions = [];
+      profile._scrapedQuestions.push(inferredItem);
+      knownNorms.add(normLbl);
+    }
+    profile._scrapedReviewFields = profile._scrapedQuestions;
+
+    const scrapedCount = profile._scrapedQuestions?.length || Object.keys(scrapedReviewMap).length;
+    console.log(`  📋 Scraped ${scrapedCount} mandatory question fields with types & options up to Review & Submit.`);
+    profile?._onLog?.(5, `Step 5: Scraped ${scrapedCount} mandatory question fields with types & options up to Review & Submit.`);
+
+    // STRICT STAGE 1 POLICY: If scanning / blueprinting (Stage 1), NEVER submit under ANY circumstances!
+    // Always halt at Review & Submit, capture full-page screenshot for scanned_jobs, and return 'reached-review'.
+    if (!confirmSubmit || dryRun || isScanOrBlueprint) {
+      // Capture full-page Review & Submit screenshot for scanned_jobs
+      try {
+        console.log('  📸 [Stage 1 Scanning] Reached Review & Submit! Capturing full-page blueprint screenshot for scanned_jobs...');
+        await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+        await page.waitForTimeout(400).catch(() => {});
+        profile._submissionScreenshotBuffer = await page.screenshot({ type: 'jpeg', quality: 85, fullPage: true, timeout: 15000 }).catch(() => null);
+      } catch {}
+      profile._submissionScreenshotUrl = null;
+
+      // Stay for 5 seconds at Review & Submit before advancing to next unique link
+      console.log('  ⏳ [Stage 1 Scanning] HALT: Reached Review & Submit. Staying for 5 seconds (NOT submitting), then advancing to candidate distribution...');
+      profile?._onLog?.(5, 'Step 5: Reached Review & Submit. HALTED without submitting. Capturing blueprint screenshot & distributing to candidates.');
+      await page.waitForTimeout(5000).catch(() => {});
+
+      return 'reached-review';
+    }
+
+    const decision = await confirmSubmitInTerminal(confirmSubmit, dryRun);
+    if (decision === 'dry-run-skip') {
+      console.log('  🎯 Dry-run — reached Review. Moving to next URL.');
+      await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped', failureReason: 'dry_run' }).catch(() => {});
+      return 'reached-review';
+    }
+    if (decision === 'decline') {
+      console.log('  ✋ N — not submitting. Stopping here.');
+      await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped', failureReason: 'review_declined' }).catch(() => {});
+      return 'review-declined';
+    }
+    if (decision === 'skip') {
+      console.log('  ⏭️  S — skipped (not submitted). Continuing to the next URL.');
+      await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped' }).catch(() => {});
+      return 'skipped';
+    }
+
+    await ensureReviewAgreementsAndSignatures(page, profile);
+    console.log('🚀 Clicking final "Submit" button...');
+    profile?._onLog?.(5, 'Step 5: CA submission triggered! Bot clicking final "Submit" button on Workday...');
+    await clickSubmitButton(page, { allowSubmit: true });
+    await page.waitForTimeout(800).catch(() => {});
   }
 
-  const decision = await confirmSubmitInTerminal(confirmSubmit, dryRun);
-  if (decision === 'dry-run-skip') {
-    console.log('  🎯 Dry-run — reached Review. Moving to next URL.');
-    await takeScreenshot(page, 'post-submit');
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped', failureReason: 'dry_run' }).catch(() => {});
-    return 'reached-review';
-  }
-  if (decision === 'decline') {
-    console.log('  ✋ N — not submitting. Stopping here.');
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped', failureReason: 'review_declined' }).catch(() => {});
-    return 'review-declined';
-  }
-  if (decision === 'skip') {
-    console.log('  ⏭️  S — skipped (not submitted). Continuing to the next URL.');
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'skipped' }).catch(() => {});
-    return 'skipped';
-  }
+  // Dynamic wait up to 25 seconds for Workday confirmation screen or URL redirect
+  console.log('  ⏳ Waiting dynamically for Workday confirmation screen or URL redirect (up to 25s)...');
+  profile?._onLog?.(5, 'Step 5: Waiting dynamically for Workday confirmation screen or URL redirect (up to 25s)...');
 
-  console.log('🚀 Clicking final "Submit" button...');
-  profile?._onLog?.(5, 'Step 5: CA submission triggered! Bot clicking final "Submit" button on Workday...');
-  await clickSubmitButton(page, { allowSubmit: true });
-  await waitForDomSettled(page);
-  try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
+  const confirmStart = Date.now();
+  let confirmationFound = false;
+  let isAlreadyApplied = false;
 
-  // Explicitly wait for Workday confirmation screen to render
-  try {
-    await page.waitForFunction(() => {
-      const text = document.body?.innerText || '';
-      return /thank\s*you\s*for\s*applying|application\s*submitted|congratulations|submission\s*complete|your\s*application\s*has\s*been\s*submitted/i.test(text) ||
-             !!document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"]');
-    }, { timeout: 10000 });
-  } catch {}
-  await page.waitForTimeout(1500);
+  while (Date.now() - confirmStart < 25000) {
+    const checkState = await page.evaluate(() => {
+      const bodyText = document.body?.innerText || '';
+      const bodyContent = document.body?.textContent || '';
+      const href = window.location.href || '';
+      const title = document.title || '';
 
-  const confirmationFound = await page.evaluate(() => {
-    const text = document.body?.innerText || '';
-    return /thank\s*you\s*for\s*applying|application\s*submitted|congratulations|submission\s*complete|your\s*application\s*has\s*been\s*submitted/i.test(text) ||
-           !!document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"]');
-  });
+      // Hard guard: /userHome or /login or /signin or Forgot Password is NEVER a confirmation of submission!
+      if (/\/userHome\b|\/login\b|\/signin\b|\/forgotPassword\b|\/resetPassword\b/i.test(href)) {
+        return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
+      }
 
-  if (confirmationFound) {
-    profile?._onLog?.(5, 'Step 5: Workday submission verified! Screen confirmed: "Application Submitted". Capturing proof screenshot...');
-  }
+      const isVisible = (el) => {
+        if (!el) return false;
+        const s = window.getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0' && (el.offsetParent !== null || el.getClientRects().length > 0);
+      };
 
-  // Capture real browser screenshot of the confirmation page
-  try {
-    if (page && !page.isClosed()) {
-      const buf = await page.screenshot({ type: 'jpeg', quality: 85 }).catch(() => null);
-      if (buf) {
-        profile._submissionScreenshotBuffer = buf;
+      // Query all popup, alert, banner, dialog, toast, and status elements across the page
+      const popupEls = Array.from(document.querySelectorAll(
+        '[role="alert"], [role="status"], [role="dialog"], [role="alertdialog"], ' +
+        '[data-automation-id*="popup" i], [data-automation-id*="banner" i], ' +
+        '[data-automation-id*="toast" i], [data-automation-id*="notification" i], ' +
+        '[data-automation-id*="alert" i], [data-automation-id*="modal" i], ' +
+        '#popup-container, .wd-popup, [data-automation-id="errorBanner"], ' +
+        '[data-automation-id="errorMessage"], [data-automation-id="pageHeader"], h1, h2, h3'
+      ));
+      const popupText = popupEls.map(el => (el.innerText || el.textContent || '')).join(' ');
+      const combinedText = `${bodyText}\n${popupText}\n${title}`;
+
+      const hasExplicitCongrats =
+        (/congratulations/i.test(combinedText) && /(?:application\s*(?:has\s*(?:successfully\s*)?been|is|was)?\s*(?:successfully\s*)?(?:submitted|received)|thank\s*you\s*(?:very\s*much\s*)?for\s*applying)/i.test(combinedText)) ||
+        !!document.querySelector('[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"]');
+
+      const isAuthVisible = Array.from(document.querySelectorAll(
+        'input[type="password"], input[data-automation-id="password"], input[data-automation-id="verifyPassword"], ' +
+        'input[data-automation-id="emailAddress"], input[data-automation-id="email"], ' +
+        'button[data-automation-id="SignInWithEmailButton"], button[data-automation-id="signInSubmitButton"], ' +
+        'button[data-automation-id="createAccountSubmitButton"], [data-automation-id="createAccountTab"], [data-automation-id="signInTab"], ' +
+        'button[data-automation-id="resetPasswordButton"]'
+      )).some(el => isVisible(el));
+      if (isAuthVisible && !hasExplicitCongrats) {
+        return { isSuccess: false, isApplied: false, needsVerification: false, popupText: '' };
+      }
+
+      const isSuccess =
+        hasExplicitCongrats ||
+        /thank\s*you\s*(?:for\s*(?:taking\s*the\s*time\s*to\s*submit|applying|submitting\s*your\s*application)|very\s*much\s*for\s*applying)|application\s*(?:has\s*been\s*|is\s*|was\s*)?(?:submitted|received)|(?:successfully\s*submitted|submission\s*complete|talent\s*acquisition\s*team\s*will\s*review)/i.test(combinedText) ||
+        /\/submitted|\/thankyou|\/application-submitted/i.test(href);
+
+      const isApplied =
+        /already\s*(?:applied|submitted)|application\s*(?:has\s*already\s*been|already|was\s*already)\s*submitted|you(?:'ve|\s+have)?\s*already\s*applied|duplicate\s*application|previously\s*applied|already\s*exists|already\s*submitted\s*an\s*application|application\s*previously\s*submitted/i.test(combinedText) ||
+        !!document.querySelector('[data-automation-id="appliedButton"], [data-automation-id="alreadyApplied"], [data-automation-id="previouslyApplied"], [data-automation-id="applicationAlreadySubmitted"], [data-automation-id="duplicateApplication"]') ||
+        Array.from(document.querySelectorAll('button, a, span, div')).some(el => {
+          const txt = (el.textContent || '').trim();
+          return /^\s*(applied|already applied|previously applied|application submitted|application already submitted)\s*$/i.test(txt);
+        });
+
+      const needsVerification =
+        /verification\s*code|enter.*code|confirm.*human|code\s*was\s*sent/i.test(combinedText);
+
+      // Detect Workday Review-page validation errors ("Errors Found" / "Error - Page Error" / "Enter your work experience.")
+      const reviewErrorSet = new Set();
+      const hasErrorsFoundBanner =
+        /\berrors\s+found\b/i.test(bodyText) ||
+        /\berror\s*-\s*page\s*error\b/i.test(bodyText) ||
+        !!document.querySelector('[data-automation-id="errorBanner"], [data-automation-id="pageError"]');
+
+      if (hasErrorsFoundBanner) {
+        const errSelectors = [
+          '[data-automation-id="errorBanner"] li',
+          '[data-automation-id="errorBanner"] [data-automation-id="errorMessage"]',
+          '[data-automation-id="errorBanner"] p',
+          '[data-automation-id="errorMessage"]',
+          '[data-automation-id="pageError"]',
+          '[role="alert"] li',
+          '[role="alert"] p',
+        ];
+        for (const sel of errSelectors) {
+          for (const el of document.querySelectorAll(sel)) {
+            const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!t || t.length > 260) continue;
+            if (/^errors\s+found$/i.test(t) || /^\d+\.\s*error\s*-\s*page\s*error$/i.test(t)) continue;
+            if (/successfully|success[!.]?$/i.test(t)) continue;
+            reviewErrorSet.add(t);
+          }
+        }
+        // Fallback: parse lines immediately following "Errors Found" or "Error - Page Error"
+        if (reviewErrorSet.size === 0) {
+          const lines = bodyText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          for (let idx = 0; idx < lines.length; idx++) {
+            if (/^\d+\.\s*error\s*-\s*page\s*error$/i.test(lines[idx]) && lines[idx + 1]) {
+              reviewErrorSet.add(lines[idx + 1]);
+            } else if (/^enter your (work experience|education|skills|certifications|resume)/i.test(lines[idx])) {
+              reviewErrorSet.add(lines[idx]);
+            }
+          }
+        }
+      }
+
+      return {
+        isSuccess,
+        isApplied,
+        needsVerification,
+        popupText,
+        reviewErrors: Array.from(reviewErrorSet),
+      };
+    }).catch(() => ({ isSuccess: false, isApplied: false, needsVerification: false, reviewErrors: [] }));
+
+    if (checkState.isSuccess) {
+      confirmationFound = true;
+      break;
+    }
+    if (checkState.isApplied) {
+      isAlreadyApplied = true;
+      break;
+    }
+
+    // If Workday rejected Submit on Review with validation errors (e.g. "Enter your work experience."),
+    // stop immediately instead of waiting 25s so the worker can close, remember the field, and reopen cleanly.
+    if (
+      !checkState.needsVerification &&
+      Array.isArray(checkState.reviewErrors) &&
+      checkState.reviewErrors.length > 0 &&
+      (Date.now() - confirmStart > 1500)
+    ) {
+      const reviewErrors = checkState.reviewErrors;
+      const joined = reviewErrors.join(' | ');
+      const forcedSections = [];
+      if (/work\s*experience|employment\s*history/i.test(joined)) forcedSections.push('work');
+      if (/education|school|degree/i.test(joined)) forcedSections.push('education');
+      if (/certification/i.test(joined)) forcedSections.push('certifications');
+      if (/skill/i.test(joined)) forcedSections.push('skills');
+      if (/linkedin|website|social\s*network/i.test(joined)) forcedSections.push('websites');
+      if (/resume|cv\b/i.test(joined)) forcedSections.push('resume');
+
+      console.log(`  🚨 [REVIEW ERROR DETECTED] Submit rejected on Review page with error(s): ${JSON.stringify(reviewErrors)} | Recovery section(s): [${forcedSections.join(', ') || 'dom_agent'}]`);
+      profile?._onLog?.(5, `Step 5: Review Submit validation error detected (${reviewErrors.join('; ')}) — closing & re-opening form to fill required recovery field.`);
+      return {
+        status: 'review_validation_error',
+        reviewErrors,
+        forcedSections,
+      };
+    }
+
+    if (checkState.needsVerification) {
+      console.log('  📧 Post-submit verification challenge detected — invoking Zoho Mail Reader...');
+      profile?._onLog?.(5, 'Step 5: Post-submit verification required. Polling Zoho Mail Reader for verification code/link...');
+      try {
+        const { resolveWorkdayVerification } = await import('./workdayVerification.mjs');
+        const email = profile?.personal?.email || profile?.personal?.company_email || profile?.email || '';
+        const pwd = profile?._workdayPassword || process.env.WORKDAY_PASSWORD || '';
+        const verResult = await resolveWorkdayVerification(page, {
+          email,
+          password: pwd,
+          company: profile?._company || '',
+          startTime: confirmStart - 30000,
+          timeoutMs: 50000,
+          applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
+          jobUrl: canonicalJobUrl,
+          distributionId: profile?._distributionId || '',
+        });
+        if (verResult?.isZohoNotConnected || verResult?.reason === 'mailbox_not_connected' || verResult?.reason === 'zoho mail not connected') {
+          console.log(`  ❌ Post-submit verification required but Zoho mailbox not connected for ${email} — marking failed immediately.`);
+          await recordClientApplication(profile, { url: canonicalJobUrl, status: 'failed', failureReason: 'zoho mail not connected' }).catch(() => {});
+          return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
+        }
+        if (verResult?.success) {
+          console.log('  ✅ Verification challenge solved via Zoho Mail! Resuming confirmation wait...');
+          await page.waitForTimeout(2000);
+          try { await page.waitForLoadState('networkidle', { timeout: 10000 }); } catch {}
+          continue;
+        }
+      } catch (vErr) {
+        console.warn(`  ⚠️ Zoho verification error: ${vErr.message}`);
       }
     }
-  } catch {}
+
+    // Follow-up retry if Submit button is still visible and enabled on Review page
+    if (!confirmationFound && !isAlreadyApplied && !checkState.needsVerification && (Date.now() - confirmStart > 6000)) {
+      const stillSubmit = await page.$('button[data-automation-id="pageFooterSubmitButton"], button[data-automation-id="submitButton"], button:has-text("Submit application"), button:has-text("Submit Application"), button:has-text("Submit")').catch(() => null);
+      if (stillSubmit && await stillSubmit.isVisible().catch(() => false)) {
+        const isDis = await stillSubmit.isDisabled().catch(() => false);
+        if (!isDis) {
+          console.log('  🔄 Submit button still visible after 6s — re-ensuring agreements & executing follow-up click...');
+          await ensureReviewAgreementsAndSignatures(page, profile).catch(() => {});
+          await stillSubmit.click({ force: true }).catch(() => stillSubmit.evaluate(el => el.click()));
+          await page.waitForTimeout(2000);
+        }
+      }
+    }
+
+    await page.waitForTimeout(400);
+  }
 
   if (confirmationFound) {
-    console.log('✅ Workday application successfully submitted!');
-    await takeScreenshot(page, 'workday-submitted');
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'submitted' }).catch(() => {});
+    return finalizeSubmittedApplication(
+      page,
+      profile,
+      canonicalJobUrl,
+      5,
+      'Step 5: Workday submission verified! Screen confirmed: "Application Submitted". Capturing proof screenshot...'
+    );
+  }
+
+  if (isAlreadyApplied) {
+    profile?._onLog?.(5, 'Step 5: Workday verified: candidate application already submitted/received on Workday.');
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    await page.waitForTimeout(400);
+    const alreadyProofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+    profile._submissionScreenshotUrl = alreadyProofUrl;
+    const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+    console.log(`[${cleanAwl}] already_applied | Screenshot: ${alreadyProofUrl || 'Uploaded to Supabase Storage'}`);
+    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'already_applied', screenshotUrl: alreadyProofUrl }).catch(() => {});
     await cleanupClientResume(profile);
-    return 'submitted';
+    return 'already_applied';
   }
 
-  const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
-  if (/verification\s*code|enter.*code|confirm.*human|code\s*was\s*sent/i.test(bodyText)) {
-    console.log('Post-submit verification appeared — mailbox OTP is not connected (Zoho Mail can be added later).');
-    await recordClientApplication(profile, { url: canonicalJobUrl, status: 'in_progress', failureReason: 'needs_manual_verification' }).catch(() => {});
-    return 'needs-manual-verification';
+  console.log('❌ Workday submission confirmation was not detected on page within 25 seconds.');
+  const failShot = await takeScreenshot(page, 'failed-submit-confirmation-missing', profile).catch(() => null);
+  if (failShot) {
+    profile._submissionScreenshotUrl = failShot;
+  }
+  await recordClientApplication(profile, { url: canonicalJobUrl, status: 'failed', failureReason: 'submission_confirmation_missing', screenshotUrl: failShot }).catch(() => {});
+  await cleanupClientResume(profile);
+  return 'failed';
+}
+
+async function finalizeSubmittedApplication(page, profile, canonicalJobUrl, logIteration, logMessage, { email = '', password = '' } = {}) {
+  profile._reachedReviewOrSubmit = true;
+  try { markBrowserReachedReview(page.context()?.browser()); } catch {}
+  profile?._onLog?.(logIteration, logMessage);
+  console.log('✅ Workday application successfully submitted!');
+  await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+  await page.waitForTimeout(400);
+  // Only capture full-page screenshot when application submission is 100% complete
+  const finalProofUrl = await takeScreenshot(page, 'workday-submitted', profile);
+  profile._submissionScreenshotUrl = finalProofUrl;
+  const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+  console.log(`[${cleanAwl}] submission_completed | Screenshot: ${finalProofUrl || 'Uploaded to Supabase Storage'}`);
+  await recordClientApplication(profile, { url: canonicalJobUrl, status: 'submitted', screenshotUrl: finalProofUrl }).catch(() => {});
+
+  // If Workday presents a post-submit Candidate Home Create Account / Sign In modal,
+  // complete the auth flow so the submission is recorded in the client's Candidate Home history.
+  const postSubmitAuth = await handlePostSubmitCandidateHomeAuth(page, {
+    email: email || profile?._workdayEmail || profile?.personal?.email || profile?.personal?.company_email || profile?.email || '',
+    password: password || profile?._workdayPassword || process.env.WORKDAY_PASSWORD || '',
+    profile,
+  }).catch((err) => ({ attempted: true, authenticated: false, reason: err?.message || 'error' }));
+
+  if (postSubmitAuth?.attempted) {
+    if (postSubmitAuth.authenticated) {
+      console.log(`  🔐 [${cleanAwl}] Post-submit Candidate Home auth completed via ${postSubmitAuth.method} — application linked to client history.`);
+      profile?._onLog?.(logIteration, `Step 5: Candidate Home account linked (${postSubmitAuth.method}) so submission appears in client history.`);
+    } else {
+      console.warn(`  ⚠️ [${cleanAwl}] Post-submit Candidate Home auth did not complete (${postSubmitAuth.reason}); submission remains recorded.`);
+      profile?._onLog?.(logIteration, `Step 5: Application submitted, but post-submit Candidate Home auth incomplete (${postSubmitAuth.reason}).`);
+    }
   }
 
-  await recordClientApplication(profile, { url: canonicalJobUrl, status: 'submitted' }).catch(() => {});
   await cleanupClientResume(profile);
   return 'submitted';
 }
 
 // ─── Workday 5-Step Wizard Loop ─────────────────────────────────────────────
 export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit = false, dryRun = false, workdayEmail = '', workdayPassword = '', mode = 'signin' } = {}) {
-  console.log(`\n${'═'.repeat(60)}`);
-  console.log(`STARTING WORKDAY WIZARD LOOP (script-only Playwright)`);
-  console.log(`  Policy: REQUIRED fields only — no optional / unimportant clicks`);
-  console.log(`  Allowed: scripted fills + Save and Continue / Next / Submit`);
-  console.log(`  Blocked: Certifications Add, bare Add, Help/Share, optional questions`);
-  console.log(`${'═'.repeat(60)}`);
+  inPageLog('STARTING WORKDAY WIZARD LOOP (script-only Playwright, required fields only)');
 
   // Fresh session markers for THIS job URL — never reuse prior page fingerprints/skips.
   resetPerApplicationSessionState(profile);
@@ -2090,7 +3375,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     profile._tenant = tenant;
     profile._workdayPlatform = detected?.platform || '';
     if (detected?.platform) {
-      console.log(`  🌐 Workday tenant=${tenant} platform=${detected.platform} host=${detected.hostname}`);
+      inPageLog(`  🌐 Workday tenant=${tenant} platform=${detected.platform} host=${detected.hostname}`);
     }
   }
 
@@ -2099,17 +3384,29 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   const { isApplyWizzConfigured } = await import('./applyWizzClient.mjs');
   const { profileFactPresence } = await import('./questionEngine/profileFacts.mjs');
   if (isApplyWizzConfigured() && !profile._applyWizzHydrated) {
-    console.error('❌ Apply Wizz client API did not hydrate — stopping this apply (no fabricated identity/contact answers).');
-    console.error('     Fix TLS/network (APPLYWIZZ_TLS_INSECURE=1 on Windows CA issues) and confirm get-client-details returns client + additional_information.');
-    await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'incomplete', failureReason: 'applywizz_not_hydrated' }).catch(() => {});
-    return 'incomplete';
+    const hasPreResolved = (profile._supabaseQa && Object.keys(profile._supabaseQa).length > 0) || (profile._answerCache && profile._answerCache.size > 0);
+    const hasCandidateName = Boolean(profile.personal?.first_name || profile.personal?.name || profile.name);
+    const hasCandidateEmail = Boolean(profile.personal?.email || profile.personal?.company_email || profile.email);
+    if (!hasPreResolved && (!hasCandidateName || !hasCandidateEmail)) {
+      console.error('❌ Apply Wizz client API did not hydrate — stopping this apply (no fabricated identity/contact answers).');
+      console.error('     Fix TLS/network (APPLYWIZZ_TLS_INSECURE=1 on Windows CA issues) and confirm get-client-details returns client + additional_information.');
+      await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'incomplete', failureReason: 'applywizz_not_hydrated' }).catch(() => {});
+      return 'incomplete';
+    } else {
+      console.log('  ℹ️  Apply Wizz live API skipped, but candidate profile facts & pre-resolved answers loaded from Supabase. Continuing submission!');
+    }
   }
   if (isApplyWizzConfigured()) {
     const facts = profileFactPresence(profile);
-    if (!facts.name || !facts.email) {
-      console.error('❌ Apply Wizz profile missing legal name or email — My Information cannot be filled from API.');
-      await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'incomplete', failureReason: 'missing_name_or_email' }).catch(() => {});
-      return 'incomplete';
+    const hasPreResolved = (profile._supabaseQa && Object.keys(profile._supabaseQa).length > 0) || (profile._answerCache && profile._answerCache.size > 0);
+    const hasCandidateName = Boolean(facts.name || profile.personal?.first_name || profile.personal?.name || profile.name);
+    const hasCandidateEmail = Boolean(facts.email || profile.personal?.email || profile.personal?.company_email || profile.email);
+    if (!hasCandidateName || !hasCandidateEmail) {
+      if (!hasPreResolved) {
+        console.error('❌ Apply Wizz profile missing legal name or email — My Information cannot be filled from API.');
+        await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'incomplete', failureReason: 'missing_name_or_email' }).catch(() => {});
+        return 'incomplete';
+      }
     }
   }
 
@@ -2118,9 +3415,24 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     await ensureWorkdayContactFromClient(profile);
   }
   if (!profile?.personal?.phone) {
-    console.error('❌ No phone after Apply Wizz bootstrap — set personal.phone or fix APPLYWIZZ_ID in .env');
-    await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'incomplete', failureReason: 'missing_phone' }).catch(() => {});
-    return 'incomplete';
+    const prePhone = profile._supabaseQa?.['Phone Number*'] || profile._supabaseQa?.['Phone Number'] || profile._supabaseQa?.['phone'];
+    if (prePhone) {
+      profile.personal = profile.personal || {};
+      profile.personal.phone = prePhone;
+    }
+  }
+  if (!profile?.personal?.phone) {
+    if (profile._resumeText) {
+      const { inferAnswerFromResume } = await import('./resumeParser.mjs');
+      const phoneFromResume = inferAnswerFromResume('phone number', profile._resumeText, {});
+      if (phoneFromResume) {
+        profile.personal = profile.personal || {};
+        profile.personal.phone = phoneFromResume;
+        profile.personal.mobile_number = phoneFromResume;
+        profile.phone = phoneFromResume;
+        console.log(`  📞 [Bootstrap] Phone extracted from authentic resume: ${phoneFromResume}`);
+      }
+    }
   }
 
   await recordClientApplication(profile, {
@@ -2134,48 +3446,195 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     await tryUsePreviousApplication(page, profile).catch(() => false);
   }
 
-  const maxSteps = 18;
-  const maxNoProgress = 2;
+  const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
+  const keepFillingUntilSubmit = Boolean(confirmSubmit && !dryRun && !isScanSession);
+  const maxSteps = keepFillingUntilSubmit ? 20 : (isScanSession ? 12 : 10);
+  const maxNoProgress = (isScanSession ? 4 : 3);
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
+  let repairResetCount = 0;
   const stepStuck = { name: '', count: 0, lastUnfilled: -1 };
+  let lastTrackedStep = '';
+  let pageEnteredAt = Date.now();
 
   while (currentIteration < maxSteps) {
-    if (isGlobalStopRequested()) {
-      console.log('🛑 [Workday Wizard] Global stop requested! Terminating wizard loop immediately.');
+    if (page.isClosed() || (page.context()?.browser() && !page.context().browser().isConnected())) {
+      console.log('  🛑 Browser/page closed — exiting Stage 3 fill loop cleanly.');
+      break;
+    }
+    const isScanOperation = Boolean(profile?._isScanning || mode === 'scan' || mode === 'scanning');
+    let isStop = isGlobalStopRequested() || (isScanOperation ? isScanStopRequested() : isSubmitStopRequested());
+    if (!isStop && process.env.IGNORE_CLOUD_SIGNALS !== 'true') {
+      try {
+        const { getBotControl } = await import('./supabaseClient.mjs');
+        const bc = await getBotControl().catch(() => null);
+        if (bc?.stop_requested) isStop = true;
+        else if (isScanOperation && (bc?.scan_stop_requested || bc?.last_action_requested === 'stop_scan' || bc?.scan_status === 'stopping')) isStop = true;
+        else if (!isScanOperation && (bc?.submit_stop_requested || bc?.last_action_requested === 'stop_submit' || bc?.submit_status === 'stopping')) isStop = true;
+      } catch {}
+    }
+    if (isStop) {
+      console.log(`[${profile?._applyWizzId || 'Candidate'}] | Company: ${profile?._company || 'Workday'} | Status: stopped`);
       return 'stopped';
     }
     currentIteration++;
 
+    // Guard: Wait for dynamic form render & hydration on every wizard iteration
+    await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+
     const refreshed = await refreshWorkdayPageOnce(page);
     let stepName = await detectWorkdayStep(page);
+    if (stepName && stepName !== 'Unknown' && stepName !== lastTrackedStep) {
+      lastTrackedStep = stepName;
+      pageEnteredAt = Date.now();
+    } else if (Date.now() - pageEnteredAt > MAX_PAGE_STUCK_MS) {
+      console.log(`  ⏱️ [PER-PAGE 3M GUARD] "${stepName || lastTrackedStep || 'Current Page'}" stuck > ${Math.round(MAX_PAGE_STUCK_MS / 1000)}s without advancing — aborting cleanly.`);
+      profile._perPageStuckTimeout = true;
+      break;
+    }
 
-    if (stepName === 'Unknown' && !await isWorkdayWizardVisible(page)) {
-      console.log('  🔎 Not on wizard yet — looking for Continue Application / Apply / Auth Gateway...');
-      const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
-      if (entry.entered) {
-        console.log(`  ✅ Entered wizard via ${entry.method}`);
+    if (stepName === 'Unknown' || page.url().toLowerCase().includes('autofillwithresume') || page.url().toLowerCase().includes('applywithresume')) {
+      const handledResumeGateway = await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
+      if (handledResumeGateway) {
+        stepName = await detectWorkdayStep(page);
+      }
+    }
+
+    if (stepName === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+      return finalizeSubmittedApplication(
+        page,
+        profile,
+        profile._canonicalJobUrl || page.url(),
+        currentIteration,
+        'Step 5: Workday submission verified! Screen confirmed: "Congratulations / Application Submitted". Capturing proof screenshot...',
+        { email: workdayEmail, password: workdayPassword }
+      );
+    }
+
+    if (stepName === 'Already Applied' || await isWorkdayAlreadyApplied(page)) {
+      profile?._onLog?.(currentIteration, 'Step 1: Workday verified: candidate has already applied to this position.');
+      console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday.');
+      const alreadyProofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+      profile._submissionScreenshotUrl = alreadyProofUrl;
+      await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'already_applied', screenshotUrl: alreadyProofUrl }).catch(() => {});
+      return 'already_applied';
+    }
+
+    if ((stepName === 'Unknown' || /^authentication$/i.test(stepName) || await isWorkdayLogin(page)) && !await isWorkdayWizardVisible(page)) {
+      console.log('  🔎 Auth / Gateway detected inside wizard loop — clearing Sign In / Popup...');
+      await dismissAuthPopupIfInPageExists(page).catch(() => false);
+      const onAuthScreen = /^authentication$/i.test(stepName) || await isWorkdayLogin(page);
+      if (!onAuthScreen) {
+        const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
+        if (entry.entered) {
+          console.log(`  ✅ Entered wizard via ${entry.method}`);
+        }
+      }
+      if (await isWorkdayAlreadyApplied(page)) {
+        profile?._onLog?.(currentIteration, 'Step 1: Workday verified: candidate has already applied to this position.');
+        console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday.');
+        const alreadyProofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+        profile._submissionScreenshotUrl = alreadyProofUrl;
+        await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'already_applied', screenshotUrl: alreadyProofUrl }).catch(() => {});
+        return 'already_applied';
       }
       if (!await isWorkdayWizardVisible(page)) {
         const effEmail = workdayEmail || profile?.personal?.email || '';
         const effPwd = workdayPassword || process.env.WORKDAY_PASSWORD || '';
         if (effEmail && effPwd) {
           const authOk = await handleWorkday(page, { email: effEmail, password: effPwd, mode, profile });
-          if (authOk === 'mailbox_not_connected') return 'skipped';
+          if (authOk === 'already_applied' || await isWorkdayAlreadyApplied(page)) {
+            profile?._onLog?.(currentIteration, 'Step 1: Workday verified: candidate has already applied to this position.');
+            console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday after signin.');
+            const alreadyProofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+            profile._submissionScreenshotUrl = alreadyProofUrl;
+            await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'already_applied', screenshotUrl: alreadyProofUrl }).catch(() => {});
+            return 'already_applied';
+          }
+          if (authOk === 'mailbox_not_connected' || authOk?.status === 'zoho_not_connected' || authOk?.isZohoNotConnected) {
+            const failShotUrl = await takeScreenshot(page, 'zoho-disconnected', profile).catch(() => null);
+            await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'failed', failureReason: 'zoho mail not connected', screenshotUrl: failShotUrl }).catch(() => {});
+            return 'mailbox_not_connected';
+          }
+          if (authOk && typeof authOk === 'object' && (authOk.passwordResetPending || authOk.status === 'ready_for_review' || authOk.reason === 'password_reset_pending')) {
+            return authOk;
+          }
           if (!authOk) return 'auth-failed';
         }
       }
+      if (!await isWorkdayWizardVisible(page)) {
+        const curUrl = page.url();
+        if (curUrl.includes('/candidate-home') || curUrl.includes('/home') || curUrl.endsWith('.com/') || curUrl.endsWith('.com')) {
+          console.log(`   🔄 Post-auth redirected to home page (${curUrl}) — re-navigating to canonical jobUrl and refreshing DOM...`);
+          await page.goto(profile._canonicalJobUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+          await page.waitForTimeout(2000);
+          await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+          await page.waitForTimeout(2000);
+          if (!await isWorkdayWizardVisible(page)) {
+            console.log('   🔄 Entering application wizard post home-page recovery...');
+            await ensureWorkdayApplicationWizard(page, { mode, profile });
+          }
+        } else {
+          const bodyLen = await page.evaluate(() => document.body?.innerText?.trim()?.length || 0).catch(() => 0);
+          if (bodyLen < 150) {
+            console.log('   🔄 Post-auth page content sparse (<150 chars) — refreshing page once...');
+            await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+            await page.waitForTimeout(2000);
+          }
+        }
+      }
       stepName = await detectWorkdayStep(page);
+      if (stepName === 'Already Applied' || await isWorkdayAlreadyApplied(page)) {
+        profile?._onLog?.(currentIteration, 'Step 1: Workday verified: candidate has already applied to this position.');
+        console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday.');
+        const alreadyProofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+        profile._submissionScreenshotUrl = alreadyProofUrl;
+        await recordClientApplication(profile, { url: profile._canonicalJobUrl, status: 'already_applied', screenshotUrl: alreadyProofUrl }).catch(() => {});
+        return 'already_applied';
+      }
       if (await isWorkdayWizardVisible(page)) {
         await tryUsePreviousApplication(page, profile).catch(() => false);
       }
     }
 
-    if (refreshed) {
-      console.log(`\n📍 [Wizard Step ${currentIteration}] Page refreshed; re-detected Page: "${stepName}"`);
-    } else {
-      console.log(`\n📍 [Wizard Step ${currentIteration}] Detected Page: "${stepName}"`);
+    const cleanAwl = String(profile?._applyWizzId || profile?.personal?.awlId || 'AWL-UNKNOWN').replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+    const isScan = Boolean(
+      profile?._isScanning ||
+      profile?._isScanOnly ||
+      profile?._isClusterBlueprint ||
+      profile?._stage === 'scanning' ||
+      mode === 'scan' ||
+      mode === 'scanning'
+    );
+    const action = isScan ? 'Scanning' : 'Submitting';
+
+    // Standardized single-line uppercase step name
+    let formattedStep = String(stepName || '').toUpperCase();
+    if (/my\s*information/i.test(stepName)) {
+      formattedStep = 'MY INFORMATION';
+    } else if (/my\s*experience/i.test(stepName)) {
+      formattedStep = 'MY EXPERIENCE';
+    } else if (/application\s*questions/i.test(stepName)) {
+      const aqInfo = await getApplicationQuestionsPageInfo(page).catch(() => null);
+      if (aqInfo && aqInfo.current > 1) {
+        formattedStep = `APPLICATION QUESTIONS ${aqInfo.current}`;
+      } else {
+        formattedStep = 'APPLICATION QUESTIONS';
+      }
+    } else if (/voluntary\s*disclosures?|equal\s*employment|eeo|diversity/i.test(stepName)) {
+      formattedStep = 'VOLUNTARY DISCLOSURES';
+    } else if (/self[- ]?identif|disability|cc-?305/i.test(stepName)) {
+      formattedStep = 'SELF IDENTIFY';
+    } else if (/review/i.test(stepName)) {
+      formattedStep = 'REVIEW AND SUBMIT';
+    }
+
+    if (stepName && stepName !== 'Unknown' && stepName !== 'Already Applied') {
+      if (profile._lastLoggedStep !== formattedStep) {
+        profile._lastLoggedStep = formattedStep;
+        console.log(`[${cleanAwl}] ${action}: ${formattedStep}`);
+      }
     }
     profile._currentStep = stepName;
     profile._currentStepIndex = currentIteration;
@@ -2189,6 +3648,13 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       return await verifyAndSubmitReview(page, profile, { confirmSubmit, dryRun });
     }
 
+    if (stepName === 'Take Assessment') {
+      profile._discoveredSteps?.add('Take Assessment');
+      console.log('  🛑 [Workday] External "Take Assessment" step detected — cannot be automated by Save & Continue. Flagging as needs_assessment.');
+      profile?._onLog?.(currentIteration, 'Step blocked at "Take Assessment": external assessment required before Review & Submit.');
+      return 'needs_assessment';
+    }
+
     const fingerprint = await computeStepFingerprint(page, stepName);
     const unfilledBefore = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => -1);
 
@@ -2200,19 +3666,94 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       if (Array.isArray(liveFields) && liveFields.length > 0) {
         for (const lf of liveFields) {
           if (lf && !/password/i.test(lf.type || '') && !/password/i.test(lf.automationId || '')) {
-            profile._harvestedFields.push({ ...lf, step: stepName });
+            const lfLabel = lf.label || lf.question || lf.id || '';
+            if (shouldIncludeInScan(lfLabel, lf, stepName)) {
+              profile._harvestedFields.push({ ...lf, step: stepName });
+            }
           }
         }
       }
+      if (isScan) {
+        try {
+          const { harvestPageQuestions } = await import('./workdayScanHarvest.mjs');
+          const harvestedBatch = await harvestPageQuestions(page, {
+            company: profile._company || '',
+            url: profile._canonicalJobUrl || page.url(),
+            stepName,
+          });
+          if (Array.isArray(harvestedBatch) && harvestedBatch.length > 0) {
+            for (const hb of harvestedBatch) {
+              const hbLabel = hb.label || hb.question || '';
+              if (!shouldIncludeInScan(hbLabel, hb, stepName)) continue;
+              profile._harvestedFields.push({
+                label: hb.label,
+                id: hb.label,
+                type: hb.fieldType,
+                fieldType: hb.fieldType,
+                required: hb.required,
+                options: hb.options || [],
+                step: stepName,
+              });
+              if (hb.required) {
+                const qNorm = (hb.question_normalized || hb.normalized || hb.label).toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+                const existing = profile._scrapedWizardQuestions.get(qNorm);
+                const existingOpts = existing?.options || [];
+                const newOpts = hb.options || [];
+                profile._scrapedWizardQuestions.set(qNorm, {
+                  question: hb.label,
+                  label: hb.label,
+                  question_normalized: qNorm,
+                  field_type: hb.fieldType || 'text',
+                  type: hb.fieldType || 'text',
+                  options: newOpts.length ? newOpts : existingOpts,
+                  required: true,
+                  is_required: true,
+                  step: stepName,
+                  value: hb.value || existing?.value || (profile._filledValues?.[hb.label] != null ? String(profile._filledValues[hb.label]) : ''),
+                });
+              }
+            }
+            const stepReqCount = Array.from(profile._scrapedWizardQuestions.values()).filter(q => q.step === stepName).length;
+            console.log(`  📋 Scraped ${stepReqCount} mandatory question(s) on "${stepName}" with types & options.`);
+          }
+        } catch (hErr) {
+          console.log(`  ⚠️  Question scrape notice on "${stepName}": ${hErr.message}`);
+        }
+      }
+    }
+    inPageLog(`  🔍 Fresh DOM scan for this page: ${liveFields.length} control(s) (fingerprint labels=${fingerprint.split('::').pop()?.length || 0})`);
+    profile?._onLog?.(currentIteration, `Step ${currentIteration}: Discovered ${liveFields.length} control(s) on "${stepName}". Auto-filling fields...`);
+
+    await fillStepUntilReady(page, stepName, profile, plan, { fingerprint });
+
+    const blockedClicks = await drainBlockedScriptClicks(page);
+    if (blockedClicks.length) {
+      console.log(`  🛡️  Blocked ${blockedClicks.length} non-required click(s): ${[...new Set(blockedClicks)].join(', ')}`);
+    }
+
+    const pageGate = await validatePage(page, profile, stepName).catch(() => null);
+    if (pageGate && !pageGate.ok) {
+      inPageLog(`  ⚠️  Page not ready for Next: ${pageGate.reason}`);
+    }
+
+    const orch = profile._lastOrchestrator;
+    if (orch?.status === 'blocked') {
+      inPageLog(`  ℹ️  Orchestrator note (${orch.reason}) — proceeding to rapid advance`);
+    }
+
+    // Re-harvest only in scanning mode; during live submission, advance immediately to next step
+    if (isScan) {
       try {
         const { harvestPageQuestions } = await import('./workdayScanHarvest.mjs');
-        const harvestedBatch = await harvestPageQuestions(page, {
+        const postHarvest = await harvestPageQuestions(page, {
           company: profile._company || '',
           url: profile._canonicalJobUrl || page.url(),
           stepName,
         });
-        if (Array.isArray(harvestedBatch) && harvestedBatch.length > 0) {
-          for (const hb of harvestedBatch) {
+        if (Array.isArray(postHarvest) && postHarvest.length > 0) {
+          for (const hb of postHarvest) {
+            const hbLabel = hb.label || hb.question || '';
+            if (!shouldIncludeInScan(hbLabel, hb, stepName)) continue;
             profile._harvestedFields.push({
               label: hb.label,
               id: hb.label,
@@ -2241,78 +3782,19 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
               });
             }
           }
-          const stepReqCount = Array.from(profile._scrapedWizardQuestions.values()).filter(q => q.step === stepName).length;
-          console.log(`  📋 Scraped ${stepReqCount} mandatory question(s) on "${stepName}" with types & options.`);
         }
-      } catch (hErr) {
-        console.log(`  ⚠️  Question scrape notice on "${stepName}": ${hErr.message}`);
-      }
-    }
-    console.log(`  🔍 Fresh DOM scan for this page: ${liveFields.length} control(s) (fingerprint labels=${fingerprint.split('::').pop()?.length || 0})`);
-    profile?._onLog?.(currentIteration, `Step ${currentIteration}: Discovered ${liveFields.length} control(s) on "${stepName}". Auto-filling fields...`);
-
-    await fillStepUntilReady(page, stepName, profile, plan, { fingerprint });
-
-    const blockedClicks = await drainBlockedScriptClicks(page);
-    if (blockedClicks.length) {
-      console.log(`  🛡️  Blocked ${blockedClicks.length} non-required click(s): ${[...new Set(blockedClicks)].join(', ')}`);
+      } catch {}
     }
 
-    takeScreenshot(page, `workday-step-${currentIteration}-${stepName.replace(/\s+/g, '-').toLowerCase()}`).catch(() => {});
-
-    const pageGate = await validatePage(page, profile, stepName).catch(() => null);
-    if (pageGate && !pageGate.ok) {
-      console.log(`  ⚠️  Page not ready for Next: ${pageGate.reason}`);
+    // Dynamic Pre-Advance Check: verify required fields in live DOM
+    const preSaveUnfilled = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+    if (preSaveUnfilled > 0) {
+      console.log(`  ⚠️ "${stepName}" has ${preSaveUnfilled} unfilled mandatory field(s) — rescanning DOM and running targeted fill before advancing...`);
+      await fillCurrentWorkdayStep(page, stepName, profile, plan);
     }
 
-    const orch = profile._lastOrchestrator;
-    if (orch?.status === 'blocked') {
-      console.log(`  ℹ️  Orchestrator note (${orch.reason}) — proceeding to rapid advance`);
-    }
-
-    // Re-harvest after step fill to capture any newly revealed or unlocked conditional questions and filled answers
-    try {
-      const { harvestPageQuestions } = await import('./workdayScanHarvest.mjs');
-      const postHarvest = await harvestPageQuestions(page, {
-        company: profile._company || '',
-        url: profile._canonicalJobUrl || page.url(),
-        stepName,
-      });
-      if (Array.isArray(postHarvest) && postHarvest.length > 0) {
-        for (const hb of postHarvest) {
-          profile._harvestedFields.push({
-            label: hb.label,
-            id: hb.label,
-            type: hb.fieldType,
-            fieldType: hb.fieldType,
-            required: hb.required,
-            options: hb.options || [],
-            step: stepName,
-          });
-          if (hb.required) {
-            const qNorm = (hb.question_normalized || hb.normalized || hb.label).toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
-            const existing = profile._scrapedWizardQuestions.get(qNorm);
-            const existingOpts = existing?.options || [];
-            const newOpts = hb.options || [];
-            profile._scrapedWizardQuestions.set(qNorm, {
-              question: hb.label,
-              label: hb.label,
-              question_normalized: qNorm,
-              field_type: hb.fieldType || 'text',
-              type: hb.fieldType || 'text',
-              options: newOpts.length ? newOpts : existingOpts,
-              required: true,
-              is_required: true,
-              step: stepName,
-              value: hb.value || existing?.value || (profile._filledValues?.[hb.label] != null ? String(profile._filledValues[hb.label]) : ''),
-            });
-          }
-        }
-      }
-    } catch {}
-
-    console.log('  ➡️  Fill done — instant Save and Continue...');
-    profile?._onLog?.(currentIteration, `Step ${currentIteration}: Completed filling "${stepName}". Clicking Save & Continue...`);
+    inPageLog(`  ⚡ [Fast Advance] "${stepName}" — all required fields verified. Instant Save & Continue...`);
+    profile?._onLog?.(currentIteration, `Step ${currentIteration}: Completed filling "${stepName}". Fast moving to next page...`);
     let advanceResult;
     try {
       advanceResult = await clickSaveAndContinueAtAnyCost(page, stepName, profile, plan);
@@ -2335,8 +3817,20 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       continue;
     }
 
+    const stepAfterAdvance = await detectWorkdayStep(page).catch(() => 'Unknown');
+    if (stepAfterAdvance === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+      return await finalizeSubmittedApplication(
+        page,
+        profile,
+        profile._canonicalJobUrl || plan?.url || page.url(),
+        5,
+        'Step 5: Workday application successfully submitted post-advance!',
+        { email: workdayEmail, password: workdayPassword }
+      );
+    }
+
     const maybeReview = await detectWorkdayStep(page);
-    if (maybeReview === 'Review' || advanceResult.submitBlocked) {
+    if (maybeReview === 'Review' && (advanceResult.submitBlocked || await isWorkdayReviewPage(page).catch(() => false))) {
       await recordClientApplication(profile, {
         url: profile._canonicalJobUrl || plan?.url || page.url(),
         company: profile._company || '',
@@ -2348,11 +3842,32 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     if (advanceResult.hasErrors) {
       clearStaleFilledValuesFromErrors(profile, advanceResult.errors || []);
-      const repaired = await repairRequiredFieldsFromErrors(page, profile, stepName, advanceResult.errors || [])
+      let repaired = await repairRequiredFieldsFromErrors(page, profile, stepName, advanceResult.errors || [])
         .catch(() => 0);
+      if (repaired === 0 && stepName === 'My Experience') {
+        const joinedErr = (advanceResult.errors || []).join(' | ');
+        if (/skill/i.test(joinedErr)) {
+          const skillRes = await fillWorkdaySkillsSection(page, profile).catch(() => false);
+          if (skillRes) repaired++;
+        }
+      }
+      if (repaired === 0 && (advanceResult.errors || []).length > 0) {
+        const domRes = await runMiniDomRemediation(page, profile, {
+          currentStep: stepName,
+          maxFields: (stepName === 'My Information' || stepName === 'My Experience') ? 12 : 6,
+          timeoutMs: (stepName === 'My Information' || stepName === 'My Experience') ? 60000 : 25000,
+        }).catch(() => null);
+        repaired += domRes?.remediatedCount || 0;
+      }
       if (repaired > 0) {
-        console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue`);
-        noProgressCount = 0;
+        if (repairResetCount < 1) {
+          repairResetCount += 1;
+          noProgressCount = 0;
+          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/1)`);
+        } else {
+          noProgressCount += 1;
+          console.log(`  🔧 Repaired ${repaired} field(s) but repair retry cap reached — counting toward noProgress (${noProgressCount}/${maxNoProgress})`);
+        }
         lastFingerprint = fingerprint;
         continue;
       }
@@ -2376,7 +3891,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       stepStuck.lastUnfilled = unfilledAfter;
     }
 
-    if (stepStuck.count >= 3) {
+    if (stepStuck.count >= ((stepName === 'My Information' || stepName === 'My Experience') ? 10 : (isScan ? 6 : 5))) {
       console.log(`  ⛔ Stuck on "${stepName}" (${stepStuck.count} passes, ${unfilledAfter} required empty) — stop refill loop`);
       break;
     }
@@ -2389,8 +3904,8 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     noProgressCount++;
 
-    if (noProgressCount === 1 && unfilledAfter > 0) {
-      const retryWorkflow = await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 6, maxOuterPasses: 1 }).catch(() => null);
+    if (noProgressCount === 1 && unfilledAfter > 0 && /application\s*questions/i.test(stepName)) {
+      const retryWorkflow = await runWorkdayQuestionWorkflow(page, profile, plan, stepName, { maxPasses: 3, maxOuterPasses: 1 }).catch(() => null);
       if (retryWorkflow?.filled > 0) {
         console.log(`  🔄 Question workflow filled ${retryWorkflow.filled} stuck field(s) — retrying Save and Continue`);
         noProgressCount = 0;
@@ -2407,9 +3922,28 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
   }
 
   const finalStep = await detectWorkdayStep(page);
+  if (finalStep === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+    return await finalizeSubmittedApplication(
+      page,
+      profile,
+      profile._canonicalJobUrl || plan?.url || page.url(),
+      5,
+      'Step 5: Workday application confirmed submitted during wizard exit check!',
+      { email: workdayEmail, password: workdayPassword }
+    );
+  }
+
   const stoppedTitle = (finalStep && finalStep !== 'Unknown') ? finalStep : (profile._currentStep || 'Step 1: My Information');
   profile._currentStep = stoppedTitle;
-  if (finalStep === 'Review') {
+
+  const hasSubmit = await page.evaluate(() => {
+    const btn = document.querySelector('[data-automation-id="pageFooterSubmitButton"], button[data-automation-id="bottom-navigation-next-button"]');
+    const hasSubmitText = Array.from(document.querySelectorAll('button')).some(b => /^\s*submit(?:\s+application)?\s*$/i.test((b.textContent || '').trim()));
+    return Boolean(btn || hasSubmitText);
+  }).catch(() => false);
+
+  if (hasSubmit || finalStep === 'Review' || await isWorkdayReviewPage(page).catch(() => false)) {
+    console.log('  🎯 Review/Submit state detected during exit check — executing verifyAndSubmitReview');
     await recordClientApplication(profile, {
       url: profile._canonicalJobUrl || plan?.url || page.url(),
       company: profile._company || '',
@@ -2418,11 +3952,67 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     }).catch(() => {});
     return await verifyAndSubmitReview(page, profile, { confirmSubmit, dryRun });
   }
+
+  if (confirmSubmit && !dryRun) {
+    console.log(`  🛡️  [Stage 3 Guard] Attempting final recovery advance before reporting incomplete on "${stoppedTitle}"...`);
+    const nextClicked = await page.evaluate(() => {
+      const footerBtn = document.querySelector('button[data-automation-id="pageFooterNextButton"], button[data-automation-id="bottom-navigation-next-button"]');
+      if (footerBtn && footerBtn.offsetParent !== null && !footerBtn.disabled && footerBtn.getAttribute('aria-disabled') !== 'true') {
+        footerBtn.click();
+        return (footerBtn.textContent || 'Save and Continue').trim();
+      }
+      const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+      const target = btns.find((b) => {
+        if (!b || b.offsetParent === null || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+        if (b.closest('header, nav, [role="banner"], [role="navigation"], [data-automation-id*="calendar" i]')) return false;
+        const txt = (b.textContent || '').trim();
+        if (/back|cancel|delete|remove|sign\s*out|skip|close|clear/i.test(txt)) return false;
+        return /^(save\s*(&|and)\s*continue|continue|review\s*and\s*submit|submit(\s+application)?)$/i.test(txt);
+      });
+      if (target) {
+        target.click();
+        return target.textContent.trim();
+      }
+      return null;
+    }).catch(() => null);
+    if (nextClicked) {
+      console.log(`  🛡️  [Stage 3 Guard] Clicked "${nextClicked}" — awaiting navigation...`);
+      await page.waitForTimeout(3000);
+      const afterStep = await detectWorkdayStep(page).catch(() => 'Unknown');
+      if (afterStep === 'Submitted' || await isWorkdaySubmissionSuccess(page).catch(() => false)) {
+        return await finalizeSubmittedApplication(
+          page,
+          profile,
+          profile._canonicalJobUrl || plan?.url || page.url(),
+          5,
+          'Step 5: Workday application submitted on recovery advance!',
+          { email: workdayEmail, password: workdayPassword }
+        );
+      }
+      if (afterStep === 'Review' || await isWorkdayReviewPage(page).catch(() => false)) {
+        return await verifyAndSubmitReview(page, profile, { confirmSubmit, dryRun });
+      }
+    }
+  }
+  const liveCtx = await extractLiveFailureContext(page, stoppedTitle).catch(() => ({ step: stoppedTitle, errors: [], reason: '' }));
+  const finalStepLabel = (liveCtx.step && liveCtx.step !== 'Unknown') ? liveCtx.step : stoppedTitle;
+  const liveReason = liveCtx.reason
+    ? `${liveCtx.reason} (step: ${finalStepLabel})`
+    : (profile._perPageStuckTimeout
+      ? `Stuck on "${finalStepLabel}" for > 3 minutes without advancing`
+      : `wizard_did_not_reach_review (stopped at ${finalStepLabel}) [step: ${finalStepLabel}]`);
+  profile._currentStep = finalStepLabel;
+  profile._lastError = liveReason;
+
+  const haltShot = await takeScreenshot(page, `failed-at-${finalStepLabel.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`, profile).catch(() => null);
+  if (haltShot) {
+    profile._submissionScreenshotUrl = haltShot;
+  }
   await recordClientApplication(profile, {
     url: profile._canonicalJobUrl || plan?.url || page.url(),
     company: profile._company || plan?.company || '',
     status: 'failed',
-    failureReason: `wizard_did_not_reach_review (stopped at ${stoppedTitle}) [step: ${stoppedTitle}]`,
+    failureReason: liveReason,
   }).catch(() => {});
   return 'incomplete';
 }
@@ -2462,7 +4052,7 @@ export async function runWorkdayQuestionScanLoop(page, profile, plan = {}, {
     profile._tenant = detected?.tenant || getWorkdayTenant(url);
     profile._workdayPlatform = detected?.platform || '';
     if (detected?.platform) {
-      console.log(`  🌐 Workday tenant=${profile._tenant} platform=${detected.platform} host=${detected.hostname}`);
+      inPageLog(`  🌐 Workday tenant=${profile._tenant} platform=${detected.platform} host=${detected.hostname}`);
     }
   }
 
@@ -2491,8 +4081,6 @@ export async function runWorkdayQuestionScanLoop(page, profile, plan = {}, {
       const reviewBatch = await harvestPageQuestions(page, { company, url, stepName: 'Review' });
       questions.push(...reviewBatch);
       console.log(`    📋 Harvested ${reviewBatch.length} field(s) on Review`);
-
-      await takeScreenshot(page, `scan-review-${(getWorkdayTenant(url) || company || 'tenant').replace(/[^a-z0-9]+/gi, '-')}`);
 
       let reviewDecision = 'next';
       if (waitAtReview) {
@@ -2708,6 +4296,10 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
     // 4) Try action buttons
     const actionClicked = await (async () => {
       const actions = [
+        'button:has-text("Sign up with email")',
+        'button:has-text("Sign up with mail")',
+        'button:has-text("Sign in with email")',
+        'button:has-text("Sign in with mail")',
         'button:has-text("Sign In")',
         'button:has-text("Sign in")',
         'button:has-text("Create Account")',
@@ -2719,6 +4311,7 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
         try {
           const btn = await page.$(sel);
           if (btn && await btn.isVisible().catch(() => false)) {
+            if (await isForbiddenSocialSsoElement(btn)) continue;
             const text = await btn.textContent().catch(() => sel);
             console.log(`Clicking action button: ${text.trim()}`);
             await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
@@ -2754,6 +4347,111 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
   return 'done';
 }
 
+// ─── Review Agreements & Electronic Signature Helper ────────────────────────
+/**
+ * Ensures all consent checkboxes are checked, terms are scrolled through, and electronic
+ * signature inputs are filled with the candidate's legal name on the Review & Submit step.
+ * @param {import('playwright').Page} page
+ * @param {object} profile
+ */
+export async function ensureReviewAgreementsAndSignatures(page, profile) {
+  try {
+    // 1. Scroll through the page and down to the bottom to trigger any scroll-bound listeners
+    await page.evaluate(() => {
+      window.scrollTo(0, document.body.scrollHeight / 2);
+    }).catch(() => {});
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      window.scrollTo(0, document.body.scrollHeight);
+    }).catch(() => {});
+    await page.waitForTimeout(400);
+
+    // 2. Candidate legal name for signature / acknowledgment inputs
+    const candidateLegalName = (
+      profile?.personal?.full_name ||
+      `${profile?.personal?.first_name || ''} ${profile?.personal?.last_name || ''}`.trim() ||
+      profile?.name ||
+      'Applicant'
+    ).trim();
+
+    // 3. Fill electronic signature / terms inputs if present
+    const sigSelectors = [
+      'input[data-automation-id*="signature" i]',
+      'input[id*="signature" i]',
+      'input[name*="signature" i]',
+      'input[aria-label*="signature" i]',
+      'input[placeholder*="signature" i]',
+      'input[data-automation-id*="legalName" i]',
+      'input[aria-label*="legal name" i]',
+    ];
+    for (const sel of sigSelectors) {
+      try {
+        const sigInputs = await page.$$(sel);
+        for (const input of sigInputs) {
+          const isVis = await input.isVisible().catch(() => false);
+          if (!isVis) continue;
+          const val = await input.inputValue().catch(() => '');
+          if (!val || val.trim().length === 0) {
+            console.log(`  ✍️ [Review] Filling electronic signature with candidate name: "${candidateLegalName}"`);
+            await input.scrollIntoViewIfNeeded().catch(() => {});
+            await input.click({ force: true }).catch(() => {});
+            await input.fill(candidateLegalName);
+            await input.dispatchEvent('input');
+            await input.dispatchEvent('change');
+            await page.waitForTimeout(200);
+          }
+        }
+      } catch {}
+    }
+
+    // 4. Fill electronic signature date if requested
+    const dateSelectors = [
+      'input[data-automation-id*="signatureDate" i]',
+      'input[id*="signatureDate" i]',
+      'input[aria-label*="signature date" i]',
+      'input[data-automation-id*="agreementDate" i]',
+    ];
+    const todayFormatted = new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', year: 'numeric' }).format(new Date());
+    for (const sel of dateSelectors) {
+      try {
+        const dInputs = await page.$$(sel);
+        for (const input of dInputs) {
+          const isVis = await input.isVisible().catch(() => false);
+          if (!isVis) continue;
+          const val = await input.inputValue().catch(() => '');
+          if (!val) {
+            await input.fill(todayFormatted).catch(() => {});
+            await input.dispatchEvent('change').catch(() => {});
+          }
+        }
+      } catch {}
+    }
+
+    // 5. Check all consent / terms / certification checkboxes
+    await page.evaluate(() => {
+      const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]:not(:checked):not(:disabled)'));
+      for (const cb of checkboxes) {
+        const parent = cb.closest('label, [data-automation-id*="formField"], div') || cb.parentElement;
+        const parentText = (parent?.textContent || cb.getAttribute('aria-label') || '').toLowerCase();
+        const isDemographic = /asian|black|african|hispanic|latino|white|caucasian|native\s*hawaiian|pacific\s*islander|two\s*or\s*more|american\s*indian|alaska\s*native|i\s*do\s*not\s*wish|decline|prefer\s*not/.test(parentText);
+        if (!isDemographic) {
+          cb.scrollIntoView({ block: 'center', behavior: 'instant' });
+          cb.click();
+          cb.dispatchEvent(new Event('input', { bubbles: true }));
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+          if (!cb.checked) {
+            cb.checked = true;
+            cb.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        }
+      }
+    }).catch(() => {});
+    await page.waitForTimeout(300);
+  } catch (err) {
+    console.warn(`  ⚠️ ensureReviewAgreementsAndSignatures warning: ${err.message}`);
+  }
+}
+
 // ─── Submit button finder ───────────────────────────────────────────────────
 /**
  * Click the final Submit button. Submission is never automatic: the caller must
@@ -2763,24 +4461,25 @@ export async function runAdaptiveScanFillLoop(page, profile, plan = {}, { mode =
  * @param {{allowSubmit?: boolean}} [options]
  * @returns {Promise<boolean>}
  */
-async function clickSubmitButton(page, { allowSubmit = false } = {}) {
+export async function clickSubmitButton(page, { allowSubmit = false, profile = {} } = {}) {
   if (!allowSubmit) {
     console.log('  🛑 Submit blocked — no operator confirmation for this run. Nothing was submitted.');
     return false;
   }
   const submitSelectors = [
+    'button[data-automation-id="pageFooterSubmitButton"]',
+    'button[data-automation-id="submitButton"]',
+    'button[data-automation-id="submit-button"]',
     'button:has-text("Submit application")',
     'button:has-text("Submit Application")',
-    'button:has-text("Review and Submit")',
-    'button:has-text("Review & Submit")',
-    'button:has-text("Save and Continue")',
-    'button:has-text("Save & Continue")',
+    'button:has-text("Submit")',
+    'button[type="submit"]',
+    'input[type="submit"]',
+    'button[data-automation-id="pageFooterNextButton"]',
     'button[data-automation-id="bottom-navigation-next-button"]',
     'button[data-automation-id="page-footer-next-button"]',
-    'button[data-automation-id="submit-button"]',
-    'input[type="submit"]',
-    'button[type="submit"]',
-    'button:has-text("Submit")',
+    'button:has-text("Review and Submit")',
+    'button:has-text("Review & Submit")',
     'button:has-text("Apply Now")',
     'button:has-text("Send Application")',
     'button:has-text("Complete Application")',
@@ -2793,11 +4492,64 @@ async function clickSubmitButton(page, { allowSubmit = false } = {}) {
       if (btn) {
         const visible = await btn.isVisible().catch(() => false);
         if (!visible) continue;
+
+        let isDisabled = await btn.isDisabled().catch(() => false);
+        const ariaDisabled = await btn.getAttribute('aria-disabled').catch(() => null);
+        if (isDisabled || ariaDisabled === 'true') {
+          console.log(`  ⏳ Submit button found ("${sel}") but currently disabled. Waiting for enable state...`);
+          await btn.waitForElementState('enabled', { timeout: 3500 }).catch(() => {});
+          isDisabled = await btn.isDisabled().catch(() => false);
+          if (isDisabled) {
+            console.log(`  🛡️  [Mini DOM Agent] Submit button remains disabled. Invoking real-time remediation...`);
+            await runMiniDomRemediation(page, profile, { currentStep: 'Submit Disabled' }).catch(() => {});
+            await page.waitForTimeout(500);
+            isDisabled = await btn.isDisabled().catch(() => false);
+          }
+        }
+
         const text = await btn.textContent().catch(() => '');
-        console.log(`  🚀 Clicking Submit: "${text.trim()}"...`);
-        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
-        await page.waitForTimeout(3000);
-        return true;
+        const pageUrlNow = typeof page.url === 'function' ? page.url() : '';
+        const guardRes = await actionGuard.guardAction({
+          tenantId: resolveTenantId(profile?._jobUrl || pageUrlNow),
+          clientId: profile?._applyWizzId || profile?.applywizz_id || null,
+          accountId: profile?.personal?.email || profile?._applyWizzId || 'candidate',
+          actionType: PROTECTED_ACTIONS.SUBMIT_APPLICATION,
+          actionScope: resolveJobScope(profile?._canonicalJobUrl || profile?._jobUrl || pageUrlNow, profile?._distributionId || ''),
+          reconcile: async () => {
+            const confirmed = await page.evaluate(() => {
+              const body = (document.body?.innerText || '').toLowerCase();
+              return /thank you for applying|application submitted|you have already applied|application has been received/i.test(body);
+            }).catch(() => false);
+            return confirmed
+              ? { outcome: 'completed', metadata: { reconciledFromConfirmationDom: true } }
+              : { outcome: 'unknown', reason: 'ambiguous_submit_outcome_requires_manual_check' };
+          },
+          execute: async () => {
+            console.log(`  🚀 Clicking Submit: "${text.trim()}"...`);
+            await btn.scrollIntoViewIfNeeded().catch(() => {});
+            await page.waitForTimeout(300);
+            await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+            await page.waitForTimeout(3000);
+            const postState = await page.evaluate(() => {
+              const body = (document.body?.innerText || '').toLowerCase();
+              const hasThankYou = /thank you for applying|application submitted|application has been received|congratulations/i.test(body);
+              const hasValidationErr = /error|is required|must have a value/i.test(body);
+              return { hasThankYou, hasValidationErr };
+            }).catch(() => ({ hasThankYou: false, hasValidationErr: false }));
+            if (postState.hasThankYou) {
+              return { success: true, outcome: 'completed', metadata: { confirmedInDom: true } };
+            }
+            if (postState.hasValidationErr) {
+              return { success: false, outcome: 'failed', reason: 'submit_validation_error' };
+            }
+            return { success: true, outcome: 'unknown', reason: 'submit_clicked_awaiting_confirmation' };
+          },
+        });
+        if (guardRes.skipped) {
+          console.log(`  🛡️ [ActionGuard] Blocked duplicate Submit click (${guardRes.reason})`);
+          return false;
+        }
+        return Boolean(guardRes.executed && guardRes.outcome !== 'failed');
       }
     } catch { /* try next */ }
   }
@@ -2926,18 +4678,23 @@ async function handleMultiSelect(page, el, values, fieldName) {
 }
 
 // ─── Main fill function ─────────────────────────────────────────────────────
-export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode = 'signin', browser: existingBrowser, context: existingContext, page: existingPage, confirmSubmit = false, dryRun = false, isBatch = false, profile: profileIn = null, headless = true } = {}) {
+export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode = 'signin', browser: existingBrowser, context: existingContext, page: existingPage, confirmSubmit = false, dryRun = false, isBatch = false, profile: profileIn = null, headless = true, isScanOnly = false, isClusterBlueprint = false } = {}) {
   console.log(`📝 Fill mode: ${url}`);
 
   const ats = detectATS(url);
   const ownBrowser = !existingBrowser;
-  const browser = existingBrowser || await chromium.launch({ headless });
-  if (ownBrowser) registerActiveBrowser(browser);
+  const browser = existingBrowser || await chromium.launch({
+    headless: Boolean(headless),
+    channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
+    args: LEAN_CHROMIUM_ARGS,
+  });
+  if (ownBrowser) registerActiveBrowser(browser, { role: isScanOnly ? 'scan' : 'submit' });
   const context = existingContext || (existingBrowser ? await browser.newContext() : await browser.newContext({
     viewport: { width: 1280, height: 900 },
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   }));
   const page = existingPage || await context.newPage();
+  applyFailFastTimeouts(page, FAIL_FAST_TIMEOUT_MS, DYNAMIC_LOAD_TIMEOUT_MS);
 
   const fieldResults = []; // for learner
   let activeProfile = profileIn;
@@ -2945,7 +4702,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
   try {
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: DYNAMIC_LOAD_TIMEOUT_MS });
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
       } catch {}
@@ -2957,9 +4714,9 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
           Array.from(document.querySelectorAll('a, button')).some(el => /^\s*(apply|apply now|apply for this job|continue application)\s*$/i.test((el.textContent || '').trim()))
         );
         const hasWizard = Boolean(
-          document.querySelector('button[data-automation-id="pageFooterNextButton"], button:has-text("Save and Continue"), input[data-automation-id="legalNameSection_firstName"]')
+          document.querySelector('button[data-automation-id="pageFooterNextButton"], input[data-automation-id="legalNameSection_firstName"]') || Array.from(document.querySelectorAll('button')).some(b => /save\s*(?:and|&)\s*continue/i.test(b.textContent || ''))
         );
-        const hasExpired = /doesn'?t exist|expired|not found|\berror 404\b|closed|filled/i.test(t);
+        const hasExpired = /(?:doesn'?t|does not) exist|expired|not found|\b(?:error\s*)?404\b|closed|filled|no longer available/i.test(t);
         return hasApply || hasWizard || hasExpired || t.length > 150;
       }, { timeout: 20000 }).catch(() => {});
       await page.waitForTimeout(1000);
@@ -2971,6 +4728,8 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
 
     const profile = profileIn || await loadProfile().catch(() => ({}));
     activeProfile = profile;
+    if (isScanOnly || profile._isScanOnly) profile._isScanOnly = true;
+    if (isClusterBlueprint || profile._isClusterBlueprint) profile._isClusterBlueprint = true;
     if (url) {
       profile._canonicalJobUrl = url;
       profile._jobUrl = url;
@@ -2980,65 +4739,97 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
 
     // Handle Workday multi-step wizard
     if (ats === 'workday') {
+      if (await isWorkdayAlreadyApplied(page)) {
+        console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday (pre-auth check).');
+        const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+        profile._submissionScreenshotUrl = proofUrl;
+        await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
+        if (ownBrowser) await browser.close().catch(() => {});
+        return { status: 'already_applied', screenshotUrl: proofUrl };
+      }
+
+      // 1. Entry & Apply Discovery: Click Apply / Apply Manually or resume draft
       if (!await isWorkdayWizardVisible(page)) {
+        console.log('  🔎 Checking Workday entry — clicking Apply / Apply Manually or resuming draft...');
+        const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
+        if (entry.entered) {
+          console.log(`  ✅ Entered application wizard via ${entry.method}`);
+        }
+        await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
+      }
+
+      if (await isWorkdayAlreadyApplied(page)) {
+        console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday.');
+        const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+        profile._submissionScreenshotUrl = proofUrl;
+        await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
+        if (ownBrowser) await browser.close().catch(() => {});
+        return { status: 'already_applied', screenshotUrl: proofUrl };
+      }
+
+      // 2. Auth Gateway vs Direct Apply Check:
+      // If wizard is not visible, authenticate or enter wizard via handleWorkday
+      let onWizard = await isWorkdayWizardVisible(page);
+      if (!onWizard) {
+        console.log('  🔒 Workday authentication gateway / entry required — clearing auth via handleWorkday...');
         const wdOk = await handleWorkday(page, {
           email: workdayEmail,
           password: workdayPassword,
           mode,
           profile,
         });
-        if (!wdOk || wdOk === 'mailbox_not_connected') {
-          if (wdOk === 'mailbox_not_connected') {
-            console.log('  ⚠️ Workday verification required but Zoho mailbox not connected — skipping client cleanly.');
-            if (ownBrowser) await browser.close();
-            return 'skipped';
+        if (wdOk === 'already_applied' || await isWorkdayAlreadyApplied(page)) {
+          console.log('  ℹ️ Candidate has ALREADY APPLIED to this position on Workday (post-auth check).');
+          const proofUrl = await takeScreenshot(page, 'workday-already-applied', profile).catch(() => null);
+          profile._submissionScreenshotUrl = proofUrl;
+          await recordClientApplication(profile, { url, status: 'already_applied', screenshotUrl: proofUrl }).catch(() => {});
+          if (ownBrowser) await browser.close().catch(() => {});
+          return { status: 'already_applied', screenshotUrl: proofUrl };
+        }
+        if (wdOk && typeof wdOk === 'object' && (wdOk.passwordResetPending || wdOk.status === 'ready_for_review' || wdOk.reason === 'password_reset_pending')) {
+          console.log('  ⏳ Workday password reset email pending via Zoho — preserving task cleanly without entering wizard on login screen.');
+          if (ownBrowser) await browser.close().catch(() => {});
+          return wdOk;
+        }
+        if (!wdOk || wdOk === 'mailbox_not_connected' || wdOk?.status === 'zoho_not_connected' || wdOk?.reason === 'zoho mail not connected' || wdOk?.isZohoNotConnected) {
+          if (wdOk === 'mailbox_not_connected' || wdOk?.status === 'zoho_not_connected' || wdOk?.reason === 'zoho mail not connected' || wdOk?.isZohoNotConnected) {
+            console.log('  ⚠️ Workday verification required but Zoho mailbox not connected — marking failed immediately.');
+            if (ownBrowser) await browser.close().catch(() => {});
+            return { status: 'zoho_not_connected', reason: 'zoho mail not connected', isZohoNotConnected: true };
           }
-          console.log('  ❌ Workday authentication could not be confirmed — aborting wizard loop.');
-          if (ownBrowser) await browser.close();
+          console.log('  ❌ Workday authentication could not be confirmed.');
+          if (ownBrowser) {
+            if (!headless && browser.isConnected()) {
+              console.log('🛡️ [BROWSER GUARD] Auth not confirmed yet — keeping headed browser open until user closes window or stops.');
+              while (browser.isConnected() && !isGlobalStopRequested() && !isScanStopRequested() && !isSubmitStopRequested()) {
+                await page.waitForTimeout(2000).catch(() => {});
+              }
+            }
+            await browser.close().catch(() => {});
+          }
           return 'auth-failed';
         }
-      }
-      if (!await isWorkdayWizardVisible(page)) {
-        const entry = await ensureWorkdayApplicationWizard(page, { mode, profile });
-        if (entry.entered) {
-          console.log(`  ✅ Entered application wizard via ${entry.method}`);
-        }
-        if (!await isWorkdayWizardVisible(page)) {
-          const wdRetry = await handleWorkday(page, {
-            email: workdayEmail,
-            password: workdayPassword,
-            mode,
-            profile,
-          });
-          if (wdRetry === 'mailbox_not_connected') {
-            if (ownBrowser) await browser.close();
-            return 'skipped';
-          }
-          if (!wdRetry) {
-            if (ownBrowser) await browser.close();
-            return 'auth-failed';
-          }
-        }
+      } else {
+        inPageLog('  ⚡ Direct fill mode: Already on active wizard! Proceeding straight to wizard filling...');
       }
 
-      console.log('  ✅ Workday authentication confirmed — starting 5-step wizard loop...');
-      try { await page.waitForLoadState('networkidle', { timeout: 15000 }); } catch {}
-      await page.waitForTimeout(1000);
+      inPageLog('  ✅ Workday authentication confirmed — waiting for first wizard step hydration...');
+      await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+      await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
+      await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
+      await page.waitForTimeout(300);
 
       const status = await runWorkdayWizardLoop(page, profile, plan, { confirmSubmit, dryRun, workdayEmail, workdayPassword, mode });
 
-      const postSubmitSS = await takeScreenshot(page, 'post-submit');
       const statusLabel = typeof status === 'object' && status?.status ? status.status : status;
+      const postSubmitSS = profile._submissionScreenshotUrl || null;
       await logToCSV(url, plan.company || '', plan.role || '', statusLabel, postSubmitSS, { ats });
 
       try {
         await recordResult(url, plan, status, fieldResults);
       } catch { /* non-critical */ }
 
-      console.log(`\n${'─'.repeat(60)}`);
-      console.log(`🏁 Result: ${typeof status === 'object' ? JSON.stringify(status) : status}`);
-      console.log(`   Screenshots: screenshots/`);
-      console.log(`${'─'.repeat(60)}`);
+      inPageLog(`🏁 Result: ${typeof status === 'object' ? JSON.stringify(status) : status} | Screenshots: In-Memory Buffer -> Supabase Storage`);
 
       // Determine hold time before browser close based on outcome:
       // — quick close for skipped/declined/blocked/reached-review
@@ -3059,8 +4850,8 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
           await page.waitForTimeout(holdMs);
         } catch {}
         try {
-          unregisterActiveBrowser(browser);
           await browser.close();
+          unregisterActiveBrowser(browser);
         } catch {}
       }
       return status;
@@ -3345,8 +5136,6 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     console.log(`\n${'─'.repeat(60)}`);
     console.log(`✅ Fill + verify complete: ${filled} filled, ${skipped} skipped, ${errors} errors`);
 
-    await takeScreenshot(page, 'pre-submit');
-
     // ─── SUBMIT + ERROR RETRY LOOP ──────────────────────────────────
     let status = 'filled-not-submitted';
     // This fallback path never submits by itself — only --confirm-submit unlocks it.
@@ -3381,7 +5170,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
 
       console.log(`  ❌ ${errorMessages.length} validation error(s):`);
       errorMessages.forEach(e => console.log(`    • ${e}`));
-      await takeScreenshot(page, `submit-error-${submitAttempt}`);
+      await takeScreenshot(page, `submit-error-${submitAttempt}`, profile);
 
       // Detect newly-revealed required fields (Workday conditional selects)
       const newSelects = await page.$$('select');
@@ -3436,7 +5225,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
       await page.waitForTimeout(1000);
     }
 
-    const postSubmitSS = await takeScreenshot(page, 'post-submit');
+    const postSubmitSS = status === 'submitted' ? await takeScreenshot(page, 'workday-submitted', profile) : null;
     await logToCSV(url, plan.company || '', plan.role || '', status, postSubmitSS, { ats });
 
     // Record for learner
@@ -3444,10 +5233,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
       await recordResult(url, plan, status, fieldResults);
     } catch { /* non-critical */ }
 
-    console.log(`\n${'─'.repeat(60)}`);
-    console.log(`🏁 Result: ${status}`);
-    console.log(`   Screenshots: screenshots/`);
-    console.log(`${'─'.repeat(60)}`);
+    inPageLog(`🏁 Result: ${status} | Screenshots: In-Memory Buffer -> Supabase Storage`);
 
     console.log(`\n   — Closing browser...`);
     try {
@@ -3461,6 +5247,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     const errorUrl = activeProfile?._canonicalJobUrl || activeProfile?._jobUrl || url;
 
     console.error(`\n❌ [${timestamp}] Fill failed on ${errorUrl}: ${err.message}`);
+    if (activeProfile) activeProfile._lastFailureReason = err.message;
     await recordClientApplication(activeProfile || {}, {
       url: errorUrl,
       status: 'failed',

@@ -63,9 +63,9 @@ test-tele.js
 **/test-tele.js
 *scratch*
 
-# GitHub Actions workflows (kept local for now)
-.github/
-**/.github/
+# GitHub Actions workflows
+!.github/
+!.github/**
 
 # OS & Logs
 .DS_Store
@@ -90,6 +90,9 @@ workday-cascading-dropdown-master-prompt.md
 **/*.yaml
 !**/*.example.yml
 !**/*.example.yaml
+!render.yaml
+!.github/**/*.yml
+!.github/**/*.yaml
 
 # Generated reports
 reports/
@@ -112,3 +115,26 @@ sync_ids.txt
 **/sync_ids.txt
 workday-auto-apply/data/
 **/workday-auto-apply/data/**
+# OneDrive sync conflict duplicate files
+*AjithchandraPC*
+**/*AjithchandraPC*
+
+# Markdown and CSV exclusions
+*.md
+**/*.md
+!AGENTS.md
+!GEMINI.md
+!rules.md
+!architecture.md
+!CLAUDE.md
+!.ai/**/*.md
+!.agents/**/*.md
+*.csv
+**/*.csv
+*.xlsx
+**/*.xlsx
+Data/
+**/Data/**
+
+
+

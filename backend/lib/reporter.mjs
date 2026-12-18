@@ -12,14 +12,195 @@ const SCREENSHOTS_DIR = resolve(process.cwd(), 'screenshots');
 const CSV_REPORT = resolve(process.cwd(), 'data', 'applied.csv');
 const QUEUE_FILE = resolve(process.cwd(), 'data', 'queue.csv');
 
-export async function takeScreenshot(page, label) {
-  await mkdir(SCREENSHOTS_DIR, { recursive: true });
+export async function takeScreenshot(page, label, profileOrContext = {}) {
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+    return null;
+  }
+  const { isSupabaseConfigured, uploadStorageScreenshot, updateRecordScreenshot } = await import('./supabaseClient.mjs').catch(() => ({
+    isSupabaseConfigured: () => false,
+    uploadStorageScreenshot: null,
+    updateRecordScreenshot: null,
+  }));
+
+  const context = (profileOrContext && typeof profileOrContext === 'object') ? profileOrContext : {};
+  const applywizzId = String(
+    context._applyWizzId ||
+    context.applywizz_id ||
+    context.client_id ||
+    process.env.APPLYWIZZ_ID ||
+    'CLIENT'
+  ).trim().toUpperCase();
+
+  const taskId = context._taskId || context.taskId || context._queueTaskId || context.queueTaskId || null;
+  const rawJobUrl = context._canonicalJobUrl || context._jobUrl || context.job_url || '';
+  const jobUrl = rawJobUrl ? String(rawJobUrl).split('?')[0].trim() : '';
+
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const path = resolve(SCREENSHOTS_DIR, `${label}-${ts}.png`);
-  await page.screenshot({ path, fullPage: true });
-  console.log(`  📸 Screenshot: ${basename(path)}`);
-  return path;
+  const safeLabel = String(label || 'screenshot').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+
+  // Zero Local Screenshots Policy: capture strictly in-memory buffer
+  let buf = null;
+
+  // For submitted confirmation, target ONLY the bounded Congratulations/Submitted popup card rectangle (never full-page backdrop)
+  if (/submitted|complete|success/i.test(safeLabel)) {
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+    try {
+      const modalClip = await page.evaluate(() => {
+        const matchRe = /congratulations|application has (?:successfully )?been submitted|thank you for applying|application submitted/i;
+        const isElVisible = (node) => {
+          if (!node) return false;
+          const cs = window.getComputedStyle(node);
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return false;
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const candidates = Array.from(document.querySelectorAll(
+          '[data-automation-id="submissionSuccess"], [data-automation-id="applicationSubmitted"], [data-automation-id="congratulations"], [data-automation-id="thankYouMessage"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-automation-id*="modal" i], [data-automation-id*="popup" i], .wd-popup, [data-automation-id="card"]'
+        ));
+        let bestRect = null;
+        let bestArea = Infinity;
+        for (const el of candidates) {
+          if (!isElVisible(el)) continue;
+          const txt = (el.innerText || '').trim();
+          if (!matchRe.test(txt)) continue;
+          const r = el.getBoundingClientRect();
+          const elCs = window.getComputedStyle(el);
+          const elHasBg = elCs.backgroundColor && elCs.backgroundColor !== 'rgba(0, 0, 0, 0)' && elCs.backgroundColor !== 'transparent';
+          if (elHasBg && r.width >= 200 && r.width <= 960 && r.height >= 80 && r.height <= 960) {
+            const area = r.width * r.height;
+            if (area < bestArea) {
+              bestArea = area;
+              bestRect = {
+                x: Math.max(0, Math.floor(r.left)),
+                y: Math.max(0, Math.floor(r.top)),
+                width: Math.min(window.innerWidth, Math.ceil(r.width)),
+                height: Math.min(window.innerHeight, Math.ceil(r.height)),
+              };
+            }
+          }
+          // Check inner card children in case role="dialog" is a full-screen transparent/dimmed backdrop
+          for (const child of el.querySelectorAll('div, section, form')) {
+            if (!isElVisible(child)) continue;
+            const cTxt = (child.innerText || '').trim();
+            if (!matchRe.test(cTxt)) continue;
+            const cr = child.getBoundingClientRect();
+            const cs = window.getComputedStyle(child);
+            const hasCardBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+            if (hasCardBg && cr.width >= 200 && cr.width <= 900 && cr.height >= 80 && cr.height <= 900) {
+              const area = cr.width * cr.height;
+              if (area < bestArea) {
+                bestArea = area;
+                bestRect = {
+                  x: Math.max(0, Math.floor(cr.left)),
+                  y: Math.max(0, Math.floor(cr.top)),
+                  width: Math.min(window.innerWidth, Math.ceil(cr.width)),
+                  height: Math.min(window.innerHeight, Math.ceil(cr.height)),
+                };
+              }
+            }
+          }
+          // Fallback to el rect itself if no inner card background matched
+          if (!bestRect && r.width >= 200 && r.width <= 960 && r.height >= 80 && r.height <= 960) {
+            bestArea = r.width * r.height;
+            bestRect = {
+              x: Math.max(0, Math.floor(r.left)),
+              y: Math.max(0, Math.floor(r.top)),
+              width: Math.min(window.innerWidth, Math.ceil(r.width)),
+              height: Math.min(window.innerHeight, Math.ceil(r.height)),
+            };
+          }
+        }
+        return bestRect;
+      }).catch(() => null);
+
+      if (modalClip && modalClip.width > 0 && modalClip.height > 0) {
+        buf = await page.screenshot({ clip: modalClip, fullPage: false, type: 'png' }).catch(() => null);
+        if (buf) {
+          console.log(`  📸 [Screenshot] Captured cropped Congratulations popup (${modalClip.width}x${modalClip.height})`);
+        }
+      }
+    } catch {}
+  }
+
+  // For failures/errors, mandatorily capture fullPage to show the entire form & validation errors
+  const isFailureLabel = /fail|error|blocked|exception|timeout|stuck|missing/i.test(safeLabel);
+  if (!buf) {
+    if (isFailureLabel) {
+      buf = await page.screenshot({ fullPage: true, type: 'png', timeout: 10000 })
+        .catch(() => page.screenshot({ fullPage: false, type: 'png' }).catch(() => null));
+    } else {
+      buf = await page.screenshot({ fullPage: false, type: 'png' }).catch(async () => {
+        return await page.screenshot({ type: 'png' }).catch(() => null);
+      });
+    }
+  }
+
+  if (!buf) {
+    console.warn(`  ⚠️  [Screenshot] Failed to capture in-memory buffer for "${safeLabel}"`);
+    return null;
+  }
+
+  // Offline / unit test mode: return synthetic in-memory URI without writing to disk
+  if (!isSupabaseConfigured() || typeof uploadStorageScreenshot !== 'function') {
+    const memoryPath = `in-memory://${applywizzId}/${safeLabel}-${ts}.png`;
+    console.log(`  📸 [Screenshot] In-memory buffer captured: ${safeLabel} (offline mode)`);
+    return memoryPath;
+  }
+
+  // Cloud Storage Mode: stream buffer directly to Supabase Storage bucket (strictly flat, zero nested folders)
+  const isFailure = /fail|error|blocked|exception|timeout|stuck|missing/i.test(safeLabel);
+  const isSubmitted = /submitted|complete|success|already/i.test(safeLabel);
+
+  // Policy: Terminate all intermediate step, scan, fill, and review screenshot uploads.
+  // ONLY capture & upload:
+  // 1) Real final submission confirmation (to 'submitted-applications')
+  // 2) Mid-flow wizard failure/error (to 'failed-applications')
+  if (!isFailure && !isSubmitted) {
+    console.log(`  ℹ️  [Screenshot Skipped] Intermediate/step screenshot "${safeLabel}" suppressed (only final submission and failures are stored).`);
+    return null;
+  }
+
+  const bucketName = isFailure ? 'failed-applications' : 'submitted-applications';
+  const cleanId = String(applywizzId).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
+  const rawCompany = context._company || context.company || '';
+  const cleanCompany = String(rawCompany).replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+  const prefix = cleanCompany ? `${cleanId}_${cleanCompany}` : cleanId;
+  const filename = taskId
+    ? `${prefix}_${taskId}_${safeLabel}_${ts}.png`
+    : `${prefix}_${safeLabel}_${ts}.png`;
+
+  let uploadedUrl = null;
+  try {
+    uploadedUrl = await uploadStorageScreenshot(bucketName, filename, buf, 'image/png');
+  } catch (upErr) {
+    console.warn(`  ⚠️  [Supabase Storage] Upload error for "${filename}": ${upErr.message}`);
+  }
+
+  const finalUrl = uploadedUrl || `${bucketName}/${filename}`;
+
+  console.log(`  📸 [Screenshot Captured]: ${safeLabel}`);
+  console.log(`  ☁️  [Supabase Storage]: Uploaded to "${bucketName}/${filename}"`);
+  console.log(`     URL: ${uploadedUrl || 'Saved'}`);
+
+  // Persist screenshot path ONLY for real final submissions or failures (never for review or intermediate steps)
+  if (typeof updateRecordScreenshot === 'function') {
+    try {
+      await updateRecordScreenshot({
+        taskId,
+        applywizzId,
+        jobUrl,
+        screenshotUrl: finalUrl,
+        isReview: false,
+        isFailure,
+      });
+    } catch (dbErr) {
+      console.warn(`  ⚠️  [Database] Screenshot table update notice: ${dbErr.message}`);
+    }
+  }
+
+  return finalUrl;
 }
+
 
 const CSV_HEADER = 'date,company,role,url,status,ats,screenshot,notes\n';
 

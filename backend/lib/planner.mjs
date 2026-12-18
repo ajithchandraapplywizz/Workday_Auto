@@ -23,7 +23,7 @@ import { resolveDynamicAnswer } from './questionEngine/index.mjs';
 import { buildCurrentDateAction, getTodayMMDDYYYY } from './date-utils.mjs';
 import { getWorkdayPlatform, getWorkdayTenant } from './discovery.mjs';
 import { collectLiveFieldOptions } from './workdayDom.mjs';
-import { resolveUnknownWithLlm } from './openRouterLlm.mjs';
+import { resolveUnknownWithLlm } from './claudeLlm.mjs';
 import { shouldIncludeInScan, isSkippableUnimportantLabel, isMandatoryField, shouldSkipOptionalFill } from './scanFieldFilter.mjs';
 import { resolveMinimumAgeAnswer } from './minimumAge.mjs';
 import { ensureUsWorkdayContact } from './clientContact.mjs';
@@ -48,7 +48,7 @@ export const FIELD_MAP = [
   [/^(full\s*)?name$/i, 'personal.full_name'],  // resolved as first + last
   [/date\s*of\s*birth|birth\s*date|\bdob\b|birthday/i, 'personal.date_of_birth'],
   [/^email/i, 'personal.email'],
-  [/phone\s*device\s*type/i, '_static.Mobile'],
+  [/phone\s*device\s*type/i, 'personal.phone_device_type'],
   [/are\s*you\s*bilingual\?/i, '_static.No'],
   [/do\s*you\s*have\s*any\s*relatives\s*that\s*are\s*currently\s*employed\s*by\s*abc\s*fitness\?/i, '_static.No'],
   [/are\s*you\s*currently\s*or\s*have\s*you\s*ever\s*worked\s*at\s*an\s*abc\s*customer\s*site\?/i, '_static.No'],
@@ -69,13 +69,13 @@ export const FIELD_MAP = [
   [/do\s*you\s*possess\s*a\s*bachelor['’]?s\s*degree\s*or\s*higher/i, '_static.Yes'],
   [/do\s*you\s*have\s*a\s*minimum\s*of\s*ten\s*\(10\)\s*years.*sourcing.*procurement.*logistics.*supply\s*chain.*engineering.*manufacturing/i, '_static.Yes'],
   [/do\s*you\s*have\s*experience\s*in\s*procurement.*molding\s*suppliers/i, '_static.Yes'],
-  [/please\s*select\s*your\s*sex|^sex$/i, '_static.Male'],
-  [/^gender$|^sex$/i, 'eeo.gender'],
+  [/please\s*select\s*your\s*gender|^gender$/i, 'eeo.gender'],
+  [/please\s*select\s*your\s*sex|^sex$/i, 'eeo.gender'],
   [/hispanic\s*or\s*latino|^hispanic$/i, 'eeo.hispanic_latino'],
   [/race\/ethnicity|^race ethnicity$|^race$|^ethnicity$/i, 'eeo.race'],
   [/^veteran status$/i, 'eeo.veteran_status'],
-  [/please\s*select\s*your\s*race-ethnicity/i, '_static.Asian \(United States of America\)'],
-  [/please\s*indicate\s*whether\s*you\s*are\s*in\s*one\s*or\s*more\s*of\s*the\s*protected\s*veteran\s*categories/i, '_static.I am not a protected veteran.'],
+  [/please\s*select\s*your\s*race-ethnicity/i, 'eeo.race'],
+  [/please\s*indicate\s*whether\s*you\s*are\s*in\s*one\s*or\s*more\s*of\s*the\s*protected\s*veteran\s*categories/i, 'eeo.veteran_status'],
   [/i confirm that i understand and agree.*privacy statement/i, '_static.Yes'],
   [/yes,\s*i\s*have\s*read\s*and\s*consent\s*to\s*the\s*terms\s*and\s*conditions/i, '_static.Yes'],
   [/i\s*certify\s*that\s*i\s*have\s*read.*foregoing\s*statement/i, '_static.Yes'],
@@ -89,6 +89,8 @@ export const FIELD_MAP = [
   [/enter your name.*agency.*n\/?a/i, '_static.N/A'],
   [/country\s*(\/\s*territory\s*)?phone\s*code|^phoneNumber--countryPhoneCode/i, 'personal.country_phone_code'],
   [/^phone\s*number|^phoneNumber--phoneNumber$|^phone$/i, 'personal.phone'],
+  [/phone\s*(device)?\s*type|^phoneNumber--phoneType/i, 'personal.phone_device_type'],
+  [/mobile(\s*phone|\s*number)?/i, 'personal.phone'],
   [/phone\s*extension|^phoneNumber--extension$/i, 'personal.phone_extension'],
   [/linkedin/i, 'personal.linkedin'],
   [/portfolio|website|url|shared\s*url/i, 'personal.linkedin'],
@@ -121,14 +123,14 @@ export const FIELD_MAP = [
   [/work\s*types?|employment\s*types?|what.*schedule|shift\s*preference|available\s*for|^full[-\s]?time$/i, '_static.Full-time'],
 
   // EEO & Disclosures
-  [/please\s*select\s*your\s*gender/i, '_static.Male'],
-  [/please\s*select\s*your\s*sex/i, '_static.Male'],
+  [/please\s*select\s*your\s*gender/i, 'eeo.gender'],
+  [/please\s*select\s*your\s*sex/i, 'eeo.gender'],
   [/please\s*select\s*your\s*race-ethnicity/i, 'eeo.race'],
   [/ethnicity\s*single\s*selection/i, 'eeo.race'],
   [/yes,\s*i\s*have\s*read\s*and\s*consent\s*to\s*the\s*terms\s*and\s*conditions/i, '_static.Yes'],
-  [/please\s*select\s*yes\s*if\s*hispanic/i, '_static.No'],
+  [/please\s*select\s*yes\s*if\s*hispanic/i, 'eeo.hispanic_latino'],
   [/minimum\s*educational\s*requirements/i, '_static.Yes'],
-  [/highest\s*level\s*of\s*education\s*completed/i, '_static.Bachelor\'s Degree'],
+  [/highest\s*level\s*of\s*education\s*completed/i, 'education.degree'],
   [/please\s*select\s*the\s*veteran\s*status\s*which\s*most\s*accurately/i, 'eeo.veteran_status'],
   [/please\s*select\s*the\s*race\s*which\s*most\s*accurately/i, 'eeo.race'],
   [/^gender\s*$/i, 'eeo.gender'],
@@ -215,7 +217,95 @@ async function loadProfileFromApiOnly({ applywizzId = '' } = {}) {
   if (!profile._applyWizzHydrated && !isApplyWizzConfigured()) {
     console.warn('  ⚠️  Apply Wizz not configured — set APPLYWIZZ_ID in .env; using resume + LLM only.');
   }
-  if (profile.personal) profile.personal = normalizePersonalNames(profile.personal);
+
+  // Tier 1: Hydrate candidate facts directly from Supabase DB clients & client_questions tables
+  const cleanAwl = String(applywizzId || '').replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  if (cleanAwl) {
+    try {
+      const { getClientRecordByAwlId, hydrateSupabaseAnswers } = await import('./supabaseClient.mjs');
+      const dbClient = await getClientRecordByAwlId(cleanAwl);
+      if (dbClient) {
+        profile._dbClient = dbClient;
+        const p = profile.personal = profile.personal || {};
+        p.first_name = p.first_name || dbClient.first_name || dbClient.client_name?.split(' ')[0] || '';
+        p.last_name = p.last_name || dbClient.last_name || dbClient.client_name?.split(' ').slice(1).join(' ') || '';
+        p.full_name = p.full_name || dbClient.client_name || [p.first_name, p.last_name].filter(Boolean).join(' ');
+        p.email = p.email || dbClient.company_email || dbClient.email || '';
+        p.company_email = dbClient.company_email || p.company_email || '';
+        p.phone = p.phone || dbClient.mobile_number || dbClient.phone || '';
+        p.mobile_number = p.mobile_number || dbClient.mobile_number || '';
+        p.address_line1 = p.address_line1 || dbClient.address_line1 || dbClient.address || '';
+        p.city = p.city || dbClient.city || '';
+        p.state = p.state || dbClient.state || '';
+        p.postal_code = p.postal_code || dbClient.postal_code || dbClient.zip || '';
+        p.date_of_birth = p.date_of_birth || dbClient.date_of_birth || dbClient.dob || '';
+
+        // Guard against dummy names (e.g. 'Tsy Tsy' or 'Tsy')
+        const isDummyName = !p.first_name || p.first_name.toLowerCase() === p.last_name.toLowerCase() || p.first_name.length <= 3;
+        if (isDummyName) {
+          const { deriveNameFromCompanyEmail, deriveNameFromResumeFilename } = await import('./personName.mjs');
+          const rawResumeUrl = dbClient.raw_profile_json?.additional_information?.resume_url || dbClient.resume_url;
+          const fromResume = deriveNameFromResumeFilename(rawResumeUrl);
+          const fromEmail = deriveNameFromCompanyEmail(p.email || dbClient.company_email);
+          const legit = fromResume || fromEmail;
+          if (legit) {
+            p.first_name = legit.first_name;
+            p.last_name = legit.last_name;
+            p.full_name = legit.full_name;
+            console.log(`  🛡️ [IDENTITY GUARD] Sanitized candidate identity for ${cleanAwl}: "${legit.full_name}" (derived from ${fromResume ? 'resume' : 'company email'})`);
+          }
+        }
+
+        const exp = profile.experience = profile.experience || {};
+        exp.current_company = exp.current_company || dbClient.latest_company || dbClient.company || '';
+        exp.current_title = exp.current_title || dbClient.latest_job_title || dbClient.role || dbClient.job_title || '';
+        exp.location = exp.location || dbClient.latest_job_location || dbClient.location || '';
+        exp.currently_working = exp.currently_working ?? dbClient.currently_working ?? true;
+        exp.from_date = exp.from_date || dbClient.work_from || dbClient.from_date || '';
+        exp.to_date = exp.to_date || dbClient.work_to || dbClient.to_date || '';
+
+        const edu = profile.education = profile.education || {};
+        edu.university = edu.university || dbClient.university_or_school || dbClient.university_name || dbClient.university || dbClient.school || '';
+        edu.degree = edu.degree || dbClient.degree || dbClient.highest_education || '';
+        edu.major = edu.major || dbClient.field_of_study || dbClient.main_subject || dbClient.major || '';
+        edu.to_year = edu.to_year || dbClient.graduation_year || '';
+        edu.gpa = edu.gpa || dbClient.gpa || '';
+
+        const raw = typeof dbClient.raw_profile_json === 'string' ? JSON.parse(dbClient.raw_profile_json) : (dbClient.raw_profile_json || {});
+        const rawInfo = raw?.additional_information || {};
+
+        const eeo = profile.eeo = profile.eeo || {};
+        eeo.gender = eeo.gender || dbClient.gender || rawInfo.gender || raw?.client?.gender || '';
+        profile.gender = eeo.gender;
+        eeo.race = eeo.race || dbClient.race || rawInfo.race_ethnicity || 'Asian';
+        eeo.veteran_status = eeo.veteran_status || dbClient.veteran_status || rawInfo.veteran_status || 'I am not a protected veteran';
+        eeo.disability_status = eeo.disability_status || dbClient.disability_status || rawInfo.disability_status || 'No, I do not have a disability';
+        eeo.hispanic_latino = eeo.hispanic_latino || dbClient.hispanic_latino || rawInfo.is_hispanic_latino || 'No';
+
+        const w = profile.work_auth = profile.work_auth || {};
+        w.authorized_us = w.authorized_us ?? (dbClient.authorized_us ?? true);
+        w.require_sponsorship = w.require_sponsorship ?? (dbClient.require_sponsorship ?? false);
+        w.visa_type = w.visa_type || dbClient.visa_type || 'H1B';
+
+        if (dbClient.raw_profile_json) {
+          try {
+            if (raw?.resume_text && !profile._resumeText) {
+              profile._resumeText = raw.resume_text;
+            }
+          } catch {}
+        }
+      }
+      await hydrateSupabaseAnswers(profile);
+    } catch (dbErr) {
+      console.warn(`  ⚠️  Supabase candidate hydration note: ${dbErr.message}`);
+    }
+  }
+  if (profile.personal) {
+    profile.personal = normalizePersonalNames(profile.personal, {
+      company_email: profile.personal.email || profile._dbClient?.company_email,
+      resume_url: profile._dbClient?.raw_profile_json?.additional_information?.resume_url || profile._dbClient?.resume_url,
+    });
+  }
   await ensureUsWorkdayContact(profile);
   profile._mandatoryOnlyFill = true;
   profile._resumePath = await getResumePathForApply(profile).catch(() => null);
@@ -259,7 +349,12 @@ export async function loadProfile(profilePath, { applywizzId = '' } = {}) {
 
   mergeWorkdayDefaultAnswers(profile);
   await hydrateProfileFromApplyWizz(profile, { applywizzId });
-  if (profile.personal) profile.personal = normalizePersonalNames(profile.personal);
+  if (profile.personal) {
+    profile.personal = normalizePersonalNames(profile.personal, {
+      company_email: profile.personal.email || profile._dbClient?.company_email,
+      resume_url: profile._dbClient?.raw_profile_json?.additional_information?.resume_url || profile._dbClient?.resume_url,
+    });
+  }
   await ensureUsWorkdayContact(profile);
 
   // Default: only fill mandatory (*) fields unless profile explicitly opts in
@@ -341,6 +436,15 @@ export function mapLabelToProfileValue(label, profile, options = {}) {
     return ['External Career Site Sources', 'Anthropic'];
   }
 
+  if (/phone\s*(device)?\s*type/i.test(cleanLabel)) {
+    return profile?.personal?.phone_device_type || profile?.qa_answers?.['phone device type'] || 'Mobile';
+  }
+
+  if (/^phone\s*number|^phone$|mobile(\s*number|\s*phone)?/i.test(cleanLabel)) {
+    const raw = profile?.personal?.phone || profile?.personal?.mobile_number || profile?.phone || profile?.qa_answers?.['phone number'] || profile?._supabaseQa?.['Phone Number'] || '';
+    if (raw) return raw;
+  }
+
   if (isSignatureOrFullNameQuestion(cleanLabel)) {
     const p = profile.personal || {};
     const fullName = p.full_name || [p.first_name, p.last_name].filter(Boolean).join(' ') || profile.name || '';
@@ -365,7 +469,7 @@ export function mapLabelToProfileValue(label, profile, options = {}) {
           getNestedValue(profile, 'experience.available_to_start')
           || getNestedValue(profile, 'experience.start_date');
         if (storedDate) return String(storedDate);
-        return getTodayMMDDYYYY('Asia/Kolkata');
+        return getTodayMMDDYYYY('America/New_York');
       }
       if (path.startsWith('_static.')) {
         // Invented Yes/No/Male answers — never use. Apply Wizz or LLM must decide.
@@ -391,7 +495,7 @@ export function mapLabelToProfileValue(label, profile, options = {}) {
           getNestedValue(profile, 'experience.available_to_start')
           || getNestedValue(profile, 'experience.start_date');
         if (storedDate) return String(storedDate);
-        return getTodayMMDDYYYY('Asia/Kolkata');
+        return getTodayMMDDYYYY('America/New_York');
       }
       if (path.startsWith('_static.')) {
         continue;
@@ -688,19 +792,23 @@ export async function resolveField(field, profile, qaStore, options = {}) {
   }
   const compliance = isComplianceSensitive(rawLabel);
 
-  // For availability/start-date fields: check the profile for a stored date FIRST.
-  // buildCurrentDateAction returns today's date, which would overwrite the stored
-  // available_to_start (e.g. 09/20/2026) — so we must gate it.
+  // For availability/start-date fields: strictly use stored DB/CRM date ONLY (never fabricate today's date).
   const { isAvailabilityStartDateLabel } = await import('./date-utils.mjs');
   if (isAvailabilityStartDateLabel(rawLabel, { label: rawLabel, question: rawLabel })) {
     const storedDate =
-      profile?.experience?.available_to_start
+      profile?._desiredStartDate
+      || profile?._supabaseQa?.['when are you available to start']
+      || profile?._supabaseQa?.['what date are you available to start work']
+      || profile?._supabaseQa?.['available to start']
+      || profile?._supabaseQa?.['desired start date']
+      || profile?._supabaseQa?.['when can you start']
+      || profile?.experience?.available_to_start
       || profile?.experience?.start_date
       || (profile?.personal && profile.personal.available_to_start);
     if (storedDate) {
       return rememberResolvedAnswer(profile, normalized, String(storedDate));
     }
-    // No profile date — fall through to the dynamic-date fallback below.
+    return null;
   }
 
   const dynamicDateAction = buildCurrentDateAction(rawLabel, {
@@ -709,7 +817,7 @@ export async function resolveField(field, profile, qaStore, options = {}) {
     name: fieldObj?.name,
     automationId: fieldObj?.automationId || fieldObj?.dataAutomationId || fieldObj?.id,
     question: rawLabel,
-    timeZone: 'Asia/Kolkata',
+    timeZone: 'America/New_York',
   });
   if (dynamicDateAction) {
     return dynamicDateAction.value;
@@ -858,7 +966,7 @@ export async function generatePlan(scan, profile, { resumePath, jdText, url, qaS
       name: field.name,
       automationId: field.automationId || field.dataAutomationId || field.id,
       question: label,
-      timeZone: 'Asia/Kolkata',
+      timeZone: 'America/New_York',
     });
     if (dynamicDateAction) {
       fills.push({

@@ -6,14 +6,17 @@
  */
 
 import { fillApplicationQuestionField } from './workdayQuestionFill.mjs';
-import { handleDropdown, handleHierarchicalDropdown, handleSearchableDropdown, clickVisiblePromptOption, typeAndClickOption } from './fields.mjs';
+import { handleDropdown, handleHierarchicalDropdown, handleSearchableDropdown, clickVisiblePromptOption, clickFirstVisiblePromptOption, typeAndClickOption, safeTypeSearchBox } from './fields.mjs';
 import { resolveField, mapLabelToProfileValue, getNestedValue } from './planner.mjs';
+import { lookupResolvedAnswerFromProfile } from './clientAnswer.mjs';
+import { lookupSupabaseAnswerSync, upsertSupabaseAnswers } from './supabaseClient.mjs';
 import { createQAStore, saveAnswerToYaml } from './qaStore.mjs';
 import { lookupDefaultAnswer, leadingYesNo, selectionMatchesAnswer } from './workdayDefaults.mjs';
 import { getWorkdayTenant } from './discovery.mjs';
-import { hydrateExperienceFromLlm, pickNearestSelectOption, resolveUnknownWithLlm } from './openRouterLlm.mjs';
+import { hydrateExperienceFromLlm, pickNearestSelectOption, resolveUnknownWithLlm } from './claudeLlm.mjs';
 import { collectLiveFieldOptions } from './workdayDom.mjs';
 import { inferFromResumeFile, getResumePathForApply } from './resumeParser.mjs';
+import { resolveCandidateRoleDescription, isHardcodedInternDescription } from './roleDescriptionResolver.mjs';
 import {
   WORKDAY_DEFAULT_EXPERIENCE,
   WORKDAY_DEFAULT_EDUCATION,
@@ -151,21 +154,29 @@ async function markFieldByLabel(page, labelPattern, sectionType = null) {
       let node = el;
       for (let depth = 0; depth < 40 && node; depth++) {
         const auto = (node.getAttribute?.('data-automation-id') || '').toLowerCase();
-        if (/certificat|licen[cs]|language|award|publication|affiliation|reference|socialnetwork|volunteer/.test(auto)) {
+        const id = (node.id || '').toLowerCase();
+        const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+        const aria = (node.getAttribute?.('aria-label') || '').toLowerCase();
+        const combined = `${auto} ${id} ${cls} ${aria}`;
+        if (/certificat|licen[cs]|language|award|publication|affiliation|reference|socialnetwork|volunteer/.test(combined)) {
           return 'optional';
         }
-        // Narrow containers only — page-level workExperience wrappers are ignored here.
-        if (/workexperiencesection|work-experience-section|workexperiencepanelset/.test(auto)) return 'work';
-        if (/educationsection|educationpanelset/.test(auto)) return 'education';
+        if (/(^|[_-])work\s*experience|workexperience|work-experience|work_experience/.test(combined)) {
+          return 'work';
+        }
+        if (/(^|[_-])education|educationsection|educationpanelset|educationitem/.test(combined)) {
+          return 'education';
+        }
         node = node.parentElement;
       }
 
       // Nearest preceding heading decides (avoids page-wide false work/education hits).
       let nearest = '';
-      const headingEls = document.querySelectorAll('h1,h2,h3,h4,h5,legend,[data-automation-id*="title"],[data-automation-id*="heading"]');
+      const headingEls = document.querySelectorAll('h1,h2,h3,h4,h5,legend,[data-automation-id="panelTitle"],[data-automation-id="sectionTitle"],[data-automation-id="compositeHeader"],[data-automation-id="pageHeader"]');
       for (const h of headingEls) {
         const t = norm(h.textContent);
         if (!t || t.length > 60) continue;
+        if (/job\s*title|company|degree|school|university|field\s*of\s*study/i.test(t)) continue;
         if (h === el || (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
           nearest = t;
         }
@@ -378,23 +389,94 @@ async function isSectionRequiredInDom(page, sectionType) {
 }
 
 /**
+ * True when Work Experience or Education already has any entries/cards/inputs populated (e.g. from resume).
+ * In this case, clicking "Add" or "Add Another" is strictly forbidden.
+ * @param {import('playwright').Page} page
+ * @param {'work'|'education'} sectionType
+ * @returns {Promise<boolean>}
+ */
+export async function sectionAlreadyHasEntries(page, sectionType) {
+  return await page.evaluate((kind) => {
+    const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+    if (kind === 'work') {
+      const workScopes = document.querySelectorAll(
+        '[data-automation-id*="workExperience"], [data-automation-id*="work-experience"]'
+      );
+      for (const scope of workScopes) {
+        // Any existing card / row container
+        const rows = scope.querySelectorAll(
+          '[data-automation-id*="panelSetRow"], [data-automation-id*="workExperience-"], [data-automation-id*="row-"]'
+        );
+        if (rows.length > 0) return true;
+
+        // Any delete or remove button inside work experience proves an entry exists
+        const deleteBtn = scope.querySelector('button[data-automation-id*="delete" i], button[aria-label*="delete" i], button[aria-label*="remove" i]');
+        if (deleteBtn) return true;
+
+        // Any non-empty input for job title, company, or dates
+        const inputs = scope.querySelectorAll('input:not([type="hidden"]), textarea');
+        for (const inp of inputs) {
+          if (norm(inp.value).length > 0) return true;
+        }
+      }
+      // Also check document-wide for workExperience row indicators
+      const globalRows = document.querySelectorAll('[data-automation-id*="workExperience-"], [data-automation-id*="workExperienceSection"] [data-automation-id*="panelSetRow"]');
+      if (globalRows.length > 0) return true;
+      return false;
+    }
+
+    if (kind === 'education') {
+      const eduScopes = document.querySelectorAll(
+        '[data-automation-id*="education"], [data-automation-id*="Education"]'
+      );
+      for (const scope of eduScopes) {
+        const rows = scope.querySelectorAll(
+          '[data-automation-id*="panelSetRow"], [data-automation-id*="education-"], [data-automation-id*="row-"]'
+        );
+        if (rows.length > 0) return true;
+
+        const deleteBtn = scope.querySelector('button[data-automation-id*="delete" i], button[aria-label*="delete" i], button[aria-label*="remove" i]');
+        if (deleteBtn) return true;
+
+        const inputs = scope.querySelectorAll('input:not([type="hidden"]), textarea');
+        for (const inp of inputs) {
+          if (norm(inp.value).length > 0) return true;
+        }
+      }
+      const globalEduRows = document.querySelectorAll('[data-automation-id*="education-"], [data-automation-id*="educationSection"] [data-automation-id*="panelSetRow"]');
+      if (globalEduRows.length > 0) return true;
+      return false;
+    }
+
+    return false;
+  }, sectionType).catch(() => false);
+}
+
+/**
  * Click the Add control for Work Experience or Education only.
  * Never clicks Certifications / Languages / Awards / etc.
+ * Never clicks "Add Another".
  * @param {import('playwright').Page} page
  * @param {'work'|'education'} sectionType
  * @returns {Promise<boolean>}
  */
 async function clickRequiredSectionAdd(page, sectionType) {
+  const alreadyHasEntries = await sectionAlreadyHasEntries(page, sectionType);
+  if (alreadyHasEntries) {
+    console.log(`    ⏭️  Strictly avoiding Add click — ${sectionType} section already has entries populated`);
+    return false;
+  }
+
   const marker = await page.evaluate(({ sectionType, optionalPattern }) => {
     const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
     const optionalRe = new RegExp(optionalPattern, 'i');
     const headingSelector = 'h1,h2,h3,h4,h5,legend,[data-automation-id*="title"],[data-automation-id*="heading"],[data-automation-id="panelTitle"]';
     const headingRe = sectionType === 'work' ? /work\s*experience/i : /^education\b/i;
-    // ONLY named Adds — never bare "Add" (bare Add is how Certifications get clicked).
+    // ONLY named Adds — never bare "Add", never "Add Another".
     const namedAddRe = sectionType === 'work'
       ? /^add(\s+work)?\s*experience$/i
       : /^add\s*education$/i;
-    const forbiddenAddRe = /add(\s+(another|a|an|new))?\s*(certificat|licen[cs]|language|award|honor|publication|patent|affiliation|membership|reference|social|volunteer|credential|websites?)/i;
+    const forbiddenAddRe = /add(\s+(another|additional|a|an|new))?\s*(certificat|licen[cs]|language|award|honor|publication|patent|affiliation|membership|reference|social|volunteer|credential|websites?)|another/i;
 
     document.querySelectorAll('[data-wd-section-add]').forEach((el) => el.removeAttribute('data-wd-section-add'));
 
@@ -418,6 +500,7 @@ async function clickRequiredSectionAdd(page, sectionType) {
         btn.getAttribute('title') || '',
       ].map(norm).join(' ');
       if (forbiddenAddRe.test(name)) return true;
+      if (/\banother\b/i.test(name)) return true;
       const heading = nearestHeading(btn);
       if (optionalRe.test(heading)) return true;
       let node = btn;
@@ -437,10 +520,11 @@ async function clickRequiredSectionAdd(page, sectionType) {
       return { id, via };
     };
 
-    // Only explicit "Add Work Experience" / "Add Education" — never bare Add.
+    // Only explicit "Add Work Experience" / "Add Education" — never bare Add, never Add Another.
     for (const btn of document.querySelectorAll('button, [role="button"], a[role="button"]')) {
       const text = norm(btn.textContent);
       const aria = norm(btn.getAttribute('aria-label'));
+      if (/\banother\b/i.test(text) || /\banother\b/i.test(aria)) continue;
       if (!(namedAddRe.test(text) || namedAddRe.test(aria))) continue;
       if (isForbidden(btn)) continue;
       if (btn.offsetParent === null && btn.getClientRects().length === 0) continue;
@@ -479,6 +563,7 @@ async function clickRequiredSectionAdd(page, sectionType) {
         if (isForbidden(btn)) continue;
         const text = norm(btn.textContent);
         const aria = norm(btn.getAttribute('aria-label'));
+        if (/\banother\b/i.test(text) || /\banother\b/i.test(aria)) continue;
         const auto = btn.getAttribute('data-automation-id') || '';
         const isBareAdd = auto === 'Add' || /^(add|\+)$/i.test(text) || /^(add|\+)$/i.test(aria);
         if (!isBareAdd) continue;
@@ -503,7 +588,7 @@ async function clickRequiredSectionAdd(page, sectionType) {
     return false;
   }
   const accessible = norm(await btn.getAttribute('aria-label').catch(() => '') || await btn.innerText().catch(() => ''));
-  if (isForbiddenOptionalAddName(accessible)) {
+  if (/\banother\b/i.test(accessible) || isForbiddenOptionalAddName(accessible)) {
     console.log(`    ⏭️  Blocked Add click — forbidden name "${accessible}"`);
     return false;
   }
@@ -511,12 +596,20 @@ async function clickRequiredSectionAdd(page, sectionType) {
     console.log(`    ⏭️  Blocked Add click — disarmed optional Add`);
     return false;
   }
-  if (isRiskyMisclickButton(accessible, { allowSectionAdd: true })) {
+  if (isRiskyMisclickButton(accessible, { allowSectionAdd: true }) && !/^(add|\+)$/i.test(accessible)) {
     console.log(`    ⏭️  Blocked Add click — risky misclick "${accessible}"`);
     return false;
   }
 
-  const clicked = await safeClick(btn, {}, { allowSectionAdd: true });
+  // Button was strictly scoped to Work Experience / Education above; click directly so bare "Add" isn't blocked by safeClick
+  await btn.scrollIntoViewIfNeeded().catch(() => {});
+  let clicked = false;
+  try {
+    await btn.click({ force: true });
+    clicked = true;
+  } catch {
+    clicked = await btn.evaluate((el) => { el.click(); return true; }).catch(() => false);
+  }
   if (!clicked) return false;
   await page.waitForTimeout(900);
   console.log(`    ✓ Clicked ${sectionType} Add (${marker.via})`);
@@ -524,23 +617,32 @@ async function clickRequiredSectionAdd(page, sectionType) {
 }
 
 /** Expand Work Experience / Education if collapsed (visible fillable input missing). */
-async function ensureSectionsExpanded(page) {
+async function ensureSectionsExpanded(page, { forceWork = false, forceEdu = false } = {}) {
   const checks = [
     {
       name: 'Work Experience',
       fieldRe: /job\s*title/i,
       sectionType: 'work',
+      forced: forceWork,
     },
     {
       name: 'Education',
       fieldRe: /school\s*or\s*university|^school$/i,
       sectionType: 'education',
+      forced: forceEdu,
     },
   ];
 
   for (const check of checks) {
     if (!(await sectionPresentOnPage(page, check.sectionType))) {
       console.log(`  ℹ️  ${check.name} section not on this application — skipping expand`);
+      continue;
+    }
+
+    // Never click Add or expand if section already has entries populated from resume
+    const hasEntries = await sectionAlreadyHasEntries(page, check.sectionType);
+    if (hasEntries) {
+      console.log(`  ✓ ${check.name} section already has entries populated — strictly skipping Add / Add Another`);
       continue;
     }
 
@@ -553,7 +655,7 @@ async function ensureSectionsExpanded(page) {
       continue;
     }
 
-    console.log(`  ➕ Expanding ${check.name} section...`);
+    console.log(`  ➕ Expanding ${check.name} section${check.forced ? ' (FORCED by Review validation recovery)' : ''}...`);
     const clicked = await clickRequiredSectionAdd(page, check.sectionType);
     if (!clicked) {
       console.log(`    ℹ️  Could not expand ${check.name} — no section-specific Add button found`);
@@ -565,8 +667,11 @@ async function findFieldLocator(page, spec, sectionType) {
   const pattern = spec.labelPattern || spec.label;
 
   // 1. Check direct Workday automation-id selectors scoped to section
-  if (Array.isArray(spec.automationIds) && spec.automationIds.length) {
-    for (const autoId of spec.automationIds) {
+  const autoIds = Array.isArray(spec.automationIds)
+    ? spec.automationIds
+    : (spec.automationId ? [spec.automationId] : []);
+  if (autoIds.length) {
+    for (const autoId of autoIds) {
       const sectionPrefix = sectionType === 'work'
         ? '[data-automation-id*="workExperience" i], [data-automation-id*="work-experience" i], [data-automation-id*="workExperiencePanelSet" i]'
         : sectionType === 'education'
@@ -660,7 +765,7 @@ async function readFieldValue(fieldLoc) {
     if (pillTexts.length) return pillTexts[0];
     if (field.tagName === 'BUTTON' || field.getAttribute?.('role') === 'combobox') {
       const t = normalize(field.textContent);
-      if (t && !/^select(\s+one)?$/i.test(t) && !/^0 items selected$/i.test(t) && !/^no items selected$/i.test(t)) return t;
+      if (t && !/^select(\s+one)?$/i.test(t) && !/^0 items selected$/i.test(t) && !/^no items selected$/i.test(t) && !/^none$/i.test(t)) return t;
     }
     const btn = field.querySelector('[data-automation-id="selectWidget"] button, button[aria-haspopup="listbox"], [role="combobox"]');
     if (btn) {
@@ -673,7 +778,7 @@ async function readFieldValue(fieldLoc) {
         if (m?.[1]) return normalize(m[1]);
         return t;
       }
-      if (t && !/^select(\s+one)?$/i.test(t) && !/^0 items selected$/i.test(t) && !/^no items selected$/i.test(t)) return t;
+      if (t && !/^select(\s+one)?$/i.test(t) && !/^0 items selected$/i.test(t) && !/^no items selected$/i.test(t) && !/^none$/i.test(t)) return t;
     }
     return '';
   }).catch(() => '');
@@ -715,6 +820,7 @@ async function fillTextAggressive(page, fieldLoc, value, label) {
   if (await input.count() && await input.isVisible({ timeout: 500 }).catch(() => false)) {
     await input.click({ force: true }).catch(() => {});
     await input.fill(str);
+    await input.press('Enter').catch(() => {});
     await input.press('Tab').catch(() => {});
     const actual = await input.inputValue().catch(() => '');
     if (valuesMatch(actual, str)) {
@@ -1176,23 +1282,32 @@ function pickLocalNearestOption(label, options = [], preferred = '') {
 
 async function fillDropdownAggressive(page, fieldLoc, value, label, { searchable = false } = {}) {
   const attempts = [];
-  const variants = /degree/i.test(label) ? getDegreeVariantsForLevel(value) : [];
-  const options = /degree/i.test(label) || !searchable
-    ? [value, ...variants]
+  const isDegree = /degree/i.test(label);
+  const cleanParts = isDegree && typeof value === 'string' && value.includes('/')
+    ? value.split('/').map((s) => s.trim()).filter(Boolean)
     : [value];
-  let uniqueOptions = [...new Set(options.map(String).filter(Boolean))];
+  const primaryVal = cleanParts[0] || value;
+  const variants = isDegree ? getDegreeVariantsForLevel(primaryVal) : [];
+  const options = isDegree || !searchable
+    ? [...cleanParts, ...variants]
+    : [primaryVal];
+  let uniqueOptions = [...new Set(options.map(String).filter((s) => s && !/^none$/i.test(s) && !s.includes('/')))];
+
+  // 1. Fast check: is field already populated with matching value?
+  const existingVal = await readFieldValue(fieldLoc).catch(() => '');
+  const isExistingEmpty = !existingVal || /^(select(\s+one)?|none)$/i.test(existingVal);
+  if (!isExistingEmpty && (valuesMatch(existingVal, primaryVal) || uniqueOptions.some((o) => valuesMatch(existingVal, o)))) {
+    attempts.push(`already filled with "${existingVal}" ✓`);
+    return { ok: true, selected: existingVal, attempts };
+  }
 
   const live = await collectLiveFieldOptions(page, label, 'dropdown').catch(() => []);
   if (live.length) {
     const present = uniqueOptions.filter((opt) => live.some((o) => valuesMatch(o, opt)));
     let narrowed = present.length ? present : [pickLocalNearestOption(label, live, value)].filter(Boolean);
-    if (!narrowed.length) {
-      const llmNearest = await pickNearestSelectOption({
-        question: label,
-        options: live,
-        preferred: value,
-      }).catch(() => null);
-      if (llmNearest) narrowed = [llmNearest];
+    if (!narrowed.length && live[0]) {
+      // Fast deterministic local fallback: use first live option or closest substring without calling LLM
+      narrowed = [typeof live[0] === 'string' ? live[0] : (live[0]?.text || value)];
     }
     if (narrowed.length) {
       attempts.push(`live options narrowed to: ${narrowed.join(', ')}`);
@@ -1200,7 +1315,29 @@ async function fillDropdownAggressive(page, fieldLoc, value, label, { searchable
     }
   }
 
-  for (const opt of uniqueOptions) {
+  // 2. High-speed Direct Dropdown Trigger: Click once, evaluate all options in DOM in one single-shot
+  const trigger = fieldLoc.locator(
+    '[data-automation-id="selectWidget"] button, button[aria-haspopup="listbox"], [role="combobox"], input[role="combobox"]'
+  ).first();
+
+  if (await trigger.isVisible({ timeout: 600 }).catch(() => false)) {
+    await trigger.scrollIntoViewIfNeeded().catch(() => {});
+    await trigger.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(250);
+
+    const clicked = await clickVisiblePromptOption(page, uniqueOptions);
+    const after = await readFieldValue(fieldLoc);
+    const isAfterPopulated = Boolean(after && !/^(select(\s+one)?|none)$/i.test(after));
+    if (isAfterPopulated && (clicked || valuesMatch(after, value) || uniqueOptions.some((o) => valuesMatch(after, o)))) {
+      attempts.push(`single-shot prompt click "${after || clicked || value}" ✓`);
+      return { ok: true, selected: after || clicked || value, attempts };
+    }
+    await page.keyboard.press('Escape').catch(() => {});
+  }
+
+  // 3. Fallback: Type and click top variants only (max 2 attempts, zero 12-cycle lag)
+  const topCandidates = uniqueOptions.slice(0, 2);
+  for (const opt of topCandidates) {
     const typed = await typeAndClickOption(page, fieldLoc, opt);
     const after = await readFieldValue(fieldLoc);
     if (typed.ok || valuesMatch(after, opt)) {
@@ -1211,35 +1348,18 @@ async function fillDropdownAggressive(page, fieldLoc, value, label, { searchable
     await page.keyboard.press('Escape').catch(() => {});
   }
 
-  const trigger = fieldLoc.locator(
-    '[data-automation-id="selectWidget"] button, button[aria-haspopup="listbox"], [role="combobox"], input[role="combobox"]'
-  ).first();
-
-  if (!(await trigger.isVisible({ timeout: 800 }).catch(() => false))) {
-    const appOk = await fillApplicationQuestionField(page, label, 'select', value);
-    attempts.push(appOk ? 'fillApplicationQuestionField(select) ✓' : 'no dropdown trigger ✗');
-    return { ok: appOk, selected: value, attempts };
-  }
-
-  for (const opt of uniqueOptions) {
-    await trigger.scrollIntoViewIfNeeded().catch(() => {});
-    await trigger.click({ force: true }).catch(() => {});
-    await page.waitForTimeout(400);
-    const clicked = await clickVisiblePromptOption(page, [opt, String(opt)]);
-    if (clicked || valuesMatch(await readFieldValue(fieldLoc), opt)) {
-      attempts.push(`selected "${clicked || opt}" ✓`);
-      return { ok: true, selected: clicked || opt, attempts };
-    }
-    const result = await handleDropdown(page, trigger, opt, label);
+  // 4. Secondary fallback: handleDropdown on top candidate
+  if (await trigger.isVisible({ timeout: 400 }).catch(() => false)) {
+    const result = await handleDropdown(page, trigger, uniqueOptions[0] || value, label);
     if (result.success) {
-      attempts.push(`handleDropdown("${opt}") ✓`);
-      return { ok: true, selected: opt, attempts };
+      attempts.push(`handleDropdown("${uniqueOptions[0] || value}") ✓`);
+      return { ok: true, selected: uniqueOptions[0] || value, attempts };
     }
-    attempts.push(`try "${opt}" ✗`);
-    await page.keyboard.press('Escape').catch(() => {});
   }
 
-  return { ok: false, attempts };
+  const appOk = await fillApplicationQuestionField(page, label, 'select', value);
+  attempts.push(appOk ? 'fillApplicationQuestionField(select) ✓' : 'fillApplicationQuestionField ✗');
+  return { ok: appOk, selected: value, attempts };
 }
 
 function isFieldOfStudyFilled(current, leaf = '') {
@@ -1311,14 +1431,7 @@ async function fillSingleFieldOfStudy(page, field, unique, leaf, force) {
 
   for (const term of unique) {
     const search = page.locator('input[role="searchbox"]:visible, input[type="search"]:visible, input[placeholder*="Search" i]:visible, input[role="combobox"]:visible').last();
-    if (await search.isVisible({ timeout: 600 }).catch(() => false)) {
-      await search.fill('').catch(() => {});
-      await page.waitForTimeout(100);
-      await search.pressSequentially(term, { delay: 45 });
-    } else {
-      await page.waitForTimeout(100);
-      await page.keyboard.type(term, { delay: 45 });
-    }
+    await safeTypeSearchBox(page, search, term, { delay: 40 });
     await page.waitForTimeout(400);
     const picked = await clickVisiblePromptOption(page, [term, 'Computer Science', 'Computer Engineering']);
     if (!picked) await page.keyboard.press('Enter').catch(() => {});
@@ -1330,6 +1443,38 @@ async function fillSingleFieldOfStudy(page, field, unique, leaf, force) {
       return true;
     }
   }
+  // ── USER RULE: If options do not match typed words in Stage 1 or Stage 3,
+  // type ONE letter and pick / click the FIRST dropdown option that appears ──
+  console.log('    ↻ Field of Study words did not match — executing swift 1-letter typing + first dropdown option fallback...');
+  const firstChar = String(leaf || '').trim()[0] || 'c';
+  const letter = /^[a-z]$/i.test(firstChar) ? firstChar.toLowerCase() : 'c';
+
+  await combo.click({ force: true, timeout: 1500 }).catch(async () => {
+    await field.click({ force: true, timeout: 1500 }).catch(() => {});
+  });
+  await page.waitForTimeout(150);
+
+  const search = page.locator('input[role="searchbox"]:visible, input[type="search"]:visible, input[placeholder*="Search" i]:visible, input[role="combobox"]:visible').last();
+  await safeTypeSearchBox(page, search, letter, { delay: 30 });
+
+  await page.waitForTimeout(300);
+
+  // Click FIRST visible prompt option
+  const pickedFirst = await clickFirstVisiblePromptOption(page);
+  if (!pickedFirst) {
+    await page.keyboard.press('ArrowDown').catch(() => {});
+    await page.waitForTimeout(80);
+    await page.keyboard.press('Enter').catch(() => {});
+  }
+  await page.waitForTimeout(150);
+  await page.keyboard.press('Escape').catch(() => {});
+
+  const afterLetter = await readFieldValue(field).catch(() => '');
+  if (pickedFirst || isFieldOfStudyFilled(afterLetter, letter)) {
+    console.log(`    ✅ Field of Study (1-letter '${letter}') ← "${pickedFirst || afterLetter}"`);
+    return true;
+  }
+
   console.log('    ✗ Field of Study still empty after type+option');
   return false;
 }
@@ -1396,7 +1541,33 @@ async function fillFieldOfStudy(page, fieldLoc, answer) {
     if (appOk) return { ok: true, selected: leaf, attempts };
   }
 
-  const after = await readFieldValue(fieldLoc);
+  let after = await readFieldValue(fieldLoc);
+  if (!isFieldOfStudyFilled(after, leaf)) {
+    console.log('    ↻ Field of Study still empty on field locator — running 1-letter first dropdown fallback...');
+    const trigger = fieldLoc.locator(
+      '[data-automation-id="selectWidget"] button, button[aria-haspopup="listbox"], [role="combobox"], input[role="combobox"]'
+    ).first();
+    if (await trigger.isVisible({ timeout: 800 }).catch(() => false)) {
+      await trigger.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(200);
+      const letter = (String(leaf || '').trim()[0] || 'c').toLowerCase();
+      const searchBox = page.locator('input[role="searchbox"]:visible, input[type="search"]:visible, input[role="combobox"]:visible').last();
+      await safeTypeSearchBox(page, searchBox, letter, { delay: 45 });
+      await page.waitForTimeout(500);
+      const picked = await clickFirstVisiblePromptOption(page);
+      if (!picked) {
+        await page.keyboard.press('ArrowDown').catch(() => {});
+        await page.keyboard.press('Enter').catch(() => {});
+      }
+      await page.waitForTimeout(200);
+      await page.keyboard.press('Escape').catch(() => {});
+      after = await readFieldValue(fieldLoc);
+      if (picked || isFieldOfStudyFilled(after, letter)) {
+        attempts.push(`1-letter fallback "${letter}" clicked "${picked || after}" ✓`);
+        return { ok: true, selected: picked || after, attempts };
+      }
+    }
+  }
   return { ok: isFieldOfStudyFilled(after, leaf), selected: after || leaf, attempts };
 }
 
@@ -1417,22 +1588,30 @@ function stripKeyPrefix(overrides, prefix) {
  */
 function resolveDateFieldAnswer(profileKey, profile) {
   if (profileKey === 'experience.from_date' || profileKey === 'experience.to_date') {
+    const rawFrom = String(profile?.experience?.from_date || profile?.experience?.start_date || '').trim();
+    const rawTo = String(profile?.experience?.to_date || profile?.experience?.end_date || '').trim();
     const source = {
       ...WORKDAY_DEFAULT_EXPERIENCE,
       ...(profile?.experience || {}),
+      from_date: rawFrom || WORKDAY_DEFAULT_EXPERIENCE.from_date,
+      to_date: rawTo || WORKDAY_DEFAULT_EXPERIENCE.to_date,
     };
     const range = resolveWorkDateRange(source);
     for (const note of range.notes) console.log(`    📅 Work dates — ${note}`);
-    return profileKey === 'experience.from_date' ? range.from : range.to;
+    return profileKey === 'experience.from_date' ? (range.from || source.from_date) : (range.to || source.to_date);
   }
 
+  const rawEduFrom = String(profile?.education?.from_year || profile?.education?.start_year || '').trim();
+  const rawEduTo = String(profile?.education?.to_year || profile?.education?.graduation_year || profile?.education?.end_year || '').trim();
   const source = {
     ...WORKDAY_DEFAULT_EDUCATION,
     ...(profile?.education || {}),
+    from_year: rawEduFrom || WORKDAY_DEFAULT_EDUCATION.from_year,
+    to_year: rawEduTo || WORKDAY_DEFAULT_EDUCATION.to_year,
   };
   const range = resolveEducationYearRange(source);
   for (const note of range.notes) console.log(`    📅 Education years — ${note}`);
-  return profileKey === 'education.from_year' ? range.from : range.to;
+  return profileKey === 'education.from_year' ? (range.from || source.from_year) : (range.to || source.to_year);
 }
 
 const DATE_PROFILE_KEYS = new Set([
@@ -1442,10 +1621,94 @@ const DATE_PROFILE_KEYS = new Set([
   'education.to_year',
 ]);
 
-async function resolveAnswer(label, profileKey, labelText, profile, qaStore, url, fieldType) {
+export async function resolveAnswer(label, profileKey, labelText, profile, qaStore, url, fieldType) {
   // Dates are never hardcoded here — a wrong date is worse than an empty one.
   if (DATE_PROFILE_KEYS.has(profileKey)) {
     return resolveDateFieldAnswer(profileKey, profile);
+  }
+
+  // Check Stage 2 pre-resolved JSON answers first for fast Stage 3 fill (for non-experience-text/non-date fields)
+  if (!['experience.current_company', 'experience.current_title', 'experience.location'].includes(profileKey) && profile?._resolvedAnswersMap instanceof Map) {
+    const normLbl = String(labelText || '').toLowerCase().replace(/[\s*:]+$/, '').trim();
+    const hit = profile._resolvedAnswersMap.get(labelText)
+      || profile._resolvedAnswersMap.get(normLbl)
+      || profile._resolvedAnswersMap.get(String(labelText || '').trim());
+    const hitVal = hit && typeof hit === 'object' ? (hit.answer ?? hit.value) : hit;
+    if (hitVal !== undefined && hitVal !== null && String(hitVal).trim() !== '') {
+      return String(hitVal).trim();
+    }
+  }
+
+  // Work Experience fields must STRICTLY resolve from candidate's QA bank / genuine profile first!
+  const awlIdForCache = String(profile?._applyWizzId || profile?.applywizz_id || profile?._dbClient?.applywizz_id || '').trim();
+  const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  const cacheExpAnswer = (normKey, val) => {
+    if (!awlIdForCache || !val || isScanBypass) return;
+    upsertSupabaseAnswers(awlIdForCache, [{
+      question: normKey,
+      questionNormalized: normKey,
+      answer: String(val),
+      source: 'profile_experience',
+      fieldType: 'text',
+    }]).catch(() => {});
+  };
+
+  const unwrapQaVal = (v) => (v && typeof v === 'object' ? String(v.answer ?? v.value ?? '').trim() : String(v || '').trim());
+
+  const isValidExpText = (v) => {
+    const s = String(v ?? '').trim();
+    if (!s || /^(?:n\/?a|none|null|undefined|present|current)$/i.test(s)) return false;
+    if (/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,/-]+\d{2,4}$/i.test(s)) return false;
+    if (/^\d{1,2}[\/-]\d{2,4}$/.test(s) || /^\d{4}[\/-]\d{1,2}(?:[\/-]\d{1,2})?$/.test(s) || /^\d{4}$/.test(s)) return false;
+    return true;
+  };
+  const pickExp = (...vals) => vals.find(isValidExpText) || null;
+
+  if (profileKey === 'experience.current_company') {
+    const comp = pickExp(
+      profile?.experience?.current_company,
+      profile?.experience?.company,
+      profile?.work_experience?.[0]?.company,
+      profile?._dbClient?.latest_company,
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_company', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('company', profile)),
+    );
+    if (comp) {
+      cacheExpAnswer('work_experience_company', comp);
+      return String(comp).trim();
+    }
+  }
+  if (profileKey === 'experience.current_title') {
+    const title = pickExp(
+      profile?.experience?.current_title,
+      profile?.experience?.role,
+      profile?.experience?.title,
+      profile?.work_experience?.[0]?.job_title,
+      profile?._dbClient?.latest_job_title,
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_title', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('job title', profile)),
+    );
+    if (title) {
+      cacheExpAnswer('work_experience_title', title);
+      return String(title).trim();
+    }
+  }
+  if (profileKey === 'experience.location') {
+    const loc = pickExp(
+      profile?.experience?.location,
+      profile?.work_experience?.[0]?.location,
+      [profile?.personal?.city, profile?.personal?.state].filter(Boolean).join(', '),
+      unwrapQaVal(lookupSupabaseAnswerSync('work_experience_location', profile)),
+      unwrapQaVal(lookupSupabaseAnswerSync('location', profile)),
+    );
+    if (loc) {
+      cacheExpAnswer('work_experience_location', loc);
+      return String(loc).trim();
+    }
+  }
+  if (profileKey === 'experience.description' || /role\s*description|job\s*description/i.test(labelText || '')) {
+    const desc = await resolveCandidateRoleDescription(profile, { page, qaStore });
+    if (desc) return String(desc);
   }
 
   if (profileKey === 'education.university') {
@@ -1459,13 +1722,27 @@ async function resolveAnswer(label, profileKey, labelText, profile, qaStore, url
     }
     return fromProfile || 'Other';
   }
-  if (profileKey === 'education.degree') return profile?.education?.degree || "Bachelor's";
+  if (profileKey === 'education.degree') {
+    const rawDeg = profile?.education?.degree
+      || profile?._dbClient?.degree
+      || profile?._dbClient?.highest_education
+      || profile?._applyWizzClientContext?.client?.highest_education
+      || profile?.experience?.degree
+      || "Bachelor's";
+    return String(rawDeg);
+  }
   if (profileKey === 'education.field_of_study_hierarchy' || /field\s*of\s*study/i.test(labelText)) {
     const major = profile?.education?.major
       || (Array.isArray(profile?.education?.field_of_study_hierarchy)
         ? profile.education.field_of_study_hierarchy[profile.education.field_of_study_hierarchy.length - 1]
         : '');
     return major || 'Computer Science';
+  }
+
+  // Pre-resolved answers JSON from job_distributions (Tier 0 instant fill) — ONLY for non-experience fields
+  const preRes = lookupResolvedAnswerFromProfile(labelText || label, profile);
+  if (preRes?.answer != null && String(preRes.answer).trim() !== '') {
+    return String(preRes.answer);
   }
   if (profileKey) {
     const fromProfile = getNestedValue(profile, profileKey);
@@ -1540,9 +1817,11 @@ async function isFieldRequiredInDom(page, fieldLoc, labelText = '') {
       }
     }
 
-    // Compact formField still showing * next to the control.
-    const text = (container?.textContent || '').replace(/\s+/g, ' ').trim();
-    if (/\*/.test(text) && text.length < 280) return true;
+    // Compact formField still showing * next to the control (only if not an optional field like Location).
+    if (!/location/i.test(labelText)) {
+      const text = (container?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/\*/.test(text) && text.length < 280) return true;
+    }
     return false;
   }).catch(() => false);
 }
@@ -1559,7 +1838,21 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
 
   // Required-only mode — except Job Title / Company that must always be set when
   // the work row is open. Dates use their own * / spin-map filler below.
-  if (!isDateField && profile?._fillOptionalFields !== true && !alwaysFill) {
+  if (!isDateField && profile?._fillOptionalFields !== true) {
+    // Secret Feature: If a field is "Category", check if there is a delete button on the right and delete the row!
+    if (/category/i.test(label)) {
+      console.log(`    🔍 [Step 2 Secret Feature] "Category" field detected ("${label}") — attempting right-side delete button skip...`);
+      const deleted = await deleteCategoryRowsIfPresent(page);
+      if (deleted > 0) {
+        logBlock(sectionName, label, ['Category row deleted via right-side delete button — skipped filling']);
+        return true;
+      }
+    }
+
+    if (/^location$/i.test(label) && !profile?.experience?.location) {
+      logBlock(sectionName, label, ['Location not in profile and not strictly mandatory — skipped']);
+      return true;
+    }
     const required = await isFieldRequiredInDom(page, fieldLoc, label);
     if (!required) {
       logBlock(sectionName, label, ['optional (no *) — skipped']);
@@ -1574,6 +1867,21 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
   }
 
   const before = fieldLoc ? await readFieldValue(fieldLoc) : '';
+  const beforeClean = String(before || '').trim();
+  const isPlaceholderSelect = /^select(\s+one)?\.?$/i.test(beforeClean);
+  if (!isDateField && beforeClean && !isPlaceholderSelect) {
+    const fieldHasError = fieldLoc
+      ? await fieldLoc.evaluate((el) => {
+          if (el.getAttribute?.('aria-invalid') === 'true') return true;
+          const box = el.closest?.('[data-automation-id*="formField"], [role="group"], .css-1iyoj2o') || el.parentElement;
+          return Boolean(box?.querySelector?.('[data-automation-id="error"], [role="alert"], [aria-invalid="true"]'));
+        }).catch(() => false)
+      : false;
+    if (!fieldHasError) {
+      logBlock(sectionName, label, [`already filled: "${beforeClean}" — keeping existing value`]);
+      return true;
+    }
+  }
   if (!isDateField && type !== 'fieldofstudy' && valuesMatch(before, Array.isArray(answer) ? answer[answer.length - 1] : answer)) {
     logBlock(sectionName, label, [`already correct: "${before}" — next field`]);
     return true;
@@ -1588,7 +1896,8 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
         sectionType,
         value: answer,
         mode: type,
-        requiredOnly: Boolean(answer) ? false : (profile?._fillOptionalFields !== true && !alwaysFill),
+        preserveExisting: true,
+        requiredOnly: profile?._fillOptionalFields !== true,
       });
       if (result.skippedOptional) {
         logBlock(sectionName, label, result.attempts);
@@ -1637,20 +1946,26 @@ async function fillFieldAtAnyCost(page, sectionName, sectionType, spec, profile,
     await tryPick(pickLocalNearestOption(label, live, answer), 'DOM nearest');
 
     if (!verified) {
-      const nearest = live.length
-        ? await pickNearestSelectOption({
-          question: label,
-          options: live,
-          preferred: answer,
-          profile,
-          company: profile?._company || profile?.company,
-        })
-        : await resolveUnknownWithLlm(label, { type, required: true }, {
-          page,
-          profile,
-          company: profile?._company || profile?.company,
-        });
-      if (nearest) await tryPick(nearest, 'LLM/nearest');
+      // Step 2 Work Experience & Education fields are candidate profile facts — NEVER call LLM for Step 2!
+      const isExperienceOrEducation = sectionType === 'work' || sectionType === 'education';
+      if (!isExperienceOrEducation) {
+        const nearest = live.length
+          ? await pickNearestSelectOption({
+            question: label,
+            options: live,
+            preferred: answer,
+            profile,
+            company: profile?._company || profile?.company,
+          })
+          : await resolveUnknownWithLlm(label, { type, required: true }, {
+            page,
+            profile,
+            company: profile?._company || profile?.company,
+          });
+        if (nearest) await tryPick(nearest, 'LLM/nearest');
+      } else {
+        logBlock(sectionName, label, ['Step 2 experience/education: LLM fallback bypassed (deterministic candidate facts only)']);
+      }
     }
   } else if (!verified && (type === 'monthyear' || type === 'year')) {
     result = await fillWorkdayDateField(page, {
@@ -1790,20 +2105,20 @@ async function ensureCurrentlyWorkHere(page, currentlyWorking = false) {
 }
 
 const WORK_FIELDS = [
-  { label: 'Job Title', labelPattern: '^Job\\s*Title', automationId: 'jobTitle', key: 'experience.current_title', type: 'text', alwaysFill: true },
-  { label: 'Company', labelPattern: '^Company', automationId: 'company', key: 'experience.current_company', type: 'text', alwaysFill: true },
+  { label: 'Job Title', labelPattern: '^Job\\s*Title', automationId: 'jobTitle', key: 'experience.current_title', type: 'text' },
+  { label: 'Company', labelPattern: '^Company', automationId: 'company', key: 'experience.current_company', type: 'text' },
   { label: 'Location', labelPattern: '^Location', automationId: 'location', key: 'experience.location', type: 'text' },
-  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'experience.from_date', type: 'monthyear', alwaysFill: true },
-  { label: 'To', labelPattern: '^To\\b(?!\\s*year)|^End\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'experience.to_date', type: 'monthyear', alwaysFill: true },
+  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'experience.from_date', type: 'monthyear' },
+  { label: 'To', labelPattern: '^To\\b(?!\\s*year)|^End\\s*(Date|Month|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'experience.to_date', type: 'monthyear' },
   { label: 'Role Description', labelPattern: 'Role\\s*Description', automationId: 'description', key: 'experience.description', type: 'textarea' },
 ];
 
 const EDUCATION_CORE_FIELDS = [
-  { label: 'School or University', labelPattern: 'School\\s*or\\s*University|^School$', automationId: 'school', key: 'education.university', type: 'typeahead', alwaysFill: true },
-  { label: 'Degree', labelPattern: '^\\*?\\s*Degree', automationId: 'degree', key: 'education.degree', type: 'searchable', alwaysFill: true },
-  { label: 'Field of Study', labelPattern: 'Field\\s*of\\s*Study|^Major$', automationId: 'fieldOfStudy', key: 'education.major', type: 'fieldofstudy', alwaysFill: true },
-  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^First\\s*Year|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'education.from_year', type: 'year', alwaysFill: true },
-  { label: 'To', labelPattern: '^To\\b|^End\\s*(Date|Month|Year)?|^Last\\s*Year|^Expected\\s*Graduation|^Graduation\\s*(Date|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'education.to_year', type: 'year', alwaysFill: true },
+  { label: 'School or University', labelPattern: 'School\\s*or\\s*University|^School$', automationId: 'school', key: 'education.university', type: 'typeahead' },
+  { label: 'Degree', labelPattern: '^\\*?\\s*Degree', automationId: 'degree', key: 'education.degree', type: 'searchable' },
+  { label: 'Field of Study', labelPattern: 'Field\\s*of\\s*Study|^Major$', automationId: 'fieldOfStudy', key: 'education.major', type: 'fieldofstudy' },
+  { label: 'From', labelPattern: '^From\\b|^Start\\s*(Date|Month|Year)?|^First\\s*Year|^Dates?\\s*Attended.*From', automationId: 'startDate', key: 'education.from_year', type: 'year' },
+  { label: 'To', labelPattern: '^To\\b|^End\\s*(Date|Month|Year)?|^Last\\s*Year|^Expected\\s*Graduation|^Graduation\\s*(Date|Year)?|^Dates?\\s*Attended.*To', automationId: 'endDate', key: 'education.to_year', type: 'year' },
 ];
 
 /**
@@ -1883,11 +2198,11 @@ export async function checkMyExperienceRequiredFields(page, profile = {}) {
         // Degree
         const degreeBtn = eduSection.querySelector('[data-automation-id*="degree" i] button, [data-automation-id*="degree" i] [role="combobox"], [data-automation-id*="degree" i] input');
         const degreeVal = degreeBtn ? norm(degreeBtn.textContent || degreeBtn.value) : '';
-        if (!degreeVal || /^select/i.test(degreeVal)) {
+        if (!degreeVal || /^(select(\s+one)?|none)$/i.test(degreeVal)) {
           const degLabel = Array.from(eduSection.querySelectorAll('label')).find((l) => /degree/i.test(l.textContent || ''));
           const dInp = degLabel?.closest('[data-automation-id*="formField"], div')?.querySelector('button, [role="combobox"], input');
           const dVal = dInp ? norm(dInp.textContent || dInp.value) : '';
-          if (!dVal || /^select/i.test(dVal)) missing.push('Education: Degree');
+          if (!dVal || /^(select(\s+one)?|none)$/i.test(dVal)) missing.push('Education: Degree');
         }
 
         // Field of Study
@@ -1902,20 +2217,226 @@ export async function checkMyExperienceRequiredFields(page, profile = {}) {
       }
     }
 
+    // Check if Resume/CV section is present on My Experience and missing upload
+    const hasResumePrompt = Array.from(document.querySelectorAll('label, div, p, [data-automation-id*="file" i]')).some((el) => {
+      const t = norm(el.textContent);
+      return /upload a file.*required|resume.*required|\bresume\s*\/\s*cv\b/i.test(t);
+    }) || Boolean(document.querySelector('input[type="file"][aria-required="true"], [data-automation-id*="file-upload" i]'));
+    const hasUploadedFile = Boolean(document.querySelector('[data-automation-id="file-upload-item"], [data-automation-id="delete-file"], [data-automation-id*="uploadedFile"], [class*="file-upload-item"]'));
+    if (hasResumePrompt && !hasUploadedFile) {
+      missing.push('Resume / Document Upload');
+    }
+
     return { unfilledCount: missing.length, missing };
   }).catch(() => ({ unfilledCount: 0, missing: [] }));
 }
 
+/**
+ * Secret Feature: If a "Category" field appears on Step 2 (My Experience),
+ * find the Delete / Remove button at the right of it and click it to delete
+ * that row/section, skipping the need to fill it directly.
+ * @param {import('playwright').Page} page
+ * @returns {Promise<number>} number of category rows deleted
+ */
+export async function deleteCategoryRowsIfPresent(page) {
+  let totalDeleted = 0;
+  for (let pass = 0; pass < 5; pass++) {
+    const deletedThisPass = await page.evaluate(async () => {
+      const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+
+      // 1. Locate any element, field, or label mentioning "Category"
+      const allCategoryElements = Array.from(document.querySelectorAll(
+        'label, legend, [data-automation-id*="label"], [data-automation-id*="category" i], [id*="category" i], [name*="category" i], [data-automation-id*="formField"]'
+      )).filter((el) => {
+        const text = norm(el.textContent || el.getAttribute('aria-label') || el.getAttribute('data-automation-id') || el.id || '');
+        return /\bcategory\b/i.test(text) && text.length < 100;
+      });
+
+      if (!allCategoryElements.length) return 0;
+
+      for (const catEl of allCategoryElements) {
+        // Find enclosing row / panel / container
+        const row = catEl.closest(
+          '[data-automation-id*="panelSet"], [data-automation-id*="panel-set"], [data-automation-id*="Panel"], [data-automation-id*="panel"], [data-automation-id*="row"], fieldset, [role="group"], [data-automation-id*="formField"]'
+        ) || catEl.parentElement?.parentElement;
+
+        if (!row) continue;
+
+        // Find delete button inside this row / container or sibling to the right
+        const buttons = Array.from(row.querySelectorAll('button, [role="button"], a[role="button"]'));
+        let deleteBtn = buttons.find((btn) => {
+          const text = norm(btn.textContent);
+          const auto = btn.getAttribute('data-automation-id') || '';
+          const aria = norm(btn.getAttribute('aria-label') || '');
+          const title = norm(btn.getAttribute('title') || '');
+          return /delete|remove|trash/i.test(auto)
+            || /^(delete|remove)$/i.test(text)
+            || /delete|remove/i.test(aria)
+            || /delete|remove/i.test(title);
+        });
+
+        if (!deleteBtn) {
+          // Look for any delete button in the document positioned to the right of the category element
+          const catRect = catEl.getBoundingClientRect();
+          const allDeleteBtns = Array.from(document.querySelectorAll(
+            'button[data-automation-id*="delete" i], button[data-automation-id*="remove" i], button[aria-label*="delete" i], button[aria-label*="remove" i], [data-automation-id="panel-set-delete-button"]'
+          ));
+          deleteBtn = allDeleteBtns.find((btn) => {
+            const rect = btn.getBoundingClientRect();
+            return Math.abs(rect.top - catRect.top) < 70 && rect.left >= (catRect.left + 50);
+          });
+        }
+
+        if (deleteBtn && (deleteBtn.offsetParent !== null || deleteBtn.getClientRects().length > 0)) {
+          deleteBtn.scrollIntoView?.({ block: 'center' });
+          deleteBtn.click();
+          return 1;
+        }
+      }
+      return 0;
+    }).catch(() => 0);
+
+    if (deletedThisPass > 0) {
+      totalDeleted += deletedThisPass;
+      console.log(`    🗑️ [Step 2 Secret Feature] Detected "Category" field with delete button on the right — clicked delete to skip filling!`);
+      await page.waitForTimeout(600);
+
+      // Confirm any confirmation dialog if Workday prompts "Are you sure you want to delete?"
+      const confirmed = await page.evaluate(() => {
+        const modal = document.querySelector('[role="dialog"], [data-automation-id*="modal"], [data-automation-id*="dialog"]');
+        if (!modal) return false;
+        const confirmBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.textContent || '').trim().toLowerCase();
+          return /delete|yes|confirm|ok|remove/i.test(t);
+        });
+        if (confirmBtn) {
+          confirmBtn.click();
+          return true;
+        }
+        return false;
+      }).catch(() => false);
+
+      if (confirmed) {
+        console.log(`    ✓ Confirmed deletion modal for Category row`);
+        await page.waitForTimeout(400);
+      }
+    } else {
+      break;
+    }
+  }
+
+  return totalDeleted;
+}
+
+/**
+ * When Autofill with Resume populates multiple Work Experience or Education entries,
+ * keep only the 1st (latest) entry in each section and click the Delete icon on extras.
+ */
+export async function pruneExtraExperienceAndEducationEntries(page) {
+  let totalRemoved = 0;
+  const sections = [
+    {
+      name: 'Work Experience',
+      scopeSel: '[data-automation-id="workExperienceSection"], [data-automation-id*="workExperience" i]',
+      headingRe: '^work\\s+experience$',
+    },
+    {
+      name: 'Education',
+      scopeSel: '[data-automation-id="educationSection"], [data-automation-id*="education" i]',
+      headingRe: '^education$',
+    },
+  ];
+
+  for (const sec of sections) {
+    for (let pass = 0; pass < 15; pass++) {
+      const removedOne = await page.evaluate(({ sel, headingRe }) => {
+        const norm = (v) => (v || '').replace(/\s+/g, ' ').trim();
+        const isVisible = (el) => Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+        let scopes = Array.from(document.querySelectorAll(sel));
+
+        // Fallback: locate section container by heading text if automation-id differs
+        if (!scopes.length && headingRe) {
+          const re = new RegExp(headingRe, 'i');
+          const headings = Array.from(document.querySelectorAll('h2, h3, h4, legend, [role="heading"]'));
+          for (const h of headings) {
+            if (!isVisible(h)) continue;
+            if (re.test(norm(h.textContent))) {
+              const container = h.closest('section, [data-automation-id*="Section" i], [role="region"], div') || h.parentElement;
+              if (container) scopes.push(container);
+            }
+          }
+        }
+        if (!scopes.length) return false;
+
+        const btnSet = new Set();
+        const deleteBtnSelector = [
+          'button[data-automation-id="panel-set-delete-button"]',
+          'button[data-automation-id*="delete" i]',
+          'button[data-automation-id*="remove" i]',
+          'button[aria-label*="delete" i]',
+          'button[aria-label*="remove" i]',
+          'button[title*="delete" i]',
+          'button[title*="remove" i]',
+          '[role="button"][aria-label*="delete" i]',
+          '[role="button"][aria-label*="remove" i]',
+        ].join(', ');
+
+        for (const scope of scopes) {
+          const btns = scope.querySelectorAll(deleteBtnSelector);
+          for (const btn of btns) {
+            if (!isVisible(btn)) continue;
+            const auto = (btn.getAttribute('data-automation-id') || '').toLowerCase();
+            const aria = norm(btn.getAttribute('aria-label') || '').toLowerCase();
+            const title = norm(btn.getAttribute('title') || '').toLowerCase();
+            if (auto.includes('file') || aria.includes('file') || aria.includes('resume') || title.includes('file')) continue;
+            btnSet.add(btn);
+          }
+        }
+
+        const deleteBtns = Array.from(btnSet).sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        if (deleteBtns.length <= 1) return false;
+
+        // Keep index 0 (first/latest entry); delete the second entry (index 1)
+        const target = deleteBtns[1];
+        target.scrollIntoView?.({ block: 'center' });
+        target.click();
+        return true;
+      }, { sel: sec.scopeSel, headingRe: sec.headingRe }).catch(() => false);
+
+      if (!removedOne) break;
+      totalRemoved++;
+      await page.waitForTimeout(450).catch(() => {});
+
+      await page.evaluate(() => {
+        const modal = document.querySelector('[role="dialog"], [data-automation-id*="modal"], [data-automation-id*="dialog"]');
+        if (!modal) return;
+        const confirmBtn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.textContent || '').trim().toLowerCase();
+          return /^(delete|yes|confirm|ok|remove)$/i.test(t);
+        });
+        if (confirmBtn) confirmBtn.click();
+      }).catch(() => {});
+      await page.waitForTimeout(350).catch(() => {});
+    }
+  }
+
+  if (totalRemoved > 0) {
+    console.log(`    🗑️  Pruned ${totalRemoved} extra Work Experience / Education entry(s) — keeping only 1st (latest) entry per section.`);
+  }
+  return totalRemoved;
+}
+
 export async function handleStep2MyExperience(page, profile = {}) {
-  console.log('\n  ══════════════════════════════════════════');
-  console.log('  📋 STEP 2: MY EXPERIENCE — REQUIRED FIELDS ONLY');
-  console.log('  ══════════════════════════════════════════');
+  console.log('  📋 [Step 2: My Experience] Automating required experience & education fields...');
 
   // Defaults fill the gaps; configured values (Apply Wizz / profile.yml) win.
   profile.experience = {
     ...WORKDAY_DEFAULT_EXPERIENCE,
     ...(profile.experience || {}),
   };
+  if (isHardcodedInternDescription(profile.experience.description)) {
+    profile.experience.description = '';
+  }
   const configuredUniversity = profile?.education?.university || profile?.education?.school || '';
   profile.education = {
     ...WORKDAY_DEFAULT_EDUCATION,
@@ -1948,30 +2469,80 @@ export async function handleStep2MyExperience(page, profile = {}) {
   const stepBlocked = await pageHasValidationErrors(page);
   await skipOptionalExperienceSections(page, profile, { force: stepBlocked });
 
+  // Secret Feature: If a "Category" field appears with a delete button on the right, delete it to skip filling!
+  const deletedCat = await deleteCategoryRowsIfPresent(page);
+  if (deletedCat > 0) {
+    console.log(`    🗑️ [Step 2 Secret Feature] Cleaned up ${deletedCat} Category row(s) before My Experience fill`);
+  }
+
+  // Keep only the 1st (latest) Work Experience and 1st Education entry if Autofill with Resume created multiples
+  await pruneExtraExperienceAndEducationEntries(page);
+
+  const isScanBypass = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint);
+  if (isScanBypass) {
+    profile.experience = profile.experience || {};
+    if (!profile.experience.current_title && !profile.experience.role && !profile.experience.latest_job_title) {
+      profile.experience.current_title = 'Software Engineer';
+      profile.experience.latest_job_title = 'Software Engineer';
+    }
+    if (!profile.experience.current_company && !profile.experience.company && !profile.experience.latest_company) {
+      profile.experience.current_company = 'Technology Corp';
+      profile.experience.latest_company = 'Technology Corp';
+    }
+    if (!profile.experience.location) profile.experience.location = 'New York, NY';
+    if (!profile.experience.from_date) profile.experience.from_date = '01/2022';
+    if (!profile.experience.to_date && profile.experience.currently_working !== true) profile.experience.to_date = '12/2024';
+    if (!profile.experience.description) profile.experience.description = 'Software engineering, application development, and technical delivery.';
+
+    profile.education = profile.education || {};
+    if (!profile.education.university && !profile.education.school) profile.education.university = 'State University';
+    if (!profile.education.degree) profile.education.degree = "Bachelor's Degree";
+    if (!profile.education.field_of_study) profile.education.field_of_study = 'Computer Science';
+    if (!profile.education.from_year) profile.education.from_year = '2018';
+    if (!profile.education.to_year) profile.education.to_year = '2022';
+  }
+
   const fillOptional = profile?._fillOptionalFields === true;
 
   const hasCandidateWorkData = Boolean(
     profile.experience?.current_company ||
     profile.experience?.company ||
     profile.experience?.current_title ||
-    profile.experience?.role
+    profile.experience?.role ||
+    profile.experience?.latest_company ||
+    profile.experience?.latest_job_title ||
+    profile._dbClient?.latest_company ||
+    profile._dbClient?.latest_job_title
   );
   const hasCandidateEduData = Boolean(
     profile.education?.university ||
     profile.education?.school ||
-    profile.education?.degree
+    profile.education?.degree ||
+    profile._dbClient?.university_or_school ||
+    profile._dbClient?.degree ||
+    profile._dbClient?.education
   );
+
+  const forcedSections = profile?._forcedRequiredSections instanceof Set
+    ? profile._forcedRequiredSections
+    : new Set(Array.isArray(profile?._forcedRequiredSections) ? profile._forcedRequiredSections : []);
+  const forceWork = forcedSections.has('work');
+  const forceEdu = forcedSections.has('education');
 
   const workOnPage = await sectionPresentOnPage(page, 'work');
   const workExpanded = workOnPage && await sectionHasVisibleFields(page, 'work');
-  let workRequired = workOnPage && !workExpanded && (fillOptional || hasCandidateWorkData || await isSectionRequiredInDom(page, 'work'));
+  let workRequired = workOnPage && !workExpanded && (forceWork || fillOptional || await isSectionRequiredInDom(page, 'work'));
   const hasWorkSection = workExpanded || workRequired;
 
   const educationOnPage = await sectionPresentOnPage(page, 'education');
   const educationExpanded = educationOnPage && await sectionHasVisibleFields(page, 'education');
   let educationRequired = educationOnPage && !educationExpanded
-    && (fillOptional || hasCandidateEduData || await isSectionRequiredInDom(page, 'education'));
+    && (forceEdu || fillOptional || await isSectionRequiredInDom(page, 'education'));
   const hasEducationSection = educationExpanded || educationRequired;
+
+  if (forceWork || forceEdu) {
+    console.log(`  🚨 [DOM RECOVERY AGENT] Activating forced fill for: ${[forceWork ? 'Work Experience' : '', forceEdu ? 'Education' : ''].filter(Boolean).join(', ')}`);
+  }
 
   if (workOnPage && !hasWorkSection) {
     console.log('  ⏭️  Work Experience section optional and collapsed — no Add clicked, skipped');
@@ -1997,7 +2568,7 @@ export async function handleStep2MyExperience(page, profile = {}) {
   }
 
   if (workRequired || educationRequired) {
-  await ensureSectionsExpanded(page);
+  await ensureSectionsExpanded(page, { forceWork, forceEdu });
     // Re-disarm: expanding work/education must never leave a Certifications Add live.
     await disarmRiskyAddButtons(page);
     await skipOptionalExperienceSections(page, profile, { force: stepBlocked });
@@ -2010,16 +2581,36 @@ export async function handleStep2MyExperience(page, profile = {}) {
   }
 
   if (hasWorkSection) {
+    await deleteCategoryRowsIfPresent(page);
     console.log('\n  ▶ WORK EXPERIENCE');
     const currentlyWorking = profile?.experience?.currently_working === true || await page.evaluate(() => {
       const cb = document.querySelector('input[type="checkbox"][data-automation-id*="currentlyWork" i], input[type="checkbox"]#currentlyWorkHere');
       return Boolean(cb?.checked || cb?.getAttribute('aria-checked') === 'true');
     }).catch(() => false);
 
+    const workRecoveryCompanyRoleOnly = Boolean(profile?._workRecoveryCompanyRoleOnly);
+    if (workRecoveryCompanyRoleOnly) {
+      console.log('  🎯 [ATTEMPT 2+ WORK RECOVERY] Filling Role (Job Title), Company, and DOM-required (*) fields only; skipping optional fields.');
+    }
+
     for (const spec of WORK_FIELDS) {
+      if (workRecoveryCompanyRoleOnly && !/^(job\s*title|role|company)$/i.test(String(spec.label || '').trim())) {
+        const fieldLoc = await findFieldLocator(page, spec, 'work');
+        const isDomReq = fieldLoc ? await isFieldRequiredInDom(page, fieldLoc, spec.label) : false;
+        if (!isDomReq) {
+          console.log(`  ⏭️  Work Experience › ${spec.label} (optional in DOM during recovery — skipped)`);
+          skipped++;
+          continue;
+        }
+      }
       if (spec.label === 'To' && currentlyWorking) {
-        console.log('  ┌── Work Experience › To ──\n  │  current job ("I currently work here" checked) — no To date needed\n  └──');
-        continue;
+        const toFieldLoc = await findFieldLocator(page, spec, 'work');
+        const toRequired = toFieldLoc ? await isFieldRequiredInDom(page, toFieldLoc, 'To') : false;
+        if (!toRequired) {
+          console.log('  ┌── Work Experience › To ──\n  │  current job ("I currently work here" checked) — no To date needed\n  └──');
+          continue;
+        }
+        console.log('  ┌── Work Experience › To ──\n  │  "I currently work here" checked, but Workday marks To required — filling date\n  └──');
       }
       const ok = await fillFieldAtAnyCost(page, 'Work Experience', 'work', spec, profile, qaStore, url);
       if (ok) filled++;
@@ -2030,6 +2621,7 @@ export async function handleStep2MyExperience(page, profile = {}) {
   }
 
   if (hasEducationSection) {
+    await deleteCategoryRowsIfPresent(page);
     console.log('\n  ▶ EDUCATION (school from Supabase/default; degree from resume + LLM analysis)');
     for (const spec of EDUCATION_CORE_FIELDS) {
     const ok = await fillFieldAtAnyCost(page, 'Education', 'education', spec, profile, qaStore, url);
@@ -2042,6 +2634,22 @@ export async function handleStep2MyExperience(page, profile = {}) {
   }
 
   await handleWebsitesSection(page, profile, { force: stepBlocked });
+
+  // Ensure authentic candidate resume is uploaded if Resume/CV dropzone exists on Step 2
+  const hasResumeBox = await page.evaluate(() => {
+    const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    return /resume\s*\/\s*cv|\bresume\b|upload a file|drop files here|select files/i.test(text);
+  }).catch(() => false);
+
+  if (hasResumeBox) {
+    const { handleWorkdayResumeUpload } = await import('./engine.mjs');
+    const { getResumePathForApply } = await import('./resumeParser.mjs');
+    const rPath = profile?._resumePath || (await getResumePathForApply(profile, {}).catch(() => null));
+    if (rPath) {
+      const ok = await handleWorkdayResumeUpload(page, rPath, profile);
+      if (ok) filled++;
+    }
+  }
 
   // Auto-repair date validation error (e.g. Workday resume parsing auto-filled "To" before "From")
   const dateError = await page.evaluate(() => {
@@ -2096,10 +2704,11 @@ export async function handleStep2MyExperience(page, profile = {}) {
     }
   }
 
-  console.log('\n  ══════════════════════════════════════════');
+  // Final safety pass: ensure Stage 3 Autofill with Resume never leaves >1 Work Experience or Education card
+  await pruneExtraExperienceAndEducationEntries(page);
+
   const skipNote = skipped > 0 ? `, ${skipped} skipped (section not on page)` : '';
   console.log(`  ✓ My Experience done: ${filled} filled, ${failed} failed${skipNote}`);
-  console.log('  ══════════════════════════════════════════\n');
   return filled;
 }
 
@@ -2109,6 +2718,9 @@ export function mergeWorkdayDefaultExperienceEducation(profile) {
     ...WORKDAY_DEFAULT_EXPERIENCE,
     ...(profile.experience || {}),
   };
+  if (isHardcodedInternDescription(profile.experience.description)) {
+    profile.experience.description = '';
+  }
   const configuredUniversity = profile?.education?.university || profile?.education?.school || '';
   profile.education = {
     ...WORKDAY_DEFAULT_EDUCATION,
