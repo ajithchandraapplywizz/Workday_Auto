@@ -149,12 +149,19 @@ test('repairRequiredFieldsFromErrors handles postal code errors cleanly', async 
   // Mock page object
   const mockPage = {
     locator: () => ({
+      first: () => ({
+        isVisible: async () => false,
+        innerText: async () => '',
+        inputValue: async () => '',
+      }),
       or: () => ({
         first: () => ({
           isVisible: async () => false,
+          inputValue: async () => '',
         }),
       }),
     }),
+    getByLabel: () => ({}),
     evaluate: async () => [],
     url: () => 'https://example.myworkdayjobs.com/en-US/careers',
   };

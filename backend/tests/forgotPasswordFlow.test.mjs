@@ -112,6 +112,22 @@ test('4. executeWorkdayForgotPassword: fills email, avoids honeypot, clicks rese
       return null;
     },
     $$: async (sel) => {
+      if (sel.includes('forgotPasswordLink') || sel.includes('Forgot your password')) {
+        return [
+          {
+            isVisible: async () => true,
+            click: async () => { clickedForgot = true; },
+          },
+        ];
+      }
+      if (sel.includes('resetPasswordButton') || sel.includes('Reset Password')) {
+        return [
+          {
+            isVisible: async () => true,
+            click: async () => { clickedReset = true; },
+          },
+        ];
+      }
       if (sel.includes('password') || sel.includes('newPassword')) {
         return [
           {
@@ -126,7 +142,13 @@ test('4. executeWorkdayForgotPassword: fills email, avoids honeypot, clicks rese
     waitForTimeout: async () => {},
     waitForLoadState: async () => {},
     waitForSelector: async () => {},
-    evaluate: async () => true,
+    evaluate: async (_fn) => {
+      const src = typeof _fn === 'function' ? _fn.toString() : '';
+      if (src.includes('reset your password') || src.includes('reset link has been sent')) {
+        return clickedReset;
+      }
+      return true;
+    },
     locator: () => ({
       first: () => ({
         isVisible: async () => false,
@@ -177,8 +199,24 @@ test('4. executeWorkdayForgotPassword: fills email, avoids honeypot, clicks rese
         }),
       };
     }
+    if (u.includes('supabase') || u.includes('claim_automation_action')) {
+      const claimPayload = { claimed: true, reason: 'claimed', record: { id: 'mock-lock-1' } };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(claimPayload),
+        json: async () => claimPayload,
+      };
+    }
     return {
       ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        found: true,
+        verificationLink: 'https://target.wd5.myworkdayjobs.com/target/resetPassword?token=reset-password-test',
+        subject: 'Reset your password',
+      }),
       json: async () => ({
         found: true,
         verificationLink: 'https://target.wd5.myworkdayjobs.com/target/resetPassword?token=reset-password-test',

@@ -312,9 +312,6 @@ export function getDynamicMaxBrowsers(workerId = null) {
   }
 
   // In local development / Windows non-container environments:
-  if (Number.isFinite(envExplicit) && envExplicit > 0) {
-    return Math.floor(envExplicit);
-  }
   const isSubmitWorker = Boolean(workerId && String(workerId).includes('submit'));
   const isScanWorker = Boolean(workerId && String(workerId).includes('scan'));
 

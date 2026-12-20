@@ -547,7 +547,7 @@ async function waitForResumeUploadComplete(page, expectedFileName = '') {
         : /\.pdf\b/i.test(itemText) || /\.pdf\b/i.test(body);
       return {
         hasItem: Boolean(item && (item.offsetParent !== null || item.getClientRects().length > 0)),
-        hasDelete: Boolean(deleteBtn),
+        hasDelete: Boolean(deleteBtn && (deleteBtn.offsetParent !== null || deleteBtn.getClientRects().length > 0)),
         successBanner,
         nameHit,
         itemText: itemText.slice(0, 80),

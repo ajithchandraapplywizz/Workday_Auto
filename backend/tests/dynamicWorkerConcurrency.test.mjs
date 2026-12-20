@@ -79,15 +79,19 @@ test('getDynamicMaxBrowsers dynamically respects MAX_ACTIVE_BROWSERS from env an
 
   const originalMax = process.env.MAX_ACTIVE_BROWSERS;
   const originalRailway = process.env.RAILWAY_ENVIRONMENT;
+  const originalSharedPool = process.env.SHARED_BROWSER_POOL;
 
   try {
     delete process.env.MAX_ACTIVE_BROWSERS;
     delete process.env.RAILWAY_ENVIRONMENT;
+    delete process.env.SHARED_BROWSER_POOL;
     assert.equal(getDynamicMaxBrowsers(), 2, 'Default should be 2 concurrent browsers per container in local dev');
 
     process.env.RAILWAY_ENVIRONMENT = 'production';
-    assert.equal(getDynamicMaxBrowsers(), 1, 'In Railway container, should default strictly to 1 active browser to prevent EAGAIN');
+    process.env.SHARED_BROWSER_POOL = 'false';
+    assert.equal(getDynamicMaxBrowsers(), 1, 'In Railway container with shared pool disabled, should default strictly to 1 active browser to prevent EAGAIN');
     delete process.env.RAILWAY_ENVIRONMENT;
+    delete process.env.SHARED_BROWSER_POOL;
 
     process.env.MAX_ACTIVE_BROWSERS = '1';
     assert.equal(getDynamicMaxBrowsers(), 1, 'Should respect explicit MAX_ACTIVE_BROWSERS=1');
@@ -102,6 +106,8 @@ test('getDynamicMaxBrowsers dynamically respects MAX_ACTIVE_BROWSERS from env an
     else delete process.env.MAX_ACTIVE_BROWSERS;
     if (originalRailway !== undefined) process.env.RAILWAY_ENVIRONMENT = originalRailway;
     else delete process.env.RAILWAY_ENVIRONMENT;
+    if (originalSharedPool !== undefined) process.env.SHARED_BROWSER_POOL = originalSharedPool;
+    else delete process.env.SHARED_BROWSER_POOL;
   }
 });
 
