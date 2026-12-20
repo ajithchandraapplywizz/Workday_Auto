@@ -3221,11 +3221,14 @@ process.on('SIGINT', () => {
 
 import { fileURLToPath } from 'node:url';
 
-const isMainModule = !process.argv[1] ||
-  process.argv[1].endsWith('queue_daemon.mjs') ||
-  fileURLToPath(import.meta.url).replace(/\\/g, '/') === process.argv[1].replace(/\\/g, '/');
+const isMainModule = Boolean(
+  process.argv[1] && (
+    process.argv[1].endsWith('queue_daemon.mjs') ||
+    fileURLToPath(import.meta.url).replace(/\\/g, '/') === process.argv[1].replace(/\\/g, '/')
+  )
+);
 
-if (isMainModule && !process.argv[1]?.endsWith('index.js')) {
+if (process.env.NODE_ENV !== 'test' && isMainModule && !process.argv[1]?.endsWith('index.js')) {
   initOnStartup().catch((err) => {
     console.error(`[${new Date().toISOString()}] [DAEMON FATAL]`, err);
     process.exit(1);

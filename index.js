@@ -11,9 +11,10 @@ const daemonPath = fs.existsSync(new URL('./backend/scripts/queue_daemon.mjs', i
   ? './backend/scripts/queue_daemon.mjs'
   : './scripts/queue_daemon.mjs';
 
+const isTestEnv = process.env.NODE_ENV === 'test';
 const { initOnStartup } = await import(daemonPath);
 
-if (typeof initOnStartup === 'function') {
+if (!isTestEnv && typeof initOnStartup === 'function') {
   initOnStartup().catch((err) => {
     console.error('[RAILWAY FATAL] Failed to initialize queue daemon:', err);
     process.exit(1);
