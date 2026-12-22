@@ -1,6 +1,11 @@
 # Project Progress & Roadmap
 
 ## What's Shipped (✅ Fully Shipped)
+- ✅ **Additive Agentic Skills, SDD Workflow & Isolated Workday 3-Stage Adapters**:
+  - Added **Additive-Only / Do Not Disturb Existing Features** guardrail to `GEMINI.md`.
+  - Added SDD workflow (`.superpowers/sdd/README.md`, `docs/superpowers/plans/README.md`) and `task-observer` skill (`.agents/skills/task-observer/SKILL.md`, `.ai/skill-observations/`).
+  - Added read-only Workday `fada` diagnostic skill (`.agents/skills/fada/SKILL.md`, `.agents/skills/fada/scripts/fada-engine.mjs`) respecting Zero Local Screenshots.
+  - Added isolated Workday 3-stage adapters (`backend/lib/adapters/profileAdapter.mjs`, `stageAdapters.mjs`, `fieldFillerAdapter.mjs`, `remediationAdapter.mjs`, `pipelineOrchestrator.mjs`, `index.mjs`) and unit tests (`backend/tests/adapters.test.mjs`, 8/8 passing).
 - ✅ **Submitter Pre-Check Fast Path Loop Fix & Dynamic Dashboard Reactivity (100% Shipped & Tested)**:
   - Resolved the submitter infinite loop in `backend/lib/submissionWorkerPool.mjs`: When a candidate had already applied to a company (e.g. Boston Dynamics), `updateJobDistributionWithCheck` failed silently due to parameter signature mismatch. Hardened `updateJobDistributionWithCheck` to normalize flat arguments (`id`, `distributionId`, `cleanPatch`) and fixed the pre-check invocation. Updated stuck tasks to `already_applied`, permanently unblocking the submitter queue.
   - Verified live submissions running on Railway: `Submitting_2` successfully submitted Moffitt Cancer Center for candidate `AWL-31424` with cloud proof screenshot, and claimed new Zillow applications (`AWL-32523` and `AWL-36019`).

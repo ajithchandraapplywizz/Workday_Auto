@@ -58,6 +58,8 @@ import { trace } from './trace.mjs';
 import { PIPELINE_CONFIG, WORKER_COUNT } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
 import { createClient } from '@supabase/supabase-js';
+import { isS3Configured, uploadToS3, ensureS3BucketPublic } from './s3Storage.mjs';
+import { isPgConfigured, createPgSupabaseClient, pgRestRequest } from './pgClient.mjs';
 
 import { loadEnvConfiguration, isProduction } from '../config/envConfig.mjs';
 
@@ -69,7 +71,7 @@ export function loadLocalEnvOnce() {
   loadEnvConfiguration();
 
   // Fail-fast security: No hardcoded fallback secrets or keys allowed.
-  // Required variables (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, etc.) must come from environment.
+  // Required variables (DATABASE_URL, or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) must come from environment.
   if (!process.env.OPENROUTER_MODEL) {
     process.env.OPENROUTER_MODEL = 'openai/gpt-4o-mini';
   }
@@ -80,11 +82,12 @@ export function loadLocalEnvOnce() {
 
 export function assertRequiredEnv() {
   loadLocalEnvOnce();
+  if (isPgConfigured()) return;
   const missing = [];
   if (!process.env.SUPABASE_URL) missing.push('SUPABASE_URL');
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY) missing.push('SUPABASE_SERVICE_ROLE_KEY');
   if (missing.length > 0) {
-    throw new Error(`[FATAL SECURITY] Missing mandatory environment variables: ${missing.join(', ')}. Refusing to boot.`);
+    throw new Error(`[FATAL SECURITY] Missing mandatory database variables: set DATABASE_URL (PostgreSQL/RDS) or ${missing.join(', ')}. Refusing to boot.`);
   }
 }
 
@@ -94,9 +97,10 @@ export function sanitizeEnvKey(val = '') {
 
 function config() {
   loadLocalEnvOnce();
+  const pgConfigured = isPgConfigured();
   const url = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const key = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  return { url, key, configured: Boolean(url && key) };
+  return { url, key, pgConfigured, configured: pgConfigured || Boolean(url && key) };
 }
 
 export function isSupabaseConfigured() {
@@ -104,14 +108,23 @@ export function isSupabaseConfigured() {
 }
 
 loadLocalEnvOnce();
-export const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  })
-  : null;
+export const supabase = isPgConfigured()
+  ? createPgSupabaseClient()
+  : (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    })
+    : null;
+
+export function getDbClient() {
+  return supabase;
+}
 
 export async function request(path, { method = 'GET', query = '', body = null, prefer = '' } = {}) {
-  const { url, key } = config();
+  const { url, key, pgConfigured } = config();
+  if (pgConfigured) {
+    return pgRestRequest(path, { method, query, body, prefer });
+  }
   if (!url || !key) return null;
   const res = await httpsJsonWithRetry({
     url: `${url}/rest/v1/${path}${query}`,
@@ -839,6 +852,8 @@ export async function hasClientAppliedToCompany(applywizzId, companyName, candid
       const list = Array.isArray(clientRows[0].applied_companies) ? clientRows[0].applied_companies : [];
       const matched = list.some((entry) => {
         if (!entry || typeof entry !== 'object') return false;
+        // Skip account-only entries that have not been genuinely submitted yet.
+        if (entry.auth_status && !entry.applied_at) return false;
         const entryComp = String(entry.company || '').trim().toLowerCase();
         if (!entryComp || (entryComp !== cleanCompany && !entryComp.includes(cleanCompany) && !cleanCompany.includes(entryComp))) {
           return false;
@@ -909,6 +924,123 @@ export async function recordClientAppliedCompany(applywizzId, companyName, candi
     return true;
   } catch (err) {
     console.log(`  ⚠️  recordClientAppliedCompany warning: ${err.message?.slice(0, 100)}`);
+    return false;
+  }
+}
+
+/**
+ * Check if the candidate (AWL-ID + email) already has a Workday account recorded
+ * for this company/tenant in Supabase `clients.applied_companies` JSONB.
+ * @param {string} applywizzId
+ * @param {string} companyName
+ * @param {string} [candidateEmail]
+ * @param {string} [tenant]
+ * @returns {Promise<{hasAccount: boolean, account: object|null}>}
+ */
+export async function hasClientWorkdayAccount(applywizzId, companyName, candidateEmail = '', tenant = '') {
+  if (!isSupabaseConfigured() || !applywizzId || (!companyName && !tenant)) {
+    return { hasAccount: false, account: null };
+  }
+  const cleanId = String(applywizzId).replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  const cleanCompany = String(companyName || '').trim().toLowerCase();
+  const cleanTenant = String(tenant || '').trim().toLowerCase();
+  const cleanEmail = String(candidateEmail || '').trim().toLowerCase();
+  if (!cleanId || (!cleanCompany && !cleanTenant)) {
+    return { hasAccount: false, account: null };
+  }
+
+  try {
+    const clientRows = await request('clients', {
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=applywizz_id,company_email,applied_companies&limit=1`,
+    }).catch(() => null);
+
+    if (Array.isArray(clientRows) && clientRows[0]) {
+      const list = Array.isArray(clientRows[0].applied_companies) ? clientRows[0].applied_companies : [];
+      const found = list.find((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const entryComp = String(entry.company || '').trim().toLowerCase();
+        const entryTenant = String(entry.tenant || '').trim().toLowerCase();
+        const companyMatches = cleanCompany && entryComp && (
+          entryComp === cleanCompany || entryComp.includes(cleanCompany) || cleanCompany.includes(entryComp)
+        );
+        const tenantMatches = cleanTenant && entryTenant && entryTenant === cleanTenant;
+        if (!companyMatches && !tenantMatches) return false;
+        if (cleanEmail) {
+          const entryEmail = String(entry.email || '').trim().toLowerCase();
+          return !entryEmail || entryEmail === cleanEmail;
+        }
+        return true;
+      });
+      if (found) return { hasAccount: true, account: found };
+    }
+    return { hasAccount: false, account: null };
+  } catch (err) {
+    console.log(`  ⚠️  hasClientWorkdayAccount warning: ${err.message?.slice(0, 100)}`);
+    return { hasAccount: false, account: null };
+  }
+}
+
+/**
+ * Record a candidate's Workday account (created or signed in) for a company/tenant
+ * in Supabase `clients.applied_companies` JSONB. Preserves any existing `applied_at`
+ * timestamp and never stores plaintext passwords.
+ * @param {string} applywizzId
+ * @param {string} companyName
+ * @param {{email?: string, tenant?: string, status?: 'account_created'|'signed_in'}} [opts]
+ * @returns {Promise<boolean>}
+ */
+export async function recordClientWorkdayAccount(applywizzId, companyName, { email = '', tenant = '', status = 'signed_in' } = {}) {
+  if (!isSupabaseConfigured() || !applywizzId || (!companyName && !tenant)) return false;
+  const cleanId = String(applywizzId).replace(/["'\\[\]]/g, '').trim().toUpperCase();
+  const cleanCompany = String(companyName || tenant || '').trim();
+  const cleanTenant = String(tenant || '').trim().toLowerCase();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanId || !cleanCompany) return false;
+
+  try {
+    const clientRows = await request('clients', {
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=applywizz_id,company_email,applied_companies&limit=1`,
+    }).catch(() => null);
+    if (!Array.isArray(clientRows) || !clientRows[0]) return false;
+
+    const existing = Array.isArray(clientRows[0].applied_companies) ? clientRows[0].applied_companies : [];
+    const effectiveEmail = cleanEmail || String(clientRows[0].company_email || '').trim().toLowerCase();
+    const normComp = cleanCompany.toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    let prevMatch = null;
+    const remaining = existing.filter((e) => {
+      if (!e || typeof e !== 'object') return false;
+      const eComp = String(e.company || '').trim().toLowerCase();
+      const eTenant = String(e.tenant || '').trim().toLowerCase();
+      const eEmail = String(e.email || '').trim().toLowerCase();
+      const sameTarget = (eComp === normComp || (cleanTenant && eTenant === cleanTenant)) && eEmail === effectiveEmail;
+      if (sameTarget) {
+        prevMatch = e;
+        return false;
+      }
+      return true;
+    });
+
+    const record = {
+      ...(prevMatch || {}),
+      company: cleanCompany,
+      tenant: cleanTenant || prevMatch?.tenant || '',
+      email: effectiveEmail,
+      auth_status: status === 'account_created' ? 'account_created' : 'signed_in',
+      account_at: prevMatch?.account_at || nowIso,
+      last_signin_at: nowIso,
+    };
+
+    remaining.unshift(record);
+    await request('clients', {
+      method: 'PATCH',
+      query: `?applywizz_id=eq.${encode(cleanId)}`,
+      body: { applied_companies: remaining },
+    });
+    return true;
+  } catch (err) {
+    console.log(`  ⚠️  recordClientWorkdayAccount warning: ${err.message?.slice(0, 100)}`);
     return false;
   }
 }

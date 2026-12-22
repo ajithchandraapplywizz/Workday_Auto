@@ -1,6 +1,12 @@
 # Active Context: Workday Auto
 
 ## Current Sprint / Focus
+- **Additive Agentic Skills, SDD Workflow & Isolated Workday 3-Stage Adapters (Shipped & Tested)**:
+  - Updated `GEMINI.md` with Section 3 (**Do Not Disturb Existing Features / Additive-Only Policy**), instructing all AI agents never to alter existing working features or production logic unless explicitly instructed by the developer.
+  - Added Spec-Driven Development (SDD) workflow scaffolding in `.superpowers/sdd/README.md` and `docs/superpowers/plans/README.md`.
+  - Added Workday-adapted `task-observer` skill (`.agents/skills/task-observer/SKILL.md`) and pinned observation workspace (`.ai/skill-observations/cross-cutting-principles.md`, `.ai/skill-observations/observation-log/.keep`).
+  - Added Workday-adapted `fada` diagnostic skill (`.agents/skills/fada/SKILL.md` + read-only `.agents/skills/fada/scripts/fada-engine.mjs`) for auditing `job_distributions` and `failed_jobs` without writing any screenshots to local disk.
+  - Added isolated Workday-only 3-stage adapters in `backend/lib/adapters/` (`profileAdapter.mjs`, `stageAdapters.mjs`, `fieldFillerAdapter.mjs`, `remediationAdapter.mjs`, `pipelineOrchestrator.mjs`, `index.mjs`) with unit tests in `backend/tests/adapters.test.mjs`.
 - **Live Submissions Loop Break & Dynamic Dashboard Reactivity (100% Shipped & Tested)**:
   - **Identified Root Causes for "Why are dashboard values not changing & are submissions actually submitting?"**:
     1. *Submitter Pre-Check Fast Path Update Bug in `submissionWorkerPool.mjs`*:

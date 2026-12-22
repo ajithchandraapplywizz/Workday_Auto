@@ -9,12 +9,10 @@
  * 5. Halts immediately if Stop is requested.
  */
 
-import { updateWorkerStatus, recordJobDistributions, getActiveCaCandidateIds, recordNovelQABankAnswer } from './supabaseClient.mjs';
+import { updateWorkerStatus, recordJobDistributions, getActiveCaCandidateIds, recordNovelQABankAnswer, request as dbRequest, isSupabaseConfigured } from './supabaseClient.mjs';
 import { loadProfile } from './planner.mjs';
 import { preResolveClientAnswersDetailed } from './jobFormCache.mjs';
 import { isGlobalStopRequested, isScanStopRequested } from './browserLifecycle.mjs';
-import { getCleanSupabaseEnv } from './clusterBatchRunner.mjs';
-import { httpsJsonWithRetry } from './httpClient.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
 
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
@@ -93,18 +91,14 @@ export async function runResolvingWorkerPool(options = {}) {
   }
 
   // 1. Fetch scanned jobs with question schemas
-  const { url, key, configured } = getCleanSupabaseEnv();
-  if (!configured) {
-    console.warn(`[STAGE 2] Supabase not configured.`);
+  if (!isSupabaseConfigured()) {
+    console.warn(`[STAGE 2] Database not configured.`);
     return { success: false, error: 'Database not configured' };
   }
 
-  const scannedRes = await httpsJsonWithRetry({
-    url: `${url}/rest/v1/scanned_jobs?select=id,applywizz_id,job_url,company,role_title,scraped_questions,resolved_answers,screenshot_path&order=created_at.desc&limit=500`,
-    headers: { apikey: key, Authorization: `Bearer ${key}` },
-  });
-
-  let scannedJobs = (scannedRes.ok && scannedRes.json()) || [];
+  let scannedJobs = (await dbRequest('scanned_jobs', {
+    query: '?select=id,applywizz_id,job_url,company,role_title,scraped_questions,resolved_answers,screenshot_path&order=created_at.desc&limit=500',
+  })) || [];
   if (!Array.isArray(scannedJobs) || scannedJobs.length === 0) {
 // [SILENCED]     console.log(`[STAGE 2] No scanned jobs with questions waiting for resolution.`);
     return { success: true, processedCount: 0 };
@@ -113,11 +107,9 @@ export async function runResolvingWorkerPool(options = {}) {
   // Match scanned jobs strictly against active pending/queued/scanning batch_job_queue links.
   // Never fall back to all scanned_jobs or resurrect already_scanned jobs deleted from job_distributions.
   try {
-    const activeQRes = await httpsJsonWithRetry({
-      url: `${url}/rest/v1/batch_job_queue?select=job_url&status=in.(pending,queued,scanning)&limit=2000`,
-      headers: { apikey: key, Authorization: `Bearer ${key}` },
-    });
-    const activeRows = (activeQRes.ok && activeQRes.json()) || [];
+    const activeRows = (await dbRequest('batch_job_queue', {
+      query: '?select=job_url&status=in.(pending,queued,scanning)&limit=2000',
+    })) || [];
     const activeBatchUrls = Array.isArray(activeRows) ? activeRows.map((r) => r.job_url).filter(Boolean) : [];
     if (activeBatchUrls.length === 0) {
       return { success: true, processedCount: 0 };
@@ -156,32 +148,24 @@ export async function runResolvingWorkerPool(options = {}) {
   // Ensure candidate pool has at least 20 clients by querying clients table
   if (activeCandidateIds.length < 20) {
     try {
-      const clientRes = await httpsJsonWithRetry({
-        url: `${url}/rest/v1/clients?select=applywizz_id&limit=100`,
-        headers: { apikey: key, Authorization: `Bearer ${key}` },
-      });
-      if (clientRes.ok) {
-        const clientRows = clientRes.json() || [];
-        const extraIds = clientRows
-          .map((c) => String(c.applywizz_id || '').toUpperCase().trim())
-          .filter(Boolean);
-        activeCandidateIds = Array.from(new Set([...activeCandidateIds, ...extraIds]));
-      }
+      const clientRows = (await dbRequest('clients', {
+        query: '?select=applywizz_id&limit=100',
+      })) || [];
+      const extraIds = clientRows
+        .map((c) => String(c.applywizz_id || '').toUpperCase().trim())
+        .filter(Boolean);
+      activeCandidateIds = Array.from(new Set([...activeCandidateIds, ...extraIds]));
     } catch {}
   }
 
   // Fallback: check batch_job_queue unique applywizz_ids regardless of created_at if still under 20
   if (activeCandidateIds.length < 20) {
     try {
-      const bqRes = await httpsJsonWithRetry({
-        url: `${url}/rest/v1/batch_job_queue?select=applywizz_id&limit=2000`,
-        headers: { apikey: key, Authorization: `Bearer ${key}` },
-      });
-      if (bqRes.ok) {
-        const bqRows = bqRes.json() || [];
-        const bqIds = bqRows.flatMap((r) => parseCandidateAwlIds(r.applywizz_id));
-        activeCandidateIds = Array.from(new Set([...activeCandidateIds, ...bqIds]));
-      }
+      const bqRows = (await dbRequest('batch_job_queue', {
+        query: '?select=applywizz_id&limit=2000',
+      })) || [];
+      const bqIds = bqRows.flatMap((r) => parseCandidateAwlIds(r.applywizz_id));
+      activeCandidateIds = Array.from(new Set([...activeCandidateIds, ...bqIds]));
     } catch {}
   }
 
@@ -228,14 +212,10 @@ export async function runResolvingWorkerPool(options = {}) {
       const cleanJobUrl = String(job.job_url || '').split('?')[0].trim();
       let candidatesToProcess = [];
       try {
-        const queueRes = await httpsJsonWithRetry({
-          url: `${url}/rest/v1/batch_job_queue?job_url=ilike.${encodeURIComponent(cleanJobUrl)}*&select=applywizz_id`,
-          headers: { apikey: key, Authorization: `Bearer ${key}` },
-        });
-        if (queueRes.ok) {
-          const qRows = queueRes.json() || [];
-          candidatesToProcess = [...new Set(qRows.flatMap((r) => parseCandidateAwlIds(r.applywizz_id)))];
-        }
+        const qRows = (await dbRequest('batch_job_queue', {
+          query: `?job_url=ilike.${encodeURIComponent(cleanJobUrl)}*&select=applywizz_id`,
+        })) || [];
+        candidatesToProcess = [...new Set(qRows.flatMap((r) => parseCandidateAwlIds(r.applywizz_id)))];
       } catch {}
 
       // Ensure at least 20 clients are included for resolution across the client pool

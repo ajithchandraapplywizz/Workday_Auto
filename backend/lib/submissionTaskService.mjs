@@ -3,13 +3,9 @@
  * Single identity end-to-end: job_distributions.id
  */
 
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
-import { createClient } from '@supabase/supabase-js';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 
 loadLocalEnvOnce();
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-  : null;
 
 /**
  * Check whether a CA is assigned to a specific client.

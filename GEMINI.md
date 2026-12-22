@@ -11,5 +11,5 @@
 
 ## 3. Do Not Disturb Existing Features (Additive-Only Policy)
 - **Preserve Existing Logic & Features**: NEVER modify, refactor, or alter existing working features, production code paths, or business logic (`engine.mjs`, `queue_daemon.mjs`, `submissionWorkerPool.mjs`, `clusterBatchRunner.mjs`, `clientAnswer.mjs`, `supabaseClient.mjs`, `frontend/src/`) unless the developer **explicitly** instructs you to edit that specific existing feature.
-- **Additive & Isolated New Features**: All new capabilities (skills, diagnostic tools, SDD workflows) must be built in **new, isolated modules** (such as `.agents/skills/`, `.superpowers/sdd/`) without side-effects on existing flows.
-- **Workday-Only Scope**: All new skills and automation flows must strictly target Workday (`*.myworkdayjobs.com`) and use Node.js ES Modules (`.mjs`).
+- **Additive & Isolated New Features**: All new capabilities (skills, adapters, diagnostic tools, shadow resolvers, orchestration workflows) must be built in **new, isolated modules** (such as `backend/lib/adapters/`, `.agents/skills/`, `.superpowers/sdd/`) without side-effects on existing flows.
+- **Workday-Only Scope**: All new adapters and automation flows must strictly target Workday (`*.myworkdayjobs.com`) and use Node.js ES Modules (`.mjs`) unless explicitly instructed otherwise.
