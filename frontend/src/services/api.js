@@ -390,7 +390,7 @@ export async function checkAllApiHealth() {
 
         // 2. Probe with no-cors mode (avoids browser console CORS blocked error)
         try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'Zoho Mail Gateway online (HTTP 200)' };
         } catch {
@@ -417,7 +417,7 @@ export async function checkAllApiHealth() {
         } catch { }
 
         try {
-          await fetch('https://zoho-mail-reader.onrender.com/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
+          await fetch('https://mailreader.applywizz.ai/health', { mode: 'no-cors', signal: AbortSignal.timeout(3500) });
           const latency = Math.max(1, Math.round(performance.now() - start));
           return { ok: true, status: 'OK', time: latency, meta: 'HTTP 200 (live connected)' };
         } catch {
@@ -1087,11 +1087,72 @@ export async function fetchApplicationsDynamic({
       endMs = new Date(bounds.endIso).getTime();
     }
 
-    const { data, error } = await query;
-    if (error) {
-      console.error('Error fetching applications from job_distributions:', error);
+    let rawApps = [];
+    if (bounds && !isToday) {
+      // Past calendar date: paginate through all rows so older dates are never truncated by limit (200/300).
+      // When no explicit status filter is requested, restrict to submitted/completed rows.
+      const pageSize = 1000;
+      let from = 0;
+      let hasMorePages = true;
+      while (hasMorePages) {
+        let pageQuery = supabase
+          .from('job_distributions')
+          .select('*')
+          .order('updated_at', { ascending: false })
+          .range(from, from + pageSize - 1);
+
+        if (status && status !== 'All') {
+          const s = status.toLowerCase();
+          if (s === 'applying' || s === 'in_progress' || s === 'in_flight') {
+            pageQuery = pageQuery.in('status', ['in_progress', 'started', 'applying', 'in_flight']);
+          } else if (s === 'queued' || s === 'ready_for_review' || s === 'ready_to_review') {
+            pageQuery = pageQuery.in('status', ['ready_for_review', 'ready_to_review']).eq('is_fully_answered', true);
+          } else if (s === 'needs_answers') {
+            pageQuery = pageQuery.or('status.eq.needs_answers,is_fully_answered.eq.false');
+          } else if (s === 'submitted' || s === 'completed') {
+            pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+          } else if (s === 'already_applied') {
+            pageQuery = pageQuery.eq('status', 'already_applied');
+          } else {
+            pageQuery = pageQuery.eq('status', s);
+          }
+        } else {
+          pageQuery = pageQuery.in('status', ['submitted', 'completed']);
+        }
+
+        if (errorCategory && errorCategory !== 'All') {
+          pageQuery = pageQuery.ilike('error_category', `${errorCategory}%`);
+        }
+        if (managerId && managerId !== 'All') {
+          pageQuery = pageQuery.eq('manager_id', managerId);
+        }
+        if (caEmail && caEmail !== 'All') {
+          pageQuery = pageQuery.or(`ca_id.eq.${caEmail},ca_email.eq.${caEmail}`);
+        }
+        if (applywizzId) {
+          pageQuery = pageQuery.eq('applywizz_id', applywizzId);
+        }
+
+        const { data: pageData, error: pageError } = await pageQuery;
+        if (pageError) {
+          console.error('Error fetching applications from job_distributions:', pageError);
+          break;
+        }
+        if (!pageData || pageData.length === 0) break;
+        rawApps.push(...pageData);
+        if (pageData.length < pageSize) {
+          hasMorePages = false;
+        } else {
+          from += pageSize;
+        }
+      }
+    } else {
+      const { data, error } = await query;
+      if (error) {
+        console.error('Error fetching applications from job_distributions:', error);
+      }
+      rawApps = data || [];
     }
-    const rawApps = data || [];
 
     // Fetch active URLs strictly from most recent batch in batch_job_queue to avoid older links
     const activeBatchUrls = await getActiveRecentBatchJobUrls().catch(() => []);
@@ -1169,10 +1230,16 @@ export async function fetchApplicationsDynamic({
     // Pending ready_for_review / queued applications must always be visible regardless of 24h age
     // so the dashboard list matches the true Supabase ready_for_review queue.
 
-    // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable
+    // Filter strictly by day bounds: Submitted and failed stats are strictly for that selected day, while pending/ready_for_review tasks remain viewable on today
     if (bounds) {
       list = list.filter((item) => {
         const effTs = getApplicationEffectiveTimestamp(item);
+        if (!isToday) {
+          if (status && status !== 'All') {
+            return effTs >= startMs && effTs <= endMs;
+          }
+          return item.status === 'submitted' && effTs >= startMs && effTs <= endMs;
+        }
         if (item.status === 'submitted' || item.status === 'completed' || item.status === 'already_applied' || item.status === 'failed') {
           return effTs >= startMs && effTs <= endMs;
         }
@@ -1477,8 +1544,8 @@ export function getBackendBaseUrls() {
         add('http://localhost:3002');
       }
     } else {
-      // In production HTTPS, use same-origin relative API to avoid Mixed Content browser blocks
-      add(window.location.origin);
+      // Do NOT add window.location.origin in production HTTPS: the Front-end container has no backend daemon,
+      // so polling /api/bot/status on it spams Vite proxy ECONNREFUSED (HTTP 503).
     }
   }
   if (typeof import.meta !== 'undefined' && import.meta.env) {
@@ -2937,7 +3004,7 @@ export async function triggerAutonomousBot() {
         .eq('id', 'primary');
       if (!bcErr) supabaseSuccess = true;
       else console.warn('Note on updating bot_control:', bcErr?.message);
-      await supabase.from('worker_controls').upsert({ key: 'scan', enabled: true, status: 'running', stop_requested: false, updated_at: now }).catch(() => {});
+      await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'scan', enabled: true, status: 'running', stop_requested: false, updated_at: now })).catch(() => {});
     } catch (bcErr) {
       console.warn('Note on updating bot_control:', bcErr?.message);
     }
@@ -2961,14 +3028,11 @@ export async function triggerAutonomousBot() {
       }
     }
 
-    // 5. Webhook call strictly to Scanner/Main services (never submitter-only URLs)
-    const backendUrls = getBackendBaseUrls();
-    const scanUrls = backendUrls.filter((u) => !/submitting/i.test(u) && !u.includes(':3002'));
-    const targetScanBases = scanUrls.length > 0 ? scanUrls : backendUrls;
-    const scanEndpoints = [];
-    for (const b of new Set(targetScanBases)) {
-      scanEndpoints.push(`${b}/api/bot/start`, `${b}/api/bot/trigger`);
-    }
+    // 5. Webhook call strictly to Scanner services (1 endpoint per service, never cross-trigger Submitter or Front-end origin)
+    const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+    const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
+    const scanUrls = backendUrls.filter((u) => /scanner[-_]?resolver/i.test(u) || u.includes(':3001'));
+    const scanEndpoints = Array.from(new Set(scanUrls)).map((b) => `${b}/api/bot/start`);
     await Promise.allSettled(
       scanEndpoints.map((ep) =>
         fetch(ep, {
@@ -3038,15 +3102,12 @@ export async function stopAutonomousBot() {
           updated_at: now,
         })
         .eq('id', 'primary');
-      await supabase.from('worker_controls').upsert({ key: 'scan', enabled: false, status: 'off', stop_requested: true, updated_at: now }).catch(() => {});
+      await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'scan', enabled: false, status: 'off', stop_requested: true, updated_at: now })).catch(() => {});
     } catch (bcErr) {
       console.warn('Note on updating bot_control stop state:', bcErr?.message);
     }
 
-    // 4. Mark scanning & resolving worker rows strictly to idle in Supabase worker_status
-    const { scan } = getEnvWorkerCounts();
-    const scanningWorkerIds = Array.from({ length: scan }, (_, i) => `scanning_worker_${i + 1}`);
-    const resolvingWorkerIds = ['resolving_worker_1', 'resolving_worker_2', 'resolving_worker_3', 'resolving_worker_4'];
+    // 4. Mark scanning & resolving worker rows strictly to idle in Supabase worker_status (supports replica-suffixed worker IDs)
     await supabase
       .from('worker_status')
       .update({
@@ -3055,7 +3116,7 @@ export async function stopAutonomousBot() {
         stage: 'idle',
         updated_at: now,
       })
-      .in('worker_id', [...scanningWorkerIds, ...resolvingWorkerIds]);
+      .or('worker_id.ilike.scanning_worker_%,worker_id.ilike.resolving_worker_%');
 
     // 5. Roll back any actively processing tasks back to pending on stop
     try {
@@ -3127,7 +3188,7 @@ export async function triggerSubmissionStage() {
     } else {
       console.warn('Supabase bot_control update error:', sbErr?.message);
     }
-    await supabase.from('worker_controls').upsert({ key: 'submit', enabled: true, status: 'running', stop_requested: false, updated_at: now }).catch(() => {});
+    await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'submit', enabled: true, status: 'running', stop_requested: false, updated_at: now })).catch(() => {});
 
     // Mark submitting workers as in_flight dynamically from environment counts
     const submittingWorkerIds = Array.from({ length: submitWorkerTotal }, (_, i) => `submitting_worker_${i + 1}`);
@@ -3144,19 +3205,14 @@ export async function triggerSubmissionStage() {
     console.warn('Supabase bot_control error:', err);
   }
 
-  const backendUrls = getBackendBaseUrls();
+  const originUrl = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin.replace(/\/+$/, '') : '';
+  const backendUrls = getBackendBaseUrls().filter((u) => u && u !== originUrl);
   const isLocal = isLocalEnvironment();
 
-  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002', 'http://localhost:3001'] : [])];
-  const submitUrls = baseList.filter((u) => !/scannerresolver/i.test(u) && !u.includes(':3001'));
-  const targetSubmitBases = submitUrls.length > 0 ? submitUrls : baseList;
-  const endpoints = [];
-  for (const b of new Set(targetSubmitBases)) {
-    endpoints.push(
-      `${b}/api/bot/submit/start`,
-      `${b}/api/bot/submit`
-    );
-  }
+  const baseList = [...backendUrls, ...(isLocal ? ['http://localhost:3002'] : [])];
+  // Strictly target Submitter services only (1 endpoint per service, never cross-trigger Scanner or Front-end origin)
+  const submitUrls = baseList.filter((u) => /submitting/i.test(u) || u.includes(':3002'));
+  const endpoints = Array.from(new Set(submitUrls)).map((b) => `${b}/api/bot/submit/start`);
 
   let anyApiSuccess = false;
   await Promise.allSettled(
@@ -3209,14 +3265,12 @@ export async function stopSubmissionStage() {
       })
       .eq('id', 'primary');
     if (!sbErr) supabaseSuccess = true;
-    await supabase.from('worker_controls').upsert({ key: 'submit', enabled: false, status: 'off', stop_requested: true, updated_at: now }).catch(() => {});
+    await Promise.resolve(supabase.from('worker_controls').upsert({ key: 'submit', enabled: false, status: 'off', stop_requested: true, updated_at: now })).catch(() => {});
   } catch (err) {
     console.warn('Supabase stop error:', err);
   }
 
-  // Set submitting workers strictly to idle in worker_status dynamically
-  const { submit: submitCount } = getEnvWorkerCounts();
-  const submittingWorkerIds = Array.from({ length: submitCount }, (_, i) => `submitting_worker_${i + 1}`);
+  // Set submitting workers strictly to idle in worker_status dynamically (supports replica-suffixed worker IDs)
   try {
     await supabase
       .from('worker_status')
@@ -3226,7 +3280,7 @@ export async function stopSubmissionStage() {
         stage: 'idle',
         updated_at: now,
       })
-      .in('worker_id', submittingWorkerIds);
+      .ilike('worker_id', 'submitting_worker_%');
   } catch (wErr) {
     console.warn('Note on resetting submitting workers:', wErr?.message);
   }
@@ -3318,10 +3372,10 @@ export async function triggerAllParallelStage() {
     } else if (!sbErr) {
       supabaseSuccess = true;
     }
-    await supabase.from('worker_controls').upsert([
+    await Promise.resolve(supabase.from('worker_controls').upsert([
       { key: 'scan', enabled: true, status: 'running', stop_requested: false, updated_at: now },
       { key: 'submit', enabled: true, status: 'running', stop_requested: false, updated_at: now }
-    ]).catch(() => {});
+    ])).catch(() => {});
 
     // 2. Mark both scanning and submitting workers as in_flight
     const { scan, submit } = getEnvWorkerCounts();
@@ -3417,10 +3471,10 @@ export async function stopAllParallelStage() {
   } catch (bcErr) {
     console.warn('Note on updating bot_control for stop all:', bcErr?.message);
   }
-  await supabase.from('worker_controls').upsert([
+  await Promise.resolve(supabase.from('worker_controls').upsert([
     { key: 'scan', enabled: false, status: 'off', stop_requested: true, updated_at: now },
     { key: 'submit', enabled: false, status: 'off', stop_requested: true, updated_at: now }
-  ]).catch(() => {});
+  ])).catch(() => {});
 
   // 2. Mark ALL canonical workers strictly idle in worker_status
   const allWorkerIds = [

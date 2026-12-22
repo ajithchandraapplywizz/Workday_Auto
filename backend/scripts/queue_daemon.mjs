@@ -870,6 +870,14 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
     print10SubmissionMilestoneReport,
     getRemainingReadyForReviewCount,
   } = await import('../lib/submissionWorkerPool.mjs');
+  const {
+    WorkerCircuitBreaker,
+    WorkerRateLimiter,
+    FailureStatsTracker,
+  } = await import('../lib/reliabilityGuards.mjs');
+  const circuitBreaker = new WorkerCircuitBreaker();
+  const rateLimiter = new WorkerRateLimiter();
+  const failureStats = new FailureStatsTracker();
 
   if (!isStreaming) {
     const readyCount = await getRemainingReadyForReviewCount().catch(() => 0);
@@ -986,6 +994,25 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             continue;
           }
 
+          if (circuitBreaker.isTripped(workerId)) {
+            const remainingMs = circuitBreaker.getCooldownRemainingMs(workerId);
+            const waitSec = Math.ceil(remainingMs / 1000);
+            console.warn(`⏸️ [CIRCUIT BREAKER] [${workerId}] Cooling down for ${waitSec}s before auto-resuming...`);
+            await new Promise((r) => setTimeout(r, Math.min(Math.max(remainingMs, 1000), 15000)));
+            if (!circuitBreaker.isTripped(workerId)) {
+              console.log(`🔄 [CIRCUIT BREAKER] [${workerId}] Cooldown complete — worker auto-reset and resuming.`);
+            }
+            continue;
+          }
+
+          const rateCheck = rateLimiter.canProceed(workerId);
+          if (!rateCheck.allowed) {
+            const waitSec = Math.ceil(rateCheck.waitMs / 1000);
+            console.log(`⏱️ [RATE LIMITER] [${workerId}] Hourly cap reached (${rateCheck.countInLastHour}/${rateLimiter.maxPerHour}). Waiting ${Math.min(waitSec, 30)}s before re-checking...`);
+            await new Promise((r) => setTimeout(r, Math.min(rateCheck.waitMs, 30000)));
+            continue;
+          }
+
         const claimedTask = await claimNextTask(workerId);
         if (!claimedTask) {
           activeSubmittingWorkers.delete(workerId);
@@ -1069,6 +1096,9 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             workerId,
             headless: HEADLESS,
           });
+          if (!res?.skippedBrowser) {
+            rateLimiter.recordAttempt(workerId);
+          }
 
           const isSubmittedOrApplied = res?.status === 'submitted' || res?.status === 'completed' || res?.status === 'already_applied';
           const shotUrl = isSubmittedOrApplied
@@ -1076,6 +1106,26 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
             : (res?.screenshotUrl || res?.failureScreenshotUrl || null);
           const errDetail = res?.error || res?.reason || res?.failureReason || '';
           console.log(`📋 [${SERVICE_NAME}] [${workerId}] [SUBMITTER DISPATCH] AWL-ID: ${claimedTask.applywizz_id} | Status: ${res?.status || 'done'}${errDetail ? ` | Reason: ${errDetail}` : ''} | Company: ${claimedTask.company || 'Workday'} | Screenshot: ${shotUrl || 'None'}`);
+
+          if (isSubmittedOrApplied || res?.status === 'job_expired') {
+            circuitBreaker.recordSuccess(workerId);
+          } else {
+            const failStep = res?.stoppedAtStep || res?.failedAtStep || 'Unknown';
+            failureStats.record(failStep, errDetail || 'Submission error');
+            const cb = circuitBreaker.recordFailure(workerId, errDetail || 'Submission error');
+            if (cb.tripped) {
+              const top3 = failureStats.getTopCauses(3).map((c) => `${c.cause} (${c.count})`).join(' | ');
+              const cooldownSec = Math.ceil((cb.cooldownMs || 120000) / 1000);
+              console.error(`🛑 [CIRCUIT BREAKER TRIPPED] [${workerId}] Pausing ${cooldownSec}s after ${cb.consecutiveFailures}/${cb.maxConsecutiveFailures} consecutive failures. Top failure causes: ${top3 || cb.lastReason}`);
+              await updateWorkerStatus(workerId, {
+                state: 'idle',
+                stage: 'submitting',
+                current_application_id: null,
+                error_message: `Circuit breaker cooldown (${cooldownSec}s after ${cb.consecutiveFailures} consecutive failures): ${cb.lastReason}`,
+              }).catch(() => {});
+              continue;
+            }
+          }
           if (res?.skippedBrowser) {
             console.log(`⚡ [${SERVICE_NAME}] [${workerId}] Pre-check: Already applied to this job! Skipped browser launch & saved compute.`);
           }
@@ -1125,9 +1175,10 @@ export async function runStage3Submissions({ isStreaming = false, force = false 
           continue;
         }
 
-        // ⚡ IMMEDIATE PICKUP: Immediately pick next job in queue right after previous filling & screenshot!
-        console.log(`⚡ [${workerId}] Completed application & saved proof screenshot. Immediately picking next application...`);
-        await new Promise((r) => setTimeout(r, 20));
+        // Sane volume pacing delay (15-30s randomized) unless pre-check fast-path skipped browser
+        const pacingDelayMs = res?.skippedBrowser ? 200 : rateLimiter.getNextDelayMs();
+        console.log(`⏱️ [${workerId}] Completed task. Pacing ${Math.round(pacingDelayMs / 1000)}s before next application...`);
+        await new Promise((r) => setTimeout(r, pacingDelayMs));
       } catch (outerLoopErr) {
         console.error(`⚠️ [${workerId}] Top-level worker loop error (auto-recovering in 3s):`, outerLoopErr?.message || outerLoopErr);
         await new Promise((r) => setTimeout(r, 3000));
@@ -1341,6 +1392,11 @@ export async function runScanAndResolveParallel({ force = false } = {}) {
         });
         await new Promise((r) => setTimeout(r, 2000));
         continue;
+      }
+
+      if (isGlobalStopRequested() || isScanStopRequested() || scanStopRequested) {
+        console.log(`🛑 [DAEMON] Scan stop requested before cycle start — exiting scan loop cleanly.`);
+        break;
       }
 
       await syncBotControlState({
@@ -2846,10 +2902,16 @@ export async function initOnStartup() {
         bc?.last_action_requested === 'stop_pipeline'
       );
 
+      const bcUpdatedAtMs = bc?.updated_at ? Date.parse(bc.updated_at) : 0;
+      const bcStopAgeMs = Number.isFinite(bcUpdatedAtMs) && bcUpdatedAtMs > 0 ? (Date.now() - bcUpdatedAtMs) : 999999;
+
       if (isGlobalStop) {
-        if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running' || activeSubmittingWorkers.size > 0 || isScanLoopExecuting || isSubmitLoopExecuting) {
+        if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running' || activeSubmittingWorkers.size > 0 || isScanLoopExecuting || isSubmitLoopExecuting || !isGlobalStopRequested()) {
           console.log(`\n🛑 [SWITCH] Global / Universal STOP switch detected in bot_control! Stopping all workers and active browsers instantly...`);
           await stopAutonomousPool();
+        }
+        // Keep stop flags latched for 8s so all multi-replica containers observe the stop signal before clearing
+        if (bcStopAgeMs > 8000 && (bc?.stop_requested === true || bc?.universal_stop_requested === true || bc?.last_action_requested)) {
           if (scanCtrl?.stop_requested) await updateWorkerControl('scan', { stop_requested: false }).catch(() => { });
           if (submitCtrl?.stop_requested) await updateWorkerControl('submit', { stop_requested: false }).catch(() => { });
           await syncBotControlState({
@@ -2869,13 +2931,6 @@ export async function initOnStartup() {
             stop_requested: false,
             last_action_requested: null,
             current_action: 'Idle (Stopped by user)',
-          }).catch(() => { });
-        } else if (bc?.stop_requested === true || bc?.universal_stop_requested === true) {
-          // Clear latched global stop flags once idle so subsequent triggers are never blocked
-          await syncBotControlState({
-            stop_requested: false,
-            universal_stop_requested: false,
-            last_action_requested: null,
           }).catch(() => { });
         }
         nextDelay = 500;
@@ -2919,9 +2974,11 @@ export async function initOnStartup() {
         );
 
         if (isScanExplicitStop || (isScanTurnOff && (Date.now() - lastDirectScanWebhookAt > 3000))) {
-          if (scanStatus === 'running' || isScanLoopExecuting) {
+          if (scanStatus === 'running' || isScanLoopExecuting || (isScanExplicitStop && !isScanStopRequested())) {
             console.log(`\n🛑 [SWITCH (SCANNER)] Turn OFF detected in bot_control! Halting scanner workers & closing browsers instantly...`);
             await stopScanPool();
+          }
+          if (isScanExplicitStop && bcStopAgeMs > 8000) {
             if (scanCtrl?.stop_requested) await updateWorkerControl('scan', { stop_requested: false }).catch(() => { });
             await syncBotControlState({
               scan_status: 'off',
@@ -2978,8 +3035,11 @@ export async function initOnStartup() {
           (bc?.trigger_requested && (bc?.stage === 'submitting' || bc?.stage === 'parallel')) ||
           (submitCtrl && (submitCtrl.enabled === true || submitCtrl.status === 'running') && !submitCtrl.stop_requested)
         );
-        // Only an explicit user stop signal (not a passive 'off' from another container/replica) halts an active submitter
-        const isSubmitTurnOff = isSubmitExplicitStop;
+        // Respect both explicit stop signals AND sustained 'off' state in bot_control (matches Scanner behavior)
+        const isSubmitTurnOff = isSubmitExplicitStop || (
+          !hasExplicitSubmitStart &&
+          Boolean(bc?.submit_status === 'off' || bc?.submit_enabled === false)
+        );
 
         const isSubmitTurnOn = !isSubmitTurnOff && Boolean(
           hasExplicitSubmitStart ||
@@ -2987,10 +3047,13 @@ export async function initOnStartup() {
           bc?.submit_enabled === true
         );
 
-        if (isSubmitTurnOff) {
-          if (submitStatus === 'running' || isSubmitLoopExecuting || activeSubmittingWorkers.size > 0) {
+        if (isSubmitExplicitStop || (isSubmitTurnOff && (Date.now() - lastDirectSubmitWebhookAt > 3000))) {
+          if (submitStatus === 'running' || isSubmitLoopExecuting || activeSubmittingWorkers.size > 0 || (isSubmitExplicitStop && !isSubmitStopRequested())) {
             console.log(`\n🛑 [SWITCH (SUBMITTER)] Turn OFF detected in bot_control! Halting submitter workers & closing browsers instantly...`);
             await stopSubmitPool();
+          }
+          // Hold explicit stop flags latched for 8s so all multi-replica containers observe STOP before clearing
+          if (isSubmitExplicitStop && bcStopAgeMs > 8000) {
             if (submitCtrl?.stop_requested) await updateWorkerControl('submit', { stop_requested: false }).catch(() => { });
             await syncBotControlState({
               submit_status: 'off',
@@ -3038,17 +3101,31 @@ export async function initOnStartup() {
       }
 
       // Heartbeat: keep bot_control active & role status synced while scanning or submitting
-      if (isPoolRunning || scanStatus === 'running' || submitStatus === 'running') {
-        const hbPatch = { is_running: true, stage: currentStage };
-        if (SERVICE_ROLE === 'submitter' || SERVICE_ROLE === 'all') {
-          hbPatch.submit_status = submitStatus;
-          hbPatch.submit_enabled = submitStatus === 'running';
+      // NEVER overwrite bot_control back to 'running' if an operator stop/off signal is present!
+      const hasAnyStopInBc = Boolean(
+        bc?.stop_requested ||
+        bc?.scan_stop_requested ||
+        bc?.submit_stop_requested ||
+        bc?.universal_stop_requested ||
+        String(bc?.last_action_requested || '').startsWith('stop')
+      );
+      if (!hasAnyStopInBc && (isPoolRunning || scanStatus === 'running' || submitStatus === 'running')) {
+        const hbPatch = {};
+        if ((SERVICE_ROLE === 'submitter' || SERVICE_ROLE === 'all') && submitStatus === 'running' && bc?.submit_status !== 'off' && bc?.submit_enabled !== false) {
+          hbPatch.submit_status = 'running';
+          hbPatch.submit_enabled = true;
+          hbPatch.is_running = true;
+          hbPatch.stage = currentStage;
         }
-        if (SERVICE_ROLE === 'scanner' || SERVICE_ROLE === 'all') {
-          hbPatch.scan_status = scanStatus;
-          hbPatch.scan_enabled = scanStatus === 'running';
+        if ((SERVICE_ROLE === 'scanner' || SERVICE_ROLE === 'all') && scanStatus === 'running' && bc?.scan_status !== 'off' && bc?.scan_enabled !== false) {
+          hbPatch.scan_status = 'running';
+          hbPatch.scan_enabled = true;
+          hbPatch.is_running = true;
+          hbPatch.stage = currentStage;
         }
-        await syncBotControlState(hbPatch).catch(() => { });
+        if (Object.keys(hbPatch).length > 0) {
+          await syncBotControlState(hbPatch).catch(() => { });
+        }
       }
 
       // ── Resilient Fallback Bridge via worker_status table ──
@@ -3146,11 +3223,14 @@ process.on('SIGINT', () => {
 
 import { fileURLToPath } from 'node:url';
 
-const isMainModule = !process.argv[1] ||
-  process.argv[1].endsWith('queue_daemon.mjs') ||
-  fileURLToPath(import.meta.url).replace(/\\/g, '/') === process.argv[1].replace(/\\/g, '/');
+const isMainModule = Boolean(
+  process.argv[1] && (
+    process.argv[1].endsWith('queue_daemon.mjs') ||
+    fileURLToPath(import.meta.url).replace(/\\/g, '/') === process.argv[1].replace(/\\/g, '/')
+  )
+);
 
-if (isMainModule && !process.argv[1]?.endsWith('index.js')) {
+if (process.env.NODE_ENV !== 'test' && isMainModule && !process.argv[1]?.endsWith('index.js')) {
   initOnStartup().catch((err) => {
     console.error(`[${new Date().toISOString()}] [DAEMON FATAL]`, err);
     process.exit(1);

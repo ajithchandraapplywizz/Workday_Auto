@@ -4,6 +4,25 @@ import { EventEmitter } from 'node:events';
 export const browserLifecycleEvents = new EventEmitter();
 browserLifecycleEvents.setMaxListeners(0);
 
+/**
+ * Returns a short, deterministic per-container replica suffix when running on
+ * multi-replica Railway (RAILWAY_REPLICA_ID), preventing worker_id collisions.
+ * Returns '' in single-instance / local environments.
+ */
+export function getReplicaSuffix(replicaId = process.env.RAILWAY_REPLICA_ID || process.env.REPLICA_ID || '') {
+  const clean = String(replicaId || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  if (!clean) return '';
+  return `_r${clean.slice(0, 6)}`;
+}
+
+export function withReplicaSuffix(workerId, replicaId) {
+  const base = String(workerId || '').trim();
+  if (!base) return base;
+  const suffix = getReplicaSuffix(replicaId);
+  if (!suffix || base.endsWith(suffix)) return base;
+  return `${base}${suffix}`;
+}
+
 const activeSlotWaiters = new Set();
 
 /**
@@ -275,19 +294,27 @@ export function getDynamicMaxBrowsers(workerId = null) {
     if (Number.isFinite(envExplicit) && envExplicit > 0) {
       return Math.floor(envExplicit);
     }
+    if (process.env.SHARED_BROWSER_POOL !== 'false') {
+      const sharedBrowsers = Math.max(1, Number(process.env.MAX_SHARED_BROWSERS) || 1);
+      const tabsPerBrowser = Math.max(1, Number(process.env.MAX_TABS_PER_BROWSER) || 3);
+      return sharedBrowsers * tabsPerBrowser;
+    }
     const isScanRole = (process.env.SERVICE_ROLE === 'scanner' || process.env.ROLE === 'scanner') ||
       Boolean(workerId && String(workerId).includes('scan'));
-    if (isScanRole) {
-      if (scannerCrashFallback) return 1;
+    if (isScanRole && process.env.ALLOW_MULTI_BROWSER_IN_CONTAINER === 'true' && !scannerCrashFallback) {
       const scanCount = Number(process.env.SCAN_WORKER_COUNT) ||
         Number(process.env.SCAN_WORKERS) ||
         Number(process.env.WORKER_COUNT) || 2;
       return Math.max(1, Math.floor(scanCount));
     }
+    // Strict MAX_ACTIVE_BROWSERS = 1 per Linux/Railway container when shared pool is disabled
     return 1;
   }
 
   // In local development / Windows non-container environments:
+  if (Number.isFinite(envExplicit) && envExplicit > 0) {
+    return Math.floor(envExplicit);
+  }
   const isSubmitWorker = Boolean(workerId && String(workerId).includes('submit'));
   const isScanWorker = Boolean(workerId && String(workerId).includes('scan'));
 
@@ -608,9 +635,13 @@ export async function abortScanBrowsers() {
       browserRoles.delete(browser);
     }
   }
-  await Promise.allSettled(closePromises);
+  // Race against 2s timeout so hung Playwright sockets never stall a user stop signal
+  await Promise.race([Promise.allSettled(closePromises), new Promise((r) => setTimeout(r, 2000))]);
   console.log(`✅ [LIFECYCLE] Scanning browser instances closed.`);
-  if (activeBrowsers.size === 0) deepCleanWhenZeroActiveInstances({ force: true });
+  if (activeBrowsers.size === 0) {
+    cleanupOrphanChromeProcesses();
+    deepCleanWhenZeroActiveInstances({ force: true });
+  }
 }
 
 /**

@@ -76,7 +76,7 @@ export function loadLocalEnvOnce() {
     process.env.OPENROUTER_MODEL = 'openai/gpt-4o-mini';
   }
   if (!process.env.ZOHO_MAIL_READER_HOST) {
-    process.env.ZOHO_MAIL_READER_HOST = 'https://zoho-mail-reader.onrender.com';
+    process.env.ZOHO_MAIL_READER_HOST = 'https://mailreader.applywizz.ai';
   }
 }
 
@@ -241,11 +241,16 @@ export async function loadSupabaseAnswers(applywizzId) {
       query: `?applywizz_id=eq.${encode(cleanId)}&select=question_raw,question_normalized,answer,answer_source,confidence_score,field_type,options&order=updated_at.desc`,
     }).catch(() => []),
     request('qa_bank', {
-      query: `?applywizz_id=eq.${encode(cleanId)}&select=question,question_normalized,answer,source,field_type&order=updated_at.desc`,
-    }).catch(() => []),
+      query: `?applywizz_id=eq.${encode(cleanId)}&select=question,label,question_normalized,answer,source,field_type&order=updated_at.desc`,
+    }).catch(() =>
+      request('qa_bank', {
+        query: `?applywizz_id=eq.${encode(cleanId)}&select=question,question_normalized,answer,source,field_type&order=updated_at.desc`,
+      }).catch(() => [])
+    ),
   ]);
   const qaBankMapped = (qaBankRes || []).map((r) => ({
-    question_raw: r.question,
+    question_raw: r.label || r.question,
+    label: r.label || r.question,
     question_normalized: r.question_normalized,
     answer: r.answer,
     answer_source: r.source || 'qa_bank',
@@ -3849,9 +3854,31 @@ export async function recordFailedJob({
 export async function syncQueueWithScannedAndFailedJobs() {
   if (!isSupabaseConfigured()) return { scanned: 0, failed: 0 };
   try {
+    const MAX_SCAN_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
     const sj = await request('scanned_jobs', { query: '?select=id,job_url,screenshot_path&scan_status=eq.completed&limit=5000' });
     const fj = await request('failed_jobs', { query: '?select=id,job_url,failure_reason,failed_at_step,screenshot_path&limit=5000' });
-    const bq = await request('batch_job_queue', { query: '?select=id,job_url,status&limit=5000' });
+    // Paginate batch_job_queue in chunks of 1000 (PostgREST max-rows cap) so rows past 1000 are never skipped
+    const bq = [];
+    let bqOffset = 0;
+    let bqSelect = 'id,job_url,status,attempt_count,reason,screenshot_path,company,role_title,applywizz_id,job_id';
+    const MAX_BQ_PAGES = 100;
+    for (let page = 0; page < MAX_BQ_PAGES; page++) {
+      let chunk;
+      try {
+        chunk = await request('batch_job_queue', { query: `?select=${bqSelect}&limit=1000&offset=${bqOffset}` });
+      } catch (selErr) {
+        if (bqSelect.includes('reason')) {
+          bqSelect = 'id,job_url,status,attempt_count,screenshot_path,company,role_title,applywizz_id,job_id';
+          chunk = await request('batch_job_queue', { query: `?select=${bqSelect}&limit=1000&offset=${bqOffset}` });
+        } else {
+          throw selErr;
+        }
+      }
+      if (!Array.isArray(chunk) || chunk.length === 0) break;
+      bq.push(...chunk);
+      if (chunk.length < 1000) break;
+      bqOffset += chunk.length;
+    }
 
     if (!Array.isArray(bq) || bq.length === 0) return { scanned: 0, failed: 0 };
 
@@ -3904,6 +3931,52 @@ export async function syncQueueWithScannedAndFailedJobs() {
           },
         }).catch(() => { });
         markedScanned++;
+      } else if ((row.status === 'pending' || row.status === 'queued') && Number(row.attempt_count || 0) >= MAX_SCAN_ATTEMPTS) {
+        // Dynamic 5-attempt exhaustion guard: never leave rows with attempt_count >= MAX_SCAN_ATTEMPTS stuck in pending/queued!
+        const attempts = Number(row.attempt_count || MAX_SCAN_ATTEMPTS);
+        const failShot = matchedFj?.screenshot_path || row.screenshot_path || null;
+        const baseReason = matchedFj?.failure_reason || row.reason || `Stopped at "Unknown Step" | Error/Reason: Scan exhausted ${attempts}/${MAX_SCAN_ATTEMPTS} attempts without reaching Review`;
+        const failReason = String(baseReason).includes('attempts exhausted')
+          ? String(baseReason).slice(0, 1000)
+          : `${String(baseReason).slice(0, 900)} (${attempts}/${MAX_SCAN_ATTEMPTS} attempts exhausted)`;
+
+        if (!matchedFj && rawUrl) {
+          await recordFailedJob({
+            applywizzId: String(row.applywizz_id || 'AWL-1568').split(/[,;\s]+/)[0] || 'AWL-1568',
+            jobId: row.job_id || null,
+            jobUrl: rawUrl,
+            company: row.company || 'Workday Partner',
+            roleTitle: row.role_title || 'Workday Application',
+            failureReason: failReason,
+            failedAtStep: 'Scan / Max Attempts Exhausted',
+            screenshotPath: failShot,
+          }).catch(() => {});
+        }
+
+        const failBody = {
+          status: 'failed',
+          attempt_count: attempts,
+          reason: failReason,
+          screenshot_path: failShot,
+          worker_id: null,
+          locked_at: null,
+          updated_at: new Date().toISOString(),
+        };
+        await request('batch_job_queue', {
+          method: 'PATCH',
+          query: `?id=eq.${row.id}`,
+          prefer: 'return=minimal',
+          body: failBody,
+        }).catch(async () => {
+          const { reason: _drop, ...fallbackBody } = failBody;
+          await request('batch_job_queue', {
+            method: 'PATCH',
+            query: `?id=eq.${row.id}`,
+            prefer: 'return=minimal',
+            body: fallbackBody,
+          }).catch(() => {});
+        });
+        markedFailed++;
       } else if (matchedFj && !matchedSj && row.status !== 'failed' && row.status !== 'already_expired' && row.status !== 'expired' && row.status !== 'submitted') {
         const text = String(matchedFj.failure_reason || '') + ' ' + String(matchedFj.failed_at_step || '');
         const isBrowserCloseError = /(?:browser|context|target).*closed/i.test(text) && !/link\s*expired|job\s*expired/i.test(text);
@@ -4159,13 +4232,14 @@ export async function getPendingUnscannedJobsSummary() {
     // 1. Sync queue with scanned_jobs and failed_jobs first
     await syncQueueWithScannedAndFailedJobs().catch(() => {});
 
-    // 2. Fetch all rows in batch_job_queue needing scan: fresh (pending/queued) or retryable (failed with attempt_count < 3)
+    // 2. Fetch all rows in batch_job_queue needing scan: fresh (pending/queued with attempt_count < MAX_SCAN_ATTEMPTS) or retryable (failed with attempt_count < MAX_SCAN_ATTEMPTS)
+    const MAX_SCAN_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
     const [pendingRows, retryRows] = await Promise.all([
       request('batch_job_queue', {
-        query: '?select=id,job_url,status,attempt_count&status=in.(pending,queued)&limit=5000',
+        query: `?select=id,job_url,status,attempt_count&status=in.(pending,queued)&or=(attempt_count.is.null,attempt_count.lt.${MAX_SCAN_ATTEMPTS})&limit=5000`,
       }).catch(() => []),
       request('batch_job_queue', {
-        query: '?select=id,job_url,status,attempt_count&status=eq.failed&attempt_count=lt.3&limit=5000',
+        query: `?select=id,job_url,status,attempt_count&status=eq.failed&attempt_count=lt.${MAX_SCAN_ATTEMPTS}&limit=5000`,
       }).catch(() => []),
     ]);
 
@@ -4257,25 +4331,67 @@ export async function persistNewResolvedAnswer({
   const ansStr = String(answer).trim();
   const norm = normalizeLabel(qStr);
 
-  // 1. Upsert into qa_bank strictly for this candidate
+  // 1. Upsert into qa_bank strictly for this client (client-specific tenant key)
+  const qaPayload = {
+    applywizz_id: cleanId,
+    tenant: `client:${cleanId}`,
+    question: qStr,
+    label: qStr,
+    question_normalized: norm,
+    normalized_question: norm,
+    answer: ansStr,
+    field_type: fieldType,
+    source: ['supabase', 'api', 'resume', 'llm', 'manual'].includes(source) ? source : 'llm',
+    updated_at: new Date().toISOString(),
+  };
   try {
     await request('qa_bank', {
       method: 'POST',
-      query: '?on_conflict=applywizz_id,question_normalized',
+      query: '?on_conflict=tenant,normalized_question',
       prefer: 'resolution=merge-duplicates,return=minimal',
-      body: {
-        applywizz_id: cleanId,
-        question: qStr,
-        question_normalized: norm,
-        answer: ansStr,
-        field_type: fieldType,
-        source: ['supabase', 'api', 'resume', 'llm', 'manual'].includes(source) ? source : 'llm',
-        updated_at: new Date().toISOString(),
-      },
+      body: qaPayload,
     });
-    console.log(`    🏦 [qa_bank] Persisted Q&A for ${cleanId}: "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+    console.log(`    🏦 [qa_bank] Persisted client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
   } catch (qaErr) {
-    console.warn(`    ⚠️ [qa_bank] Note: ${qaErr?.message?.slice(0, 100)}`);
+    const errStr = String(qaErr?.message || '');
+    if (errStr.includes('409') || errStr.includes('23505')) {
+      try {
+        const { label: _omit, ...patchBody } = qaPayload;
+        await request('qa_bank', {
+          method: 'PATCH',
+          query: `?applywizz_id=eq.${encode(cleanId)}&question_normalized=eq.${encode(norm)}`,
+          prefer: 'return=minimal',
+          body: errStr.includes('label') ? patchBody : qaPayload,
+        });
+        console.log(`    🏦 [qa_bank] Updated client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+      } catch (patchErr) {
+        console.warn(`    ⚠️ [qa_bank] Note: ${patchErr?.message?.slice(0, 100)}`);
+      }
+    } else if (errStr.includes('42703') || errStr.includes('label')) {
+      const { label: _omit, ...fallbackPayload } = qaPayload;
+      try {
+        await request('qa_bank', {
+          method: 'POST',
+          query: '?on_conflict=tenant,normalized_question',
+          prefer: 'resolution=merge-duplicates,return=minimal',
+          body: fallbackPayload,
+        });
+        console.log(`    🏦 [qa_bank] Persisted client-specific Q&A for ${cleanId} (${fieldType}): "${qStr.slice(0, 45)}" ← "${ansStr.slice(0, 30)}"`);
+      } catch (retryErr) {
+        if (String(retryErr?.message || '').includes('409') || String(retryErr?.message || '').includes('23505')) {
+          await request('qa_bank', {
+            method: 'PATCH',
+            query: `?applywizz_id=eq.${encode(cleanId)}&question_normalized=eq.${encode(norm)}`,
+            prefer: 'return=minimal',
+            body: fallbackPayload,
+          }).catch(() => {});
+        } else {
+          console.warn(`    ⚠️ [qa_bank] Note: ${retryErr?.message?.slice(0, 100)}`);
+        }
+      }
+    } else {
+      console.warn(`    ⚠️ [qa_bank] Note: ${errStr.slice(0, 100)}`);
+    }
   }
 
   // 2. Also upsert into client_questions

@@ -25,7 +25,8 @@ import { resolveCompanyEmail, stripWorkdayQuestionLabel, parseAddress } from './
 import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
 import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace, supabase } from './supabaseClient.mjs';
-import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, triggerScannerCrashFallback, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
+import { acquireSharedTab } from './sharedBrowserPool.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 
@@ -616,55 +617,109 @@ export async function executeWorkerTask({
   let browser = null;
   let context = null;
   let page = null;
+  let sharedTabLease = null;
   let roleTitle = profile._roleTitle || profile._jobTitle || 'Workday Application';
   let taskStatus = null;
+
+  const releaseWorkerBrowserOrTab = async () => {
+    if (sharedTabLease) {
+      await sharedTabLease.release().catch(() => {});
+      sharedTabLease = null;
+      return;
+    }
+    if (page && !page.isClosed()) {
+      await page.close().catch(() => {});
+    }
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    if (browser) {
+      const childProc = typeof browser.process === 'function' ? browser.process() : null;
+      unregisterActiveBrowser(browser, workerId);
+      await browser.close().catch(() => {});
+      if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
+        try { childProc.kill('SIGKILL'); } catch {}
+      }
+      browser = null;
+    }
+  };
 
   try {
     const launchJitterMs = Math.floor(Math.random() * 50) + 10;
     await new Promise((r) => setTimeout(r, launchJitterMs));
-    appLog(4, `Playwright: Initialized isolated browser context (1280x900) for ${workdayEmail}. Launching ${headless ? 'headless stealth' : 'headed'} Chrome.`);
+    const useSharedPool = process.env.SHARED_BROWSER_POOL !== 'false';
+    const workerRole = (options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? 'submit' : 'scan';
 
-    for (let launchAttempt = 1; launchAttempt <= 2; launchAttempt++) {
-      const releaseLaunchLock = await acquireBrowserLaunchLock(workerId);
-      try {
-        browser = await chromium.launch({
-          headless: Boolean(headless),
-          channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
-          args: LEAN_CHROMIUM_ARGS,
-        });
-        break;
-      } catch (launchErr) {
-        const isHostResourceError = /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|Failed to launch|Target page, context or browser has been closed|Target page|closed|ENOMEM/i.test(launchErr?.message || '');
-        console.warn(`⚠️ [${workerId}] Browser launch attempt ${launchAttempt}/2 failed: ${launchErr.message}`);
-        // Safe cleanup: only reap orphan Chrome if zero active browsers are running
-        cleanupOrphanChromeProcesses();
-        if (launchAttempt < 2) {
-          const retryDelay = isHostResourceError ? (5000 * launchAttempt) + Math.floor(Math.random() * 2000) : 1500;
-          await new Promise((r) => setTimeout(r, retryDelay));
-        } else {
-          throw new Error(`[HOST_RESOURCE_EXHAUSTION] ${launchErr.message}`);
+    if (useSharedPool) {
+      appLog(4, `Playwright: Acquiring shared Chromium tab (1280x900) for ${workdayEmail} (${headless ? 'headless stealth' : 'headed'}).`);
+      sharedTabLease = await acquireSharedTab(workerId, {
+        headless: Boolean(headless),
+        role: workerRole,
+        viewport: { width: 1280, height: 900 },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        timezoneId: 'America/New_York',
+      });
+      browser = sharedTabLease.browser;
+      context = sharedTabLease.context;
+      page = sharedTabLease.page;
+      registerWorkerContext(workerId, {
+        browser,
+        context,
+        page,
+        isShared: true,
+        release: releaseWorkerBrowserOrTab,
+        taskId,
+        applywizzId,
+      });
+    } else {
+      appLog(4, `Playwright: Initialized isolated browser context (1280x900) for ${workdayEmail}. Launching ${headless ? 'headless stealth' : 'headed'} Chrome.`);
+
+      for (let launchAttempt = 1; launchAttempt <= 2; launchAttempt++) {
+        const releaseLaunchLock = await acquireBrowserLaunchLock(workerId);
+        try {
+          browser = await chromium.launch({
+            headless: Boolean(headless),
+            channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || 'chromium',
+            args: LEAN_CHROMIUM_ARGS,
+          });
+          break;
+        } catch (launchErr) {
+          const isHostResourceError = /EAGAIN|spawn.*EAGAIN|pthread_create|Resource temporarily unavailable|Failed to launch|Target page, context or browser has been closed|Target page|closed|ENOMEM/i.test(launchErr?.message || '');
+          console.warn(`⚠️ [${workerId}] Browser launch attempt ${launchAttempt}/2 failed: ${launchErr.message}`);
+          if (isHostResourceError) {
+            triggerScannerCrashFallback(launchErr.message);
+          }
+          // Safe cleanup: only reap orphan Chrome if zero active browsers are running
+          cleanupOrphanChromeProcesses();
+          if (launchAttempt < 2) {
+            const retryDelay = isHostResourceError ? (5000 * launchAttempt) + Math.floor(Math.random() * 2000) : 1500;
+            await new Promise((r) => setTimeout(r, retryDelay));
+          } else {
+            throw new Error(`[HOST_RESOURCE_EXHAUSTION] ${launchErr.message}`);
+          }
+        } finally {
+          try { releaseLaunchLock(); } catch {}
         }
-      } finally {
-        try { releaseLaunchLock(); } catch {}
       }
+      registerActiveBrowser(browser, {
+        role: workerRole,
+        workerId,
+      });
+      context = await browser.newContext({
+        viewport: { width: 1280, height: 900 },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        timezoneId: 'America/New_York',
+      });
+      await context.clearCookies().catch(() => {});
+      await context.clearPermissions().catch(() => {});
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      }).catch(() => {});
+      page = await context.newPage();
+      registerWorkerContext(workerId, { browser, context, page, taskId, applywizzId });
     }
-    registerActiveBrowser(browser, {
-      role: (options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? 'submit' : 'scan',
-      workerId,
-    });
-    context = await browser.newContext({
-      viewport: { width: 1280, height: 900 },
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      locale: 'en-US',
-      timezoneId: 'America/New_York',
-    });
-    await context.clearCookies().catch(() => {});
-    await context.clearPermissions().catch(() => {});
-    await context.addInitScript(() => {
-      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    }).catch(() => {});
-    page = await context.newPage();
-    registerWorkerContext(workerId, { browser, context, page, taskId, applywizzId });
 
     // Direct submission is strictly forbidden during scan / blueprint tasks (Stage 1)
     const directSubmit = isDirectSubmission && !isScanTask;
@@ -675,6 +730,9 @@ export async function executeWorkerTask({
     let completionShotUrl = profile?._submissionScreenshotUrl || null;
     if (Array.isArray(task._forcedRequiredSections) && task._forcedRequiredSections.length > 0) {
       profile._forcedRequiredSections = new Set(task._forcedRequiredSections);
+    }
+    if (task._workRecoveryCompanyRoleOnly) {
+      profile._workRecoveryCompanyRoleOnly = true;
     }
     if (Array.isArray(task._reviewValidationErrors) && task._reviewValidationErrors.length > 0) {
       profile._reviewValidationErrors = task._reviewValidationErrors;
@@ -836,8 +894,7 @@ export async function executeWorkerTask({
         }
       } catch {}
 
-      unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+      await releaseWorkerBrowserOrTab();
 
       if (queueTaskId) {
         await updateQueueTaskStatus(queueTaskId, {
@@ -925,8 +982,7 @@ export async function executeWorkerTask({
             }
           } catch {}
 
-          unregisterActiveBrowser(browser, workerId);
-          await browser.close().catch(() => {});
+          await releaseWorkerBrowserOrTab();
           if (queueTaskId) {
             await updateQueueTaskStatus(queueTaskId, { status: 'already_applied', errorMessage: null, screenshotPath: alreadyShotUrl });
           }
@@ -989,8 +1045,7 @@ export async function executeWorkerTask({
           await purgeDeadJobUrlAcrossQueue(jobUrl, workerId, expiredShotUrl);
         }
 
-        unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+        await releaseWorkerBrowserOrTab();
         if (queueTaskId) {
           await updateQueueTaskStatus(queueTaskId, { status: 'expired', errorMessage: 'job_expired_or_not_found', screenshotPath: expiredShotUrl });
         }
@@ -1087,8 +1142,7 @@ export async function executeWorkerTask({
           // STRICT PASSWORD RESET PENDING HANDLER:
           if (authRes?.passwordResetPending || authRes?.status === 'ready_for_review' || authRes?.reason === 'password_reset_pending') {
             console.log(`   ⏳ [${workerId}] Password reset instructions submitted for ${applywizzId} — awaiting Zoho Mail delivery. Closing browser cleanly to protect memory.`);
-            unregisterActiveBrowser(browser, workerId);
-            await browser.close().catch(() => {});
+            await releaseWorkerBrowserOrTab();
             return {
               status: 'ready_for_review',
               reason: 'password_reset_pending',
@@ -1128,8 +1182,7 @@ export async function executeWorkerTask({
           }
         } catch {}
 
-        unregisterActiveBrowser(browser, workerId);
-      await browser.close().catch(() => {});
+        await releaseWorkerBrowserOrTab();
 
         if (queueTaskId) {
           await updateQueueTaskStatus(queueTaskId, {
@@ -1325,8 +1378,7 @@ export async function executeWorkerTask({
           } catch {}
 
           if (headless || isLinkExpired) {
-            unregisterActiveBrowser(browser, workerId);
-            await browser.close().catch(() => {});
+            await releaseWorkerBrowserOrTab();
           } else {
             console.log(`🛡️ [BROWSER GUARD] [${workerId}] Auth not completed yet — keeping headed browser open instead of closing.`);
           }
@@ -1481,51 +1533,80 @@ export async function executeWorkerTask({
       }
     }
 
-    // Automatic Close & Reopen Recovery when Workday Review Submit rejects an optional-looking field (e.g. "Enter your work experience.")
+    // Stage 3 Review Validation Error handling:
+    // - On Attempt 1: Do NOT force-fill in-place. Capture failure screenshot, record genuine error + [recovery_sections: ...] so Attempt 2 performs targeted recovery.
+    // - On Attempt 2+: Attempt targeted recovery, and if it still fails, capture failure screenshot.
     if (status === 'review_validation_error' && !isScanTask && (directSubmit || effectiveConfirmSubmit)) {
       const reviewErrors = reviewRecoveryPayload?.reviewErrors || [];
       const forcedList = (Array.isArray(reviewRecoveryPayload?.forcedSections) && reviewRecoveryPayload.forcedSections.length > 0)
         ? reviewRecoveryPayload.forcedSections
         : ['work'];
-      console.log(`   🔄 [${workerId}] [REVIEW RECOVERY] Closing application & remembering error field(s): [${forcedList.join(', ')}] (errors: ${JSON.stringify(reviewErrors)}). Re-opening fresh form...`);
-      appLog(10, `Review Submit raised error (${reviewErrors.join('; ') || forcedList.join(', ')}). Keeping browser open and recovering required field(s) in-place...`);
+      const genuineErrText = reviewErrors.join('; ') || 'Review page validation error';
+      const recoveryTag = `[recovery_sections: ${forcedList.join(',')}]`;
 
-      profile._forcedRequiredSections = new Set(forcedList);
-      profile._reviewValidationErrors = reviewErrors;
-      task._forcedRequiredSections = [...forcedList];
-      task._reviewValidationErrors = [...reviewErrors];
-
-      // Keep the existing browser/context/page open (never close mid-submission) and re-run form recovery in-place
-      await page.waitForTimeout(800).catch(() => {});
-
-      const recoveryPlan = {
-        company: company || profile._company || 'Workday',
-        role: roleTitle || profile._roleTitle || 'Workday Application',
-        url: jobUrl,
-        answers: profile._resolvedAnswersMap ? Object.fromEntries(profile._resolvedAnswersMap.entries()) : {},
-      };
-
-      status = await fillForm(jobUrl, recoveryPlan, {
-        browser,
-        context,
-        page,
-        profile,
-        workdayEmail,
-        workdayPassword,
-        mode: 'signin',
-        confirmSubmit: true,
-        dryRun: false,
-        isBatch: true,
-        isScanOnly: false,
-        isClusterBlueprint: false,
-      });
-
-      if (status && typeof status === 'object') {
-        if (status.screenshotUrl) completionShotUrl = status.screenshotUrl;
-        status = status.status || 'unknown';
+      if (!completionShotUrl && page && !page.isClosed()) {
+        try {
+          const buf = await page.screenshot({ type: 'png', fullPage: true, timeout: 8000 })
+            .catch(() => page.screenshot({ type: 'png', timeout: 5000 }).catch(() => null));
+          if (buf) {
+            const cleanAwl = String(applywizzId || '').replace(/["'\\]/g, '').trim().toUpperCase();
+            const cleanTaskId = String(taskId || task.id || Date.now()).replace(/["'\\]/g, '').trim();
+            const shotPath = `${cleanAwl}_${cleanTaskId}_attempt${attemptNum || 1}_failed_${Date.now()}.png`;
+            const uploadedUrl = await uploadStorageScreenshot('failed-applications', shotPath, buf, 'image/png').catch(() => null);
+            if (uploadedUrl) completionShotUrl = uploadedUrl;
+          }
+        } catch {}
       }
-      if (status === 'review_validation_error') {
+
+      if (attemptNum <= 1) {
+        console.log(`   🚨 [${workerId}] [ATTEMPT 1 REVIEW ERROR] Recording genuine error & section(s) [${forcedList.join(', ')}] for Attempt 2 recovery: ${genuineErrText}`);
+        appLog(10, `Attempt 1 Review Submit raised error (${genuineErrText}). Recorded ${recoveryTag} for Attempt 2 targeted recovery.`);
+        fullFailureReason = `${genuineErrText} ${recoveryTag}`;
+        stoppedBlock = 'Review & Submit';
         status = 'failed';
+      } else {
+        console.log(`   🔄 [${workerId}] [REVIEW RECOVERY] Attempt ${attemptNum} re-opening form for error field(s): [${forcedList.join(', ')}] (errors: ${JSON.stringify(reviewErrors)})`);
+        appLog(10, `Review Submit raised error (${genuineErrText}). Keeping browser open and recovering required field(s) in-place...`);
+
+        profile._forcedRequiredSections = new Set(forcedList);
+        if (forcedList.includes('work')) profile._workRecoveryCompanyRoleOnly = true;
+        profile._reviewValidationErrors = reviewErrors;
+        task._forcedRequiredSections = [...forcedList];
+        task._reviewValidationErrors = [...reviewErrors];
+
+        await page.waitForTimeout(800).catch(() => {});
+
+        const recoveryPlan = {
+          company: company || profile._company || 'Workday',
+          role: roleTitle || profile._roleTitle || 'Workday Application',
+          url: jobUrl,
+          answers: profile._resolvedAnswersMap ? Object.fromEntries(profile._resolvedAnswersMap.entries()) : {},
+        };
+
+        status = await fillForm(jobUrl, recoveryPlan, {
+          browser,
+          context,
+          page,
+          profile,
+          workdayEmail,
+          workdayPassword,
+          mode: 'signin',
+          confirmSubmit: true,
+          dryRun: false,
+          isBatch: true,
+          isScanOnly: false,
+          isClusterBlueprint: false,
+        });
+
+        if (status && typeof status === 'object') {
+          if (status.screenshotUrl) completionShotUrl = status.screenshotUrl;
+          status = status.status || 'unknown';
+        }
+        if (status === 'review_validation_error') {
+          fullFailureReason = `${genuineErrText} ${recoveryTag}`;
+          stoppedBlock = 'Review & Submit';
+          status = 'failed';
+        }
       }
     }
 
@@ -1781,16 +1862,19 @@ export async function executeWorkerTask({
     }
 
     const detailedDiagnostic = pageVisibleErrors.length > 0
-      ? pageVisibleErrors.join(' | ').slice(0, 300)
+      ? pageVisibleErrors.join(' | ').slice(0, 500)
       : (profile?._lastFailureReason || null);
 
     let fullFailureReason = null;
     if (status === 'already_applied') {
       fullFailureReason = completionShotUrl ? `[screenshot: ${completionShotUrl}]` : null;
     } else if (!isSuccessStatus) {
-      fullFailureReason = detailedDiagnostic
-        ? `${status} at ${stoppedBlock}: ${detailedDiagnostic}`
-        : `wizard_did_not_reach_review (stopped at ${stoppedBlock}) [step: ${stoppedBlock}]`;
+      const combinedReason = (pageVisibleErrors.length > 0 && profile?._lastFailureReason && !pageVisibleErrors.join(' ').includes(profile._lastFailureReason.slice(0, 30)))
+        ? `${pageVisibleErrors.join(' | ')} (Cause: ${profile._lastFailureReason})`.slice(0, 700)
+        : detailedDiagnostic;
+      fullFailureReason = combinedReason
+        ? `Stopped at "${stoppedBlock}" | Error/Reason: ${combinedReason}`
+        : `Stopped at "${stoppedBlock}" | Error/Reason: wizard_did_not_reach_review`;
       if (completionShotUrl) {
         fullFailureReason += ` [screenshot: ${completionShotUrl}]`;
       }
@@ -1820,7 +1904,7 @@ export async function executeWorkerTask({
       TASK_ATTEMPTS.set(taskKey, attemptNum);
     }
 
-    const MAX_ATTEMPTS = 10;
+    const MAX_ATTEMPTS = Math.max(1, Number(process.env.MAX_SCAN_ATTEMPTS || 5));
     const isMiddleStepFailure = !isSuccessStatus && !isExpired;
     const shouldRetryMiddleStep = isMiddleStepFailure && attemptNum < MAX_ATTEMPTS;
 
@@ -2339,9 +2423,8 @@ export async function executeWorkerTask({
       isScanStopRequested()
     );
     if ((options.isClusterBlueprint || options.isScanOnly) && (headless || blueprintReachedReview)) {
-      console.log(`   🔒 [${workerId}] Blueprint scan completed — closing browser instance.`);
-      await browser.close().catch(() => {});
-      unregisterActiveBrowser(browser, workerId);
+      console.log(`   🔒 [${workerId}] Blueprint scan completed — releasing tab/browser cleanly.`);
+      await releaseWorkerBrowserOrTab();
     }
 
     console.log(`   ✅ [${workerId}] Finished task for ${applywizzId} with status: "${status}"`);
@@ -2376,11 +2459,14 @@ export async function executeWorkerTask({
       scrapedQuestions: finalScrapedQuestions,
     };
   } catch (err) {
-    const isUserExplicitStop = Boolean(
+    const isStopFlagActive = Boolean(
       isGlobalStopRequested() ||
       ((options?.isDirectSubmission || task?.isDirectSubmission || String(workerId).includes('submit')) ? isSubmitStopRequested() : isScanStopRequested()) ||
-      getWorkerPoolStop(workerId) ||
-      /Target page, context or browser has been closed|browser has been closed|Target closed|aborted: global stop requested|stopped by user|stop requested/i.test(err?.message || '')
+      getWorkerPoolStop(workerId)
+    );
+    const isUserExplicitStop = Boolean(
+      isStopFlagActive ||
+      /aborted:\s*global stop requested|stopped by user|stop requested/i.test(err?.message || '')
     );
 
     if (isUserExplicitStop) {
@@ -2389,7 +2475,7 @@ export async function executeWorkerTask({
     }
 
     console.error(`   ❌ [${workerId}] Error executing task: ${err.message}`);
-    if (/target crashed|pthread_create|eagain/i.test(String(err?.message || ''))) {
+    if (/target crashed|target page, context or browser has been closed|browser has been closed|target closed|pthread_create|eagain/i.test(String(err?.message || ''))) {
       try {
         const { triggerScannerCrashFallback } = await import('./browserLifecycle.mjs');
         triggerScannerCrashFallback(err.message);
@@ -2518,18 +2604,7 @@ export async function executeWorkerTask({
   } finally {
     try { unregisterWorkerContext(workerId); } catch {}
     try { await updateWorkerStatus(workerId, { state: 'idle', current_application_id: null }); } catch {}
-    try { if (page && !page.isClosed()) await page.close().catch(() => {}); } catch {}
-    try { if (context) await context.close().catch(() => {}); } catch {}
-    try {
-      if (browser) {
-        const childProc = typeof browser.process === 'function' ? browser.process() : null;
-        await browser.close().catch(() => {});
-        unregisterActiveBrowser(browser, workerId);
-        if (childProc && !childProc.killed && typeof childProc.kill === 'function') {
-          try { childProc.kill('SIGKILL'); } catch {}
-        }
-      }
-    } catch {}
+    try { await releaseWorkerBrowserOrTab(); } catch {}
     try { releaseBrowserSlot(workerId); } catch {}
     try { cleanupOrphanChromeProcesses(); } catch {}
     if (typeof global.gc === 'function' && Math.random() < 0.2) {

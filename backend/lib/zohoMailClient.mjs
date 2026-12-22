@@ -1,5 +1,5 @@
 /**
- * zohoMailClient.mjs — Integration with Zoho Mail Reader on Render
+ * zohoMailClient.mjs — Integration with Zoho Mail Reader on AWS
  *
  * Provides real-time polling of client mailboxes for Workday confirmation links,
  * account activation URLs, password reset links, and 6-digit OTP codes.
@@ -8,7 +8,7 @@
 import { sanitizeWorkdayUrl } from './workdayVerification.mjs';
 export { sanitizeWorkdayUrl };
 
-const ZOHO_BASE_URL = process.env.ZOHO_MAIL_READER_HOST || process.env.ZOHO_MAIL_READER_URL || 'https://zoho-mail-reader.onrender.com';
+const ZOHO_BASE_URL = process.env.ZOHO_MAIL_READER_HOST || process.env.ZOHO_MAIL_READER_URL || 'https://mailreader.applywizz.ai';
 const BASE_UI_URL = `${ZOHO_BASE_URL}/api/zoho/ui`;
 
 let adminCookies = '';
@@ -107,7 +107,7 @@ export function extractLinks(html, text) {
 
 /**
  * Endpoint 1: List all accounts registered in Zoho and connection status.
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/users
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/users
  */
 export async function listZohoUsers({ forceRefresh = false } = {}) {
   const now = Date.now();
@@ -195,7 +195,7 @@ export async function ensureZohoAdminLogin() {
 
 /**
  * Endpoint 2: Get candidate inbox messages.
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/inbox?email={CANDIDATE_EMAIL}&limit={LIMIT}&start={START}
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/inbox?email={CANDIDATE_EMAIL}&limit={LIMIT}&start={START}
  */
 export async function getZohoInbox(email, { limit = 5, start = 1, silent = false } = {}) {
   if (!email) return null;
@@ -213,7 +213,7 @@ export async function getZohoInbox(email, { limit = 5, start = 1, silent = false
 
 /**
  * Endpoint 3: Get full message body (HTML and plain text).
- * GET https://zoho-mail-reader.onrender.com/api/zoho/ui/message?email={EMAIL}&accountId={ACCOUNT_ID}&folderId={FOLDER_ID}&messageId={MESSAGE_ID}
+ * GET https://mailreader.applywizz.ai/api/zoho/ui/message?email={EMAIL}&accountId={ACCOUNT_ID}&folderId={FOLDER_ID}&messageId={MESSAGE_ID}
  */
 export async function getZohoMessage(email, { accountId, folderId, messageId }) {
   if (!email || !folderId || !messageId) return null;
@@ -326,9 +326,9 @@ export async function getVerificationLink({
   triggerTime = null,
   senderIncludes = '',
   subjectIncludes = ['verify', 'confirm', 'activate', 'workday', 'welcome', 'reset', 'password'],
-  limit = 10,
+  limit = 50,
   intervalMs = 1500,
-  timeoutMs = 90000,
+  timeoutMs = 120000,
   isReset = false,
 } = {}) {
   const enc = encodeURIComponent(email);
@@ -471,7 +471,12 @@ export function extractWorkdayAuthDetails(html = '', text = '', subject = '', op
     const cleanUrl = sanitizeWorkdayUrl(rawUrl);
     if (!cleanUrl) continue;
     if (isNoise(cleanUrl)) continue;
-    if (!cleanUrl.toLowerCase().includes('myworkday') && !cleanUrl.toLowerCase().includes('workday')) continue;
+    if (!cleanUrl.toLowerCase().includes('myworkday') && !cleanUrl.toLowerCase().includes('workday')) {
+      // Allow wrapped/redirect links when the URL itself carries clear auth/reset/token markers
+      if (!/activate|verification|verify|passwordreset|resetpassword|forgotpassword|password_reset|password-reset|token=/i.test(cleanUrl)) {
+        continue;
+      }
+    }
 
     const lower = cleanUrl.toLowerCase();
     let score = 0;
@@ -505,7 +510,17 @@ export function extractWorkdayAuthDetails(html = '', text = '', subject = '', op
       } else {
         const linkTenant = extractWorkdayTenant(cleanUrl);
         if (linkTenant && linkTenant !== tenant && !/^wd[0-9]+$/i.test(linkTenant)) {
-          score -= 400; // Penalize link from different company tenant
+          // Only penalize if it does not share the same Workday host prefix (e.g., relx.wd3.myworkdayjobs.com/RiskSolutions vs /relx)
+          const hostMatch = (() => {
+            try {
+              return options.jobUrl && new URL(cleanUrl).hostname === new URL(options.jobUrl).hostname;
+            } catch {
+              return false;
+            }
+          })();
+          if (!hostMatch) {
+            score -= 400; // Penalize link from different company tenant
+          }
         }
       }
     } else if (company) {
@@ -625,7 +640,7 @@ export async function pollZohoWorkdayAuth({
   const deadline = Date.now() + Math.min(timeoutMs, 60000);
   while (Date.now() < deadline) {
     try {
-      const inboxData = await getZohoInbox(cleanEmail, { limit: 10, start: 1 });
+      const inboxData = await getZohoInbox(cleanEmail, { limit: 50, start: 1 });
       if (inboxData?.messages) {
         const accountId = inboxData.accountId;
         for (const msg of inboxData.messages) {

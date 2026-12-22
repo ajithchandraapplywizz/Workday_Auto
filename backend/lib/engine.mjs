@@ -33,6 +33,14 @@ import { handleWorkday, isWorkdayLogin } from './workday.mjs';
 import { handlePostSubmitCandidateHomeAuth } from './postSubmitAuth.mjs';
 import { loadProfile, mapLabelToProfileValue, resolveField, safeAskHuman, isFormAnswerTerminalEnabled } from './planner.mjs';
 import { peekClientAnswer } from './clientAnswer.mjs';
+import {
+  applyFailFastTimeouts,
+  FAIL_FAST_TIMEOUT_MS,
+  DYNAMIC_LOAD_TIMEOUT_MS,
+  MAX_PAGE_STUCK_MS,
+  extractLiveFailureContext,
+} from './reliabilityGuards.mjs';
+import { actionGuard, PROTECTED_ACTIONS, resolveJobScope, resolveTenantId } from './actionGuard.mjs';
 import { getResumePathForApply, findExistingResumeFile } from './resumeParser.mjs';
 import { buildDocumentFileName } from './fileNameUtils.mjs';
 import { cleanupClientResume } from './applyWizzResume.mjs';
@@ -652,78 +660,108 @@ export async function handleWorkdayResumeUpload(page, resumePath, profile = null
     return false;
   }
 
-  const mimeType = getResumeMimeType(uploadFileName);
-  let lastError = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const fileInput = await findResumeFileInput(page);
-    try {
-      const fileBuffer = readFileSync(absPath);
-      if (fileInput) {
-        console.log(`    📎 Uploading resume as exact file name: "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
-        await fileInput.setInputFiles({
-          name: uploadFileName,
-          mimeType,
-          buffer: fileBuffer,
-        });
-      } else {
-        const triggerSelectors = [
-          '[data-automation-id="select-files"]',
-          '[data-automation-id="select-file"]',
-          'button:has-text("Select file")',
-          'button:has-text("Select files")',
-          '[data-automation-id="file-upload-drop-zone"]',
-        ];
-        let trigger = null;
-        for (const sel of triggerSelectors) {
-          const cand = page.locator(sel).first();
-          if (await cand.isVisible({ timeout: 500 }).catch(() => false)) {
-            trigger = cand;
-            break;
-          }
-        }
-        if (!trigger) {
-          lastError = 'file input and Select file button not found';
-          console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
-          await page.waitForTimeout(600);
-          continue;
-        }
-        console.log(`    📎 Triggering Workday filechooser for "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
-        const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 }).catch(() => null);
-        await trigger.click({ force: true }).catch(() => trigger.evaluate(el => el.click()));
-        const chooser = await chooserPromise;
-        if (chooser) {
-          await chooser.setFiles({
-            name: uploadFileName,
-            mimeType,
-            buffer: fileBuffer,
-          });
-        } else {
-          const lazyInput = await findResumeFileInput(page);
-          if (!lazyInput) {
-            throw new Error('filechooser did not open and no input[type=file] mounted');
-          }
-          await lazyInput.setInputFiles({
-            name: uploadFileName,
-            mimeType,
-            buffer: fileBuffer,
-          });
-        }
-      }
-      const ok = await waitForResumeUploadComplete(page, uploadFileName);
-      if (ok) {
-        if (profile) profile._resumePath = absPath;
-        return true;
-      }
-      lastError = 'upload not confirmed in DOM';
-    } catch (err) {
-      lastError = err.message?.slice(0, 120) || String(err);
-      console.log(`    ⚠️  Resume upload attempt ${attempt}/3 failed: ${lastError}`);
-      await page.waitForTimeout(700);
-    }
-  }
+  const pageUrlForGuard = typeof page.url === 'function' ? page.url() : '';
+  const guardTenant = resolveTenantId(profile?._jobUrl || pageUrlForGuard);
+  const guardAccount = profile?.personal?.email || targetAwl || 'candidate';
+  const guardScope = resolveJobScope(profile?._canonicalJobUrl || profile?._jobUrl || pageUrlForGuard, profile?._distributionId || '');
 
-  console.log(`    ⚠️  Resume section visible but upload did not complete (${lastError || 'unknown'})`);
-  return false;
+  const resumeGuardRes = await actionGuard.guardAction({
+    tenantId: guardTenant,
+    clientId: targetAwl || null,
+    accountId: guardAccount,
+    actionType: PROTECTED_ACTIONS.UPLOAD_RESUME,
+    actionScope: guardScope,
+    preCheck: async () => {
+      const uploadedAlready = await waitForResumeUploadComplete(page, uploadFileName).catch(() => false);
+      return { alreadySatisfied: uploadedAlready, reason: uploadedAlready ? 'resume_already_uploaded_dom' : null };
+    },
+    reconcile: async () => {
+      const uploadedAlready = await waitForResumeUploadComplete(page, uploadFileName).catch(() => false);
+      return uploadedAlready
+        ? { outcome: 'completed', metadata: { reconciledFromDom: true } }
+        : { outcome: 'not_executed', reason: 'resume_not_present_in_dom' };
+    },
+    execute: async () => {
+      const mimeType = getResumeMimeType(uploadFileName);
+      let lastError = '';
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const fileInput = await findResumeFileInput(page);
+        try {
+          const fileBuffer = readFileSync(absPath);
+          if (fileInput) {
+            console.log(`    📎 Uploading resume as exact file name: "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+            await fileInput.setInputFiles({
+              name: uploadFileName,
+              mimeType,
+              buffer: fileBuffer,
+            });
+          } else {
+            const triggerSelectors = [
+              '[data-automation-id="select-files"]',
+              '[data-automation-id="select-file"]',
+              'button:has-text("Select file")',
+              'button:has-text("Select files")',
+              '[data-automation-id="file-upload-drop-zone"]',
+            ];
+            let trigger = null;
+            for (const sel of triggerSelectors) {
+              const cand = page.locator(sel).first();
+              if (await cand.isVisible({ timeout: 500 }).catch(() => false)) {
+                trigger = cand;
+                break;
+              }
+            }
+            if (!trigger) {
+              lastError = 'file input and Select file button not found';
+              console.log(`    ⚠️  Resume upload attempt ${attempt}/3: ${lastError}`);
+              await page.waitForTimeout(600);
+              continue;
+            }
+            console.log(`    📎 Triggering Workday filechooser for "${uploadFileName}" (source: ${diskFileName}) (attempt ${attempt}/3)...`);
+            const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 }).catch(() => null);
+            await trigger.click({ force: true }).catch(() => trigger.evaluate(el => el.click()));
+            const chooser = await chooserPromise;
+            if (chooser) {
+              await chooser.setFiles({
+                name: uploadFileName,
+                mimeType,
+                buffer: fileBuffer,
+              });
+            } else {
+              const lazyInput = await findResumeFileInput(page);
+              if (!lazyInput) {
+                throw new Error('filechooser did not open and no input[type=file] mounted');
+              }
+              await lazyInput.setInputFiles({
+                name: uploadFileName,
+                mimeType,
+                buffer: fileBuffer,
+              });
+            }
+          }
+          const ok = await waitForResumeUploadComplete(page, uploadFileName);
+          if (ok) {
+            if (profile) profile._resumePath = absPath;
+            return { success: true, outcome: 'completed', metadata: { fileName: uploadFileName } };
+          }
+          lastError = 'upload not confirmed in DOM';
+        } catch (err) {
+          lastError = err.message?.slice(0, 120) || String(err);
+          console.log(`    ⚠️  Resume upload attempt ${attempt}/3 failed: ${lastError}`);
+          await page.waitForTimeout(700);
+        }
+      }
+
+      console.log(`    ⚠️  Resume section visible but upload did not complete (${lastError || 'unknown'})`);
+      return { success: false, outcome: 'failed', reason: lastError || 'resume_upload_unconfirmed' };
+    },
+  });
+
+  if (resumeGuardRes.skipped && resumeGuardRes.reason === 'resume_already_uploaded_dom') {
+    if (profile) profile._resumePath = absPath;
+    return true;
+  }
+  return Boolean(resumeGuardRes.success);
 }
 
 /**
@@ -1885,11 +1923,12 @@ export async function handleStep1MyInformation(page, profile = {}, plan = {}) {
 
   inPageLog('  🎯 [Field 5c] Resolving State dropdown (mandatory — DOM verify)...');
   try {
-    const stateControl = page.locator('[data-automation-id="addressSection_countryRegion"], #address--countryRegion, button[aria-label*="State" i]').first();
+    const stateControl = page.locator('button[aria-label*="State" i], [data-automation-id="addressSection_countryRegion"], #address--countryRegion').first();
     const curStateText = await stateControl.isVisible({ timeout: 600 }).catch(() => false)
       ? ((await stateControl.innerText().catch(() => '')) || (await stateControl.inputValue().catch(() => '')) || '').trim()
       : '';
-    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText));
+    const looksLikeCountry = /^(united states( of america)?|usa|canada|india|united kingdom|uk)$/i.test(curStateText);
+    const stateAlreadyFilled = Boolean(curStateText && !/select\s*one/i.test(curStateText) && !looksLikeCountry);
     const stateHasError = stateAlreadyFilled
       ? await stateControl.evaluate((el) => {
           const box = el.closest?.('[data-automation-id*="formField"], [role="group"]') || el.parentElement;
@@ -2417,11 +2456,21 @@ async function fillCurrentWorkdayStep(page, stepName, profile, plan) {
   await runStepDomPrep(page, stepName, profile);
 
   const unfilledAfterPrep = await countUnfilledMandatoryQuestions(page, profile, stepName).catch(() => 0);
+  const hasActiveDomErrors = await page.evaluate(() => {
+    const errs = document.querySelectorAll('[data-automation-id*="error" i], [role="alert"], [aria-invalid="true"]');
+    return Array.from(errs).some((el) => el.offsetParent !== null && (el.textContent || '').trim().length > 0);
+  }).catch(() => false);
+
   if (unfilledAfterPrep > 0) {
     await runWorkdayQuestionWorkflow(page, profile, plan, stepName, {
       maxPasses: /application questions/i.test(stepName) ? 3 : 2,
       maxOuterPasses: 1,
     });
+  } else if (hasActiveDomErrors) {
+    console.log(`  🔧 "${stepName}" has active error banner(s) or failed advance — running full-DOM Mini DOM Agent repair...`);
+    const { runMiniDomRemediation } = await import('./miniDomAgent.mjs');
+    await runMiniDomRemediation(page, profile, stepName, { isScanMode: false }).catch(() => {});
+    await verifyAndRepairPageValidation(page, stepName).catch(() => {});
   } else {
     console.log(`  ✓ "${stepName}" — all required fields verified & satisfied (skipping redundant orchestrator cycles)`);
   }
@@ -3399,13 +3448,15 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
   const isScanSession = Boolean(profile?._isScanOnly || profile?._isScanning || profile?._isClusterBlueprint || mode === 'scan' || mode === 'scanning');
   const keepFillingUntilSubmit = Boolean(confirmSubmit && !dryRun && !isScanSession);
-  const maxSteps = keepFillingUntilSubmit ? 30 : (isScanSession ? 18 : 14);
-  const maxNoProgress = (isScanSession ? 10 : 8);
+  const maxSteps = keepFillingUntilSubmit ? 20 : (isScanSession ? 12 : 10);
+  const maxNoProgress = (isScanSession ? 4 : 3);
   let currentIteration = 0;
   let lastFingerprint = '';
   let noProgressCount = 0;
   let repairResetCount = 0;
   const stepStuck = { name: '', count: 0, lastUnfilled: -1 };
+  let lastTrackedStep = '';
+  let pageEnteredAt = Date.now();
 
   while (currentIteration < maxSteps) {
     if (page.isClosed() || (page.context()?.browser() && !page.context().browser().isConnected())) {
@@ -3434,6 +3485,14 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
 
     const refreshed = await refreshWorkdayPageOnce(page);
     let stepName = await detectWorkdayStep(page);
+    if (stepName && stepName !== 'Unknown' && stepName !== lastTrackedStep) {
+      lastTrackedStep = stepName;
+      pageEnteredAt = Date.now();
+    } else if (Date.now() - pageEnteredAt > MAX_PAGE_STUCK_MS) {
+      console.log(`  ⏱️ [PER-PAGE 3M GUARD] "${stepName || lastTrackedStep || 'Current Page'}" stuck > ${Math.round(MAX_PAGE_STUCK_MS / 1000)}s without advancing — aborting cleanly.`);
+      profile._perPageStuckTimeout = true;
+      break;
+    }
 
     if (stepName === 'Unknown' || page.url().toLowerCase().includes('autofillwithresume') || page.url().toLowerCase().includes('applywithresume')) {
       const handledResumeGateway = await handleAutofillWithResumeUpload(page, profile, plan).catch(() => false);
@@ -3801,10 +3860,10 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
         repaired += domRes?.remediatedCount || 0;
       }
       if (repaired > 0) {
-        if (repairResetCount < 2) {
+        if (repairResetCount < 1) {
           repairResetCount += 1;
           noProgressCount = 0;
-          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/2)`);
+          console.log(`  🔧 Repaired ${repaired} field(s) named in the validation errors — retrying Save and Continue (${repairResetCount}/1)`);
         } else {
           noProgressCount += 1;
           console.log(`  🔧 Repaired ${repaired} field(s) but repair retry cap reached — counting toward noProgress (${noProgressCount}/${maxNoProgress})`);
@@ -3935,7 +3994,17 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
       }
     }
   }
-  const haltShot = await takeScreenshot(page, `failed-at-${stoppedTitle.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`, profile).catch(() => null);
+  const liveCtx = await extractLiveFailureContext(page, stoppedTitle).catch(() => ({ step: stoppedTitle, errors: [], reason: '' }));
+  const finalStepLabel = (liveCtx.step && liveCtx.step !== 'Unknown') ? liveCtx.step : stoppedTitle;
+  const liveReason = liveCtx.reason
+    ? `${liveCtx.reason} (step: ${finalStepLabel})`
+    : (profile._perPageStuckTimeout
+      ? `Stuck on "${finalStepLabel}" for > 3 minutes without advancing`
+      : `wizard_did_not_reach_review (stopped at ${finalStepLabel}) [step: ${finalStepLabel}]`);
+  profile._currentStep = finalStepLabel;
+  profile._lastError = liveReason;
+
+  const haltShot = await takeScreenshot(page, `failed-at-${finalStepLabel.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`, profile).catch(() => null);
   if (haltShot) {
     profile._submissionScreenshotUrl = haltShot;
   }
@@ -3943,7 +4012,7 @@ export async function runWorkdayWizardLoop(page, profile, plan, { confirmSubmit 
     url: profile._canonicalJobUrl || plan?.url || page.url(),
     company: profile._company || plan?.company || '',
     status: 'failed',
-    failureReason: `wizard_did_not_reach_review (stopped at ${stoppedTitle}) [step: ${stoppedTitle}]`,
+    failureReason: liveReason,
   }).catch(() => {});
   return 'incomplete';
 }
@@ -4439,12 +4508,48 @@ export async function clickSubmitButton(page, { allowSubmit = false, profile = {
         }
 
         const text = await btn.textContent().catch(() => '');
-        console.log(`  🚀 Clicking Submit: "${text.trim()}"...`);
-        await btn.scrollIntoViewIfNeeded().catch(() => {});
-        await page.waitForTimeout(300);
-        await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
-        await page.waitForTimeout(3000);
-        return true;
+        const pageUrlNow = typeof page.url === 'function' ? page.url() : '';
+        const guardRes = await actionGuard.guardAction({
+          tenantId: resolveTenantId(profile?._jobUrl || pageUrlNow),
+          clientId: profile?._applyWizzId || profile?.applywizz_id || null,
+          accountId: profile?.personal?.email || profile?._applyWizzId || 'candidate',
+          actionType: PROTECTED_ACTIONS.SUBMIT_APPLICATION,
+          actionScope: resolveJobScope(profile?._canonicalJobUrl || profile?._jobUrl || pageUrlNow, profile?._distributionId || ''),
+          reconcile: async () => {
+            const confirmed = await page.evaluate(() => {
+              const body = (document.body?.innerText || '').toLowerCase();
+              return /thank you for applying|application submitted|you have already applied|application has been received/i.test(body);
+            }).catch(() => false);
+            return confirmed
+              ? { outcome: 'completed', metadata: { reconciledFromConfirmationDom: true } }
+              : { outcome: 'unknown', reason: 'ambiguous_submit_outcome_requires_manual_check' };
+          },
+          execute: async () => {
+            console.log(`  🚀 Clicking Submit: "${text.trim()}"...`);
+            await btn.scrollIntoViewIfNeeded().catch(() => {});
+            await page.waitForTimeout(300);
+            await btn.click({ force: true }).catch(() => btn.evaluate(el => el.click()));
+            await page.waitForTimeout(3000);
+            const postState = await page.evaluate(() => {
+              const body = (document.body?.innerText || '').toLowerCase();
+              const hasThankYou = /thank you for applying|application submitted|application has been received|congratulations/i.test(body);
+              const hasValidationErr = /error|is required|must have a value/i.test(body);
+              return { hasThankYou, hasValidationErr };
+            }).catch(() => ({ hasThankYou: false, hasValidationErr: false }));
+            if (postState.hasThankYou) {
+              return { success: true, outcome: 'completed', metadata: { confirmedInDom: true } };
+            }
+            if (postState.hasValidationErr) {
+              return { success: false, outcome: 'failed', reason: 'submit_validation_error' };
+            }
+            return { success: true, outcome: 'unknown', reason: 'submit_clicked_awaiting_confirmation' };
+          },
+        });
+        if (guardRes.skipped) {
+          console.log(`  🛡️ [ActionGuard] Blocked duplicate Submit click (${guardRes.reason})`);
+          return false;
+        }
+        return Boolean(guardRes.executed && guardRes.outcome !== 'failed');
       }
     } catch { /* try next */ }
   }
@@ -4589,6 +4694,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   }));
   const page = existingPage || await context.newPage();
+  applyFailFastTimeouts(page, FAIL_FAST_TIMEOUT_MS, DYNAMIC_LOAD_TIMEOUT_MS);
 
   const fieldResults = []; // for learner
   let activeProfile = profileIn;
@@ -4596,7 +4702,7 @@ export async function fillForm(url, plan, { workdayEmail, workdayPassword, mode 
   try {
     const currentUrl = page.url();
     if (!currentUrl || currentUrl === 'about:blank' || currentUrl.startsWith('data:')) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: DYNAMIC_LOAD_TIMEOUT_MS });
       try {
         await page.waitForSelector('[data-automation-id="loadingSpinner"], [role="progressbar"], .loading-spinner, div[class*="loading" i], div[class*="spinner" i], div[data-automation-id*="skeleton" i]', { state: 'detached', timeout: 15000 });
       } catch {}

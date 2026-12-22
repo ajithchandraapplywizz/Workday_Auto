@@ -198,9 +198,11 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
     return 'already_applied';
   }
 
-  if (await isWorkdayWizardVisible(page)) {
-    console.log('   ✅ Successfully verified on application wizard.');
-    return true;
+  if (await isWorkdayWizardVisible(page) || await waitForWorkdayFormRender(page, { timeoutMs: 5000, triggerHydration: false }).catch(() => false)) {
+    if (await isWorkdayWizardVisible(page)) {
+      console.log('   ✅ Successfully verified on application wizard.');
+      return true;
+    }
   }
 
   // 2. Final recovery attempt: reload only if genuine transient error or blank page (never destroy active login modal)
@@ -211,7 +213,7 @@ async function finishSuccessfulLogin(page, mode, profile = null) {
 
   if (isTransientError || (!await isWorkdayWizardVisible(page) && !isOnAuth && !hasModal)) {
     console.log('   🔄 Wizard not confirmed post-login — refreshing page once and waiting for full form hydration...');
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
     await waitForWorkdayFormRender(page, { timeoutMs: 45000, triggerHydration: false }).catch(() => false);
 
     if (await isWorkdayAlreadyApplied(page)) {
@@ -276,7 +278,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       email,
       password: effectivePassword,
       company,
-      timeoutMs: 55000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -311,7 +313,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       password: effectivePassword,
       company,
       startTime: page._lastRegistrationTime || (Date.now() - 60000),
-      timeoutMs: profile?._isScanOnly ? 15000 : 50000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -333,13 +335,19 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       }
     }
 
-    // If verification email did not arrive or failed -> failover to Forgot Password!
+    // STRICT RESUMPTION GUARD: Do NOT fail over an unverified account into Forgot Password!
+    // Release the browser so a free worker can pick up the verification link after the 2-minute cooldown.
+    if (verified?.verificationPending || verified?.reason === 'verification_pending' || verified?.status === 'ready_for_review') {
+      return verified;
+    }
+
+    // Only if verification itself returned a non-pending hard error -> failover to Forgot Password
     console.log('   🔑 Verification email not received or timed out — failing over to Forgot Password recovery via Zoho Mail...');
     const forgotResult = await executeWorkdayForgotPassword(page, {
       email,
       password: effectivePassword,
       company,
-      timeoutMs: profile?._isScanOnly ? 15000 : 55000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -392,7 +400,7 @@ async function fallbackCreateAccountAndLogin(page, { email, password, mode = 'si
       password: effectivePassword,
       company,
       startTime: Date.now() - 60000,
-      timeoutMs: profile?._isScanOnly ? 15000 : 50000,
+      timeoutMs: profile?._isScanOnly ? 15000 : 120000,
       applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
       jobUrl: page.url(),
       distributionId: profile?._distributionId || '',
@@ -633,43 +641,51 @@ export async function workdayLogin(page, email, password) {
 
   if (!emailFilled || !passwordFilled) {
     const { isPageBlankOrHydrating, waitForWorkdayFormRender } = await import('./stateDetector.mjs');
-    if (await isPageBlankOrHydrating(page).catch(() => false)) {
+    const wasBlank = await isPageBlankOrHydrating(page).catch(() => false);
+    if (wasBlank) {
       console.log('    ⏳ [WorkdayLogin] Sign-in inputs not visible yet — page is still blank / hydrating. Waiting dynamically up to 30s...');
       await waitForWorkdayFormRender(page, { timeoutMs: 30000 }).catch(() => {});
-      // Re-scan inputs after dynamic hydration
-      const freshEmailInputs = await page.$$([
-        'input[data-automation-id*="email" i]',
-        'input[data-automation-id*="user" i]',
-        'input[type="email"]',
-        'input[name*="email" i]',
-        'input[name*="user" i]',
-        'input[id*="email" i]',
-        'input[id*="user" i]',
-        'input[aria-label*="email" i]',
-        'input[aria-label*="username" i]',
-        'input[placeholder*="email" i]'
-      ].join(', '));
-      for (const inp of freshEmailInputs) {
-        if (await inp.isVisible().catch(() => false)) {
-          await inp.fill(email);
-          await page.waitForTimeout(200);
-          emailFilled = true;
-          break;
-        }
+    } else {
+      // Non-blank gateway (e.g. Create Account tab active): switch to Sign In tab/link once before re-scanning
+      const switchBtn = page.locator('button[data-automation-id="signInLink"], a[data-automation-id="signInLink"], button[data-automation-id="signInWithEmailButton"], button:has-text("Sign In"):not([data-automation-id="signInSubmitButton"])').first();
+      if (await switchBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await switchBtn.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(800).catch(() => {});
       }
-      const freshPwdInputs = await page.$$([
-        'input[data-automation-id*="password" i]:not([data-automation-id*="verify" i])',
-        'input[type="password"]',
-        'input[name*="password" i]:not([name*="verify" i])',
-        'input[id*="password" i]:not([id*="verify" i])'
-      ].join(', '));
-      for (const inp of freshPwdInputs) {
-        if (await inp.isVisible().catch(() => false)) {
-          await inp.fill(password);
-          await page.waitForTimeout(200);
-          passwordFilled = true;
-          break;
-        }
+    }
+    // Re-scan inputs after hydration or Sign In tab switch
+    const freshEmailInputs = await page.$$([
+      'input[data-automation-id*="email" i]',
+      'input[data-automation-id*="user" i]',
+      'input[type="email"]',
+      'input[name*="email" i]',
+      'input[name*="user" i]',
+      'input[id*="email" i]',
+      'input[id*="user" i]',
+      'input[aria-label*="email" i]',
+      'input[aria-label*="username" i]',
+      'input[placeholder*="email" i]'
+    ].join(', '));
+    for (const inp of freshEmailInputs) {
+      if (await inp.isVisible().catch(() => false)) {
+        await inp.fill(email);
+        await page.waitForTimeout(200);
+        emailFilled = true;
+        break;
+      }
+    }
+    const freshPwdInputs = await page.$$([
+      'input[data-automation-id*="password" i]:not([data-automation-id*="verify" i])',
+      'input[type="password"]',
+      'input[name*="password" i]:not([name*="verify" i])',
+      'input[id*="password" i]:not([id*="verify" i])'
+    ].join(', '));
+    for (const inp of freshPwdInputs) {
+      if (await inp.isVisible().catch(() => false)) {
+        await inp.fill(password);
+        await page.waitForTimeout(200);
+        passwordFilled = true;
+        break;
       }
     }
   }
@@ -1196,7 +1212,7 @@ export async function authenticateWorkdayForm(page, { email, password, mode = 's
           email,
           password: effectivePassword,
           company,
-          timeoutMs: 55000,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
           applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
           jobUrl: page.url(),
           distributionId: profile?._distributionId || '',
@@ -1230,7 +1246,7 @@ export async function authenticateWorkdayForm(page, { email, password, mode = 's
           email,
           password: effectivePassword,
           company,
-          timeoutMs: 55000,
+          timeoutMs: profile?._isScanOnly ? 15000 : 120000,
           applywizzId: profile?._applyWizzId || profile?.applywizz_id || '',
           jobUrl: page.url(),
           distributionId: profile?._distributionId || '',

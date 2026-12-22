@@ -2588,7 +2588,21 @@ export async function handleStep2MyExperience(page, profile = {}) {
       return Boolean(cb?.checked || cb?.getAttribute('aria-checked') === 'true');
     }).catch(() => false);
 
+    const workRecoveryCompanyRoleOnly = Boolean(profile?._workRecoveryCompanyRoleOnly);
+    if (workRecoveryCompanyRoleOnly) {
+      console.log('  🎯 [ATTEMPT 2+ WORK RECOVERY] Filling Role (Job Title), Company, and DOM-required (*) fields only; skipping optional fields.');
+    }
+
     for (const spec of WORK_FIELDS) {
+      if (workRecoveryCompanyRoleOnly && !/^(job\s*title|role|company)$/i.test(String(spec.label || '').trim())) {
+        const fieldLoc = await findFieldLocator(page, spec, 'work');
+        const isDomReq = fieldLoc ? await isFieldRequiredInDom(page, fieldLoc, spec.label) : false;
+        if (!isDomReq) {
+          console.log(`  ⏭️  Work Experience › ${spec.label} (optional in DOM during recovery — skipped)`);
+          skipped++;
+          continue;
+        }
+      }
       if (spec.label === 'To' && currentlyWorking) {
         const toFieldLoc = await findFieldLocator(page, spec, 'work');
         const toRequired = toFieldLoc ? await isFieldRequiredInDom(page, toFieldLoc, 'To') : false;

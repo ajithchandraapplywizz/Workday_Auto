@@ -19,11 +19,12 @@
 import { loadLocalEnvOnce, supabase, updateWorkerStatus, getWorkerControls, canonicalJobPostingUrl } from './supabaseClient.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 
-import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested } from './browserLifecycle.mjs';
+import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested, withReplicaSuffix } from './browserLifecycle.mjs';
 
 
 
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
+import { MAX_LINK_ATTEMPTS, classifyWorkdayError } from './reliabilityGuards.mjs';
 
 export const getSubmissionServiceName = () => process.env.RAILWAY_SERVICE_NAME || ((Number(process.env.WORKER_OFFSET) || 0) > 0 ? 'Submitting_2' : 'Submitting_1');
 
@@ -55,9 +56,10 @@ function getDynamicSubmitWorkerCount() {
 
 const envWorkerCount = getDynamicSubmitWorkerCount();
 
-export const SUBMISSION_WORKER_IDS = (PIPELINE_CONFIG.submitWorkerIds && PIPELINE_CONFIG.submitWorkerIds.length > 0)
+export const SUBMISSION_WORKER_IDS = ((PIPELINE_CONFIG.submitWorkerIds && PIPELINE_CONFIG.submitWorkerIds.length > 0)
   ? PIPELINE_CONFIG.submitWorkerIds
-  : Array.from({ length: envWorkerCount }, (_, i) => `submitting_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`);
+  : Array.from({ length: envWorkerCount }, (_, i) => `submitting_worker_${i + 1 + (Number(process.env.WORKER_OFFSET) || 0)}`)
+).map((id) => withReplicaSuffix(id));
 
 let cachedInstanceWorkerIds = null;
 
@@ -70,36 +72,36 @@ export async function resolveInstanceSubmissionWorkerIds() {
     return cachedInstanceWorkerIds;
   }
   if (process.env.SUBMISSION_WORKER_IDS) {
-    cachedInstanceWorkerIds = process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMISSION_WORKER_IDS.split(',').map((s) => withReplicaSuffix(s.trim())).filter(Boolean);
     return cachedInstanceWorkerIds;
   }
   if (process.env.SUBMIT_WORKER_IDS) {
-    cachedInstanceWorkerIds = process.env.SUBMIT_WORKER_IDS.split(',').map((s) => s.trim()).filter(Boolean);
+    cachedInstanceWorkerIds = process.env.SUBMIT_WORKER_IDS.split(',').map((s) => withReplicaSuffix(s.trim())).filter(Boolean);
     return cachedInstanceWorkerIds;
   }
 
   const workerCount = getDynamicSubmitWorkerCount();
   const baseOffset = Number(process.env.WORKER_OFFSET);
   if (!Number.isNaN(baseOffset) && process.env.WORKER_OFFSET !== undefined) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + baseOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + baseOffset}`));
     return cachedInstanceWorkerIds;
   }
 
   // Automatic deduction from Railway Service Name: Submitting_2 -> offset workerCount (e.g. 2 -> W3, W4)
   const serviceName = process.env.RAILWAY_SERVICE_NAME || process.env.SERVICE_NAME || '';
   if (/2\b|_2\b|-2\b/i.test(serviceName)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + workerCount}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + workerCount}`));
     return cachedInstanceWorkerIds;
   }
   if (/1\b|_1\b|-1\b/i.test(serviceName)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1}`));
     return cachedInstanceWorkerIds;
   }
 
   const replicaIndex = Number(process.env.RAILWAY_REPLICA_INDEX ?? process.env.REPLICA_INDEX);
   const effectiveOffset = !Number.isNaN(replicaIndex) ? replicaIndex * workerCount : 0;
   if (!Number.isNaN(replicaIndex)) {
-    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => `submitting_worker_${i + 1 + effectiveOffset}`);
+    cachedInstanceWorkerIds = Array.from({ length: workerCount }, (_, i) => withReplicaSuffix(`submitting_worker_${i + 1 + effectiveOffset}`));
     return cachedInstanceWorkerIds;
   }
 
@@ -606,15 +608,17 @@ export async function claimNextTask(workerId) {
 
   const now = new Date().toISOString();
 
-  // Strictly respect worker count dynamically from env
+  // Strictly respect worker count dynamically from env across services & replicas
   const envWorkerCount = getDynamicSubmitWorkerCount();
-  const totalServices = Number(process.env.TOTAL_SERVICES) || Number(PIPELINE_CONFIG.totalServices) || 2;
-  const maxClusterSubmitLimit = envWorkerCount * totalServices;
+  const totalServices = Number(process.env.TOTAL_SERVICES) || Number(PIPELINE_CONFIG.totalServices) || 3;
+  const replicaMultiplier = Number(process.env.REPLICA_COUNT) || (process.env.RAILWAY_REPLICA_ID ? 2 : 1);
+  const maxClusterSubmitLimit = envWorkerCount * totalServices * replicaMultiplier;
   const maxConcurrent = Math.max(
     maxClusterSubmitLimit,
     Number(process.env.CLUSTER_CONCURRENCY) || 0,
     Number(process.env.GLOBAL_WORKER_COUNT) || 0,
-    Number(process.env.MAX_CONCURRENT_SUBMISSIONS) || 0
+    Number(process.env.MAX_CONCURRENT_SUBMISSIONS) || 0,
+    6
   );
 
   // Cluster Concurrency Guard: Strictly at most maxConcurrent rows can be 'applying' across all services and replicas
@@ -630,6 +634,7 @@ export async function claimNextTask(workerId) {
       const reaped = await reapExpiredLeases(5).catch(() => []);
       const remainingApplying = rawApplyingCount - (reaped?.length || 0);
       if (remainingApplying >= maxConcurrent) {
+        console.log(`⏳ [${workerId}] [CLUSTER GUARD] ${remainingApplying}/${maxConcurrent} rows currently 'applying'. Standing by until a slot frees.`);
         return null;
       }
     }
@@ -648,7 +653,7 @@ export async function claimNextTask(workerId) {
       .eq('status', 'ready_for_review')
       .eq('is_fully_answered', true)
       .or('application_submitted_screenshot_url.is.null,application_submitted_screenshot_url.ilike.%review_blueprint%,application_submitted_screenshot_url.not.ilike.%workday-submitted%')
-      .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%')
+      .or('error_message.is.null,and(error_message.not.ilike.%Attempt 2/2%,error_message.not.ilike.%Attempt 3/3%)')
       .neq('status', 'submitted')
       .neq('status', 'completed')
       .neq('status', 'archived');
@@ -661,10 +666,18 @@ export async function claimNextTask(workerId) {
       console.warn(`[${workerId}] candQuery error: ${candErr.message}`);
     }
 
+    const isAuthCooldownActive = (errMsg = '') => {
+      const m = String(errMsg || '').match(/\[(?:verification_pending|password_reset_requested):(\d+)\]/);
+      if (!m) return false;
+      const ts = Number(m[1]);
+      return Number.isFinite(ts) && (Date.now() - ts < 2 * 60 * 1000);
+    };
+
     // In JavaScript: filter strictly for 0th attempt tasks (error_message null or not containing [Attempt)
     let candidates = (allRawCandidates || []).filter((r) => {
       const err = r.error_message || '';
       if (err.includes('Resource Cooldown') || err.includes('Host process limit')) return false;
+      if (isAuthCooldownActive(err)) return false;
       return !err || !err.includes('[Attempt') || err.includes('Stopped by user');
     });
 
@@ -690,7 +703,7 @@ export async function claimNextTask(workerId) {
         .order('updated_at', { ascending: true })
         .limit(10);
       if (r1Err) console.warn(`[${workerId}] retryQuery1 error: ${r1Err.message}`);
-      candidates = retryCandidates || [];
+      candidates = (retryCandidates || []).filter((r) => !isAuthCooldownActive(r.error_message));
     }
 
     // 3. Only after all Attempt 1 retries have finished processing, claim deferred Attempt 2 retries
@@ -711,7 +724,7 @@ export async function claimNextTask(workerId) {
         .order('updated_at', { ascending: true })
         .limit(10);
       if (r2Err) console.warn(`[${workerId}] retryQuery2 error: ${r2Err.message}`);
-      candidates = retryCandidates2 || [];
+      candidates = (retryCandidates2 || []).filter((r) => !isAuthCooldownActive(r.error_message));
     }
 
     // 4. Fallback for any unsubmitted ready_for_review applications (e.g. tasks reset to ready_for_review)
@@ -724,7 +737,7 @@ export async function claimNextTask(workerId) {
         .neq('status', 'submitted')
         .neq('status', 'completed')
         .neq('status', 'archived')
-        .or('error_message.is.null,error_message.not.ilike.%Attempt 3/3%');
+        .or('error_message.is.null,and(error_message.not.ilike.%Attempt 2/2%,error_message.not.ilike.%Attempt 3/3%)');
 
       const { data: retryCandidates3, error: r3Err } = await retryQuery3
         .order('updated_at', { ascending: true })
@@ -957,9 +970,9 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
   const previousFailedAttempts = getSubmissionAttemptCount(task.error_message);
 
-  const currentAttempt = previousFailedAttempts + 1; // 1, 2, or 3
+  const currentAttempt = previousFailedAttempts + 1; // 1 or 2 (per-link limit)
 
-  const isFinalAttempt = currentAttempt >= 3;
+  const isFinalAttempt = currentAttempt >= MAX_LINK_ATTEMPTS;
 
 
 
@@ -1159,8 +1172,21 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-        const resetMatch = String(task.error_message || '').match(/\[password_reset_requested:(\d+)\]/);
+        const prevErrMsg = String(task.error_message || '');
+        const resetMatch = prevErrMsg.match(/\[password_reset_requested:(\d+)\]/);
         const passwordResetRequestedAt = resetMatch ? parseInt(resetMatch[1], 10) : null;
+
+        // Parse Attempt 1 recovery sections ONLY on Attempt 2+ (strictly never on Attempt 1)
+        let recoverySections = [];
+        if (currentAttempt >= 2) {
+          const recMatch = prevErrMsg.match(/\[recovery_sections:\s*([^\]]+)\]/i);
+          if (recMatch && recMatch[1]) {
+            recoverySections = recMatch[1].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+          } else if (/enter your work experience|work\s*experience/i.test(prevErrMsg)) {
+            recoverySections = ['work'];
+          }
+        }
+        const workRecoveryCompanyRoleOnly = currentAttempt >= 2 && recoverySections.includes('work');
 
         const { executeWorkerTask } = await import('./workerPool.mjs');
 
@@ -1196,11 +1222,15 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
             currentAttempt,
 
-            maxAttempts: 3,
+            maxAttempts: MAX_LINK_ATTEMPTS,
 
             passwordResetRequestedAt,
 
             isFinalAttempt,
+
+            _forcedRequiredSections: recoverySections,
+
+            _workRecoveryCompanyRoleOnly: workRecoveryCompanyRoleOnly,
 
           },
 
@@ -1267,7 +1297,12 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
                 }
               }
             }
-            if (ctx?.browser) {
+            if (typeof ctx?.release === 'function') {
+              await ctx.release().catch(() => { });
+            } else if (ctx?.isShared) {
+              await ctx.page?.close?.().catch(() => { });
+              await ctx.context?.close?.().catch(() => { });
+            } else if (ctx?.browser) {
               await ctx.browser.close().catch(() => { });
             }
           } catch (wShotErr) {
@@ -1392,7 +1427,17 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
         const ctx = getWorkerContext(workerId);
 
-        if (ctx?.browser) {
+        if (typeof ctx?.release === 'function') {
+
+          await ctx.release().catch(() => { });
+
+        } else if (ctx?.isShared) {
+
+          await ctx.page?.close?.().catch(() => { });
+
+          await ctx.context?.close?.().catch(() => { });
+
+        } else if (ctx?.browser) {
 
           await ctx.browser.close().catch(() => { });
 
@@ -1474,8 +1519,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
       } catch {}
 
     } else {
-      const rawErrMsg = result?.error || result?.reason || result?.failureReason || `Submission ended with status: ${result?.status || 'failed'}`;
+      const rawErrCandidate = result?.error || result?.reason || result?.failureReason || `Submission ended with status: ${result?.status || 'failed'}`;
       let failedStep = result?.stoppedAtStep || result?.stoppedBlock || result?.step || 'Unknown Step';
+      const rawErrMsg = /successfully uploaded/i.test(rawErrCandidate)
+        ? (result?.liveError || `Validation/advance blocked on "${failedStep}"`)
+        : rawErrCandidate;
       if (/auth|login|zoho|mailbox|sign[- ]?in|verification/i.test(rawErrMsg) || result?.status === 'auth-failed' || result?.status === 'zoho_not_connected' || result?.isZohoNotConnected) {
         failedStep = 'Authentication';
       }
@@ -1503,6 +1551,34 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
           },
         });
         return { status: 'stopped', reason: 'Stopped by user' };
+      }
+
+      // VERIFICATION PENDING (2-minute browser release & free-worker pickup):
+      const isVerificationPending = Boolean(
+        result?.verificationPending ||
+        result?.reason === 'verification_pending' ||
+        /verification_pending/i.test(rawErrMsg)
+      );
+
+      if (isVerificationPending) {
+        const verMsg = result?.error || `[Attempt 1/3] Halted at "Authentication": [verification_pending:${result?.requestedAt || Date.now()}] Verification email requested — awaiting 2-minute cooldown for free-worker pickup`;
+        const verShot = result?.screenshotUrl || finalShotUrl;
+        console.log(`⏳ [STAGE 3: SUBMITTER] [${workerId}] Verification pending for ${task.applywizz_id} — closing browser & preserving in ready_for_review for 2-min pickup.`);
+        await updateJobDistributionWithCheck({
+          distributionId: task.distribution_id || task.id,
+          applywizzId: task.applywizz_id,
+          jobUrl: task.job_url,
+          workerId,
+          patch: {
+            status: 'ready_for_review',
+            worker_id: null,
+            worker_leased_at: null,
+            error_message: verShot ? `${verMsg} [diagnostic_screenshot: ${verShot}]` : verMsg,
+            application_submitted_screenshot_url: verShot || undefined,
+            updated_at: now,
+          },
+        });
+        return { status: 'ready_for_review', reason: 'verification_pending' };
       }
 
       // PASSWORD RESET PENDING: Protect against attempt burn while waiting for Zoho Mail delivery
@@ -1596,7 +1672,13 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
         }
       }
 
-      if (currentAttempt < 3 && !isFatalNonRetryable) {
+      const errClass = classifyWorkdayError(rawErrMsg);
+      const canRetryTransient = currentAttempt < MAX_LINK_ATTEMPTS && !isFatalNonRetryable && errClass.transient;
+      if (!errClass.transient && currentAttempt < MAX_LINK_ATTEMPTS) {
+        console.log(`⚡ [FAIL-FAST] [${workerId}] Non-transient error (${errClass.reason}) at "${failedStep}" — skipping retry.`);
+      }
+
+      if (canRetryTransient) {
 
         // Attempts 1 and 2: STRICT PROGRESSIVE RETRY POLICY
         // Strictly capture and save failure screenshot for Attempt 1 / Attempt 2
@@ -1629,9 +1711,9 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
           }
         }
 
-        const retryMsg = `[Attempt ${currentAttempt}/3] Halted at "${failedStep}": ${rawErrMsg}`;
+        const retryMsg = `[Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS}] Halted at "${failedStep}": ${rawErrMsg}`;
 
-        console.log(`🔄 [STAGE 3: SUBMITTER] [${workerId}] Attempt ${currentAttempt}/3 failed for ${task.applywizz_id} @ ${task.company || 'Workday'} (step: ${failedStep}). Reverted to ready_for_review. Reason: ${rawErrMsg} | Screenshot: ${finalShotUrl || 'None'}`);
+        console.log(`🔄 [STAGE 3: SUBMITTER] [${workerId}] Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS} failed for ${task.applywizz_id} @ ${task.company || 'Workday'} (step: ${failedStep}). Reverted to ready_for_review. Reason: ${rawErrMsg} | Screenshot: ${finalShotUrl || 'None'}`);
 
 
 
@@ -1729,7 +1811,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-        const finalFailMsg = `[Attempt 3/3 Failed at "${failedStep}"]: ${rawErrMsg}`;
+        const finalFailMsg = `[Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS} Failed at "${failedStep}"]: ${rawErrMsg}`;
 
         const cleanId = String(task.applywizz_id).replace(/["'\[\]\\]/g, '').trim().toUpperCase();
         console.log(`[${cleanId}] | Company: ${task.company || 'Workday'} | Status: failed | Reason: ${rawErrMsg} | Screenshot: ${finalShotUrl || 'none'}`);
@@ -1778,7 +1860,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
               ? 'needs_assessment: External Take Assessment required'
               : (isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
                 ? 'expired'
-                : `${rawErrMsg} (Attempt 3/3 exhausted)`),
+                : `${rawErrMsg} (Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS} exhausted)`),
             failedAtStep: result?.status === 'needs_assessment'
               ? 'Take Assessment'
               : (isFatalNonRetryable && (result?.status === 'job_expired' || /expired|no longer available/i.test(rawErrMsg))
@@ -1935,11 +2017,14 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
 
 
-    if (currentAttempt < 3 && !isFatalNonRetryable) {
+    const errClass = classifyWorkdayError(errMsg);
+    const canRetryTransient = currentAttempt < MAX_LINK_ATTEMPTS && !isFatalNonRetryable && errClass.transient;
 
-      const retryMsg = `[Attempt ${currentAttempt}/3] Halted at "${failedStep}": ${errMsg}`;
+    if (canRetryTransient) {
 
-      console.log(`\n🔄 [STAGE 3: SUBMITTER] [${workerId}] Exception on attempt ${currentAttempt}/3. Re-queueing job_distributions #${task.distribution_id || task.id} to ready_for_review for retry.`);
+      const retryMsg = `[Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS}] Halted at "${failedStep}": ${errMsg}`;
+
+      console.log(`\n🔄 [STAGE 3: SUBMITTER] [${workerId}] Transient exception on attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS}. Re-queueing job_distributions #${task.distribution_id || task.id} to ready_for_review for retry.`);
 
 
 
@@ -1987,7 +2072,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
     } else {
 
-      const finalFailMsg = `[Attempt 3/3 Failed at "${failedStep}"]: ${errMsg}`;
+      const finalFailMsg = `[Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS} Failed at "${failedStep}"]: ${errMsg}`;
 
       const failPatch = {
         status: 'failed',
@@ -2032,7 +2117,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
           roleTitle: task.role_title || 'Workday Application',
 
-          failureReason: `${errMsg} (Attempt 3/3 exhausted)`,
+          failureReason: `${errMsg} (Attempt ${currentAttempt}/${MAX_LINK_ATTEMPTS} exhausted)`,
 
           failedAtStep: failedStep,
 

@@ -151,19 +151,32 @@ export default function DeveloperDashboard() {
     syncStatusRef.current = syncStatus;
   }, [syncStatus]);
 
-  // Dynamic data loading function with visibility awareness
+  const loadSeqRef = useRef(0);
+  const inFlightLoadRef = useRef(false);
+  const realtimeDebounceRef = useRef(null);
+
+  // Dynamic data loading function with visibility awareness & stale-response protection
   const loadDynamicData = useCallback(async (silent = false) => {
     // Guard: never poll if user is on another browser tab or window is minimized
     if (silent && typeof document !== 'undefined' && document.hidden) return;
+    // Guard: never let background polling / realtime events cancel an in-flight load (prevents KPIs staying stuck at 0)
+    if (silent && inFlightLoadRef.current) return;
+    const seq = ++loadSeqRef.current;
+    inFlightLoadRef.current = true;
+    const todayStr = getTodayDateStr();
+    const effectiveDate = date || todayStr;
     if (!silent) setLoading(true);
     try {
       const [kpiRes, workerRes, appsRes, queueRes, daemonRes] = await Promise.all([
-        fetchDynamicKPIMetrics({ dateStr: date, timeframe }),
+        fetchDynamicKPIMetrics({ dateStr: effectiveDate, timeframe }),
         fetchWorkerStatuses(),
-        fetchApplicationsDynamic({ dateStr: date, timeframe, limit: 300 }),
+        fetchApplicationsDynamic({ dateStr: effectiveDate, timeframe, limit: 300 }),
         fetchBatchQueue(),
         fetchBotDaemonStatus(),
       ]);
+
+      // Ignore stale responses superseded by a newer loadDynamicData invocation
+      if (seq !== loadSeqRef.current) return;
 
       if (daemonRes?.success) {
         setBotStatus(daemonRes);
@@ -203,6 +216,9 @@ export default function DeveloperDashboard() {
     } catch (err) {
       console.error('Error loading developer dynamic data:', err);
     } finally {
+      if (seq === loadSeqRef.current) {
+        inFlightLoadRef.current = false;
+      }
       if (!silent) setLoading(false);
     }
   }, [date, timeframe]);
@@ -251,7 +267,32 @@ export default function DeveloperDashboard() {
         { event: '*', schema: 'public', table: 'job_distributions' },
         () => {
           if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
-          loadDynamicDataRef.current?.(true);
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'worker_status' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
+        }
+      )
+      ?.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'batch_job_queue' },
+        () => {
+          if (!isMounted || (typeof document !== 'undefined' && document.hidden)) return;
+          if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+          realtimeDebounceRef.current = setTimeout(() => {
+            if (isMounted) loadDynamicDataRef.current?.(true);
+          }, 400);
         }
       )
       ?.subscribe((status) => {
@@ -304,6 +345,7 @@ export default function DeveloperDashboard() {
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleWindowFocusOrVisible);
       }
+      if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
       if (channel && supabase?.removeChannel) {
         supabase.removeChannel(channel).catch(() => {});
       }
@@ -481,8 +523,8 @@ export default function DeveloperDashboard() {
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
-    // Intelligent polling rate: 10s during active pipeline execution, 30s when idle (saving 95%+ API requests)
-    const intervalMs = isAnyPipelineActive ? 10000 : 30000;
+    // Responsive polling fallback: 4s during active pipeline execution, 10s when idle
+    const intervalMs = isAnyPipelineActive ? 4000 : 10000;
     const pollInterval = setInterval(() => {
       if (isMounted) loadDynamicData(true);
     }, intervalMs);
@@ -793,7 +835,7 @@ export default function DeveloperDashboard() {
           stage: prev.isSubmitting ? 'parallel' : 'scanning',
         },
       }));
-      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'scanning'));
+      setActiveBatchView('scanning');
       const res = await triggerAutonomousBot();
       if (res.success) {
         setTriggerToast({
@@ -940,7 +982,7 @@ export default function DeveloperDashboard() {
           stage: prev.isScanning ? 'parallel' : 'submitting',
         },
       }));
-      setActiveBatchView((prev) => (prev === 'all' ? 'all' : 'submitting'));
+      setActiveBatchView('submitting');
       const res = await triggerSubmissionStage();
       if (res.success) {
         setTriggerToast({

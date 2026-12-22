@@ -22,7 +22,7 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api/zoho-health': {
-        target: 'https://zoho-mail-reader.onrender.com',
+        target: 'https://mailreader.applywizz.ai',
         changeOrigin: true,
         rewrite: () => '/health',
       },
@@ -40,7 +40,7 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api/zoho-health': {
-        target: 'https://zoho-mail-reader.onrender.com',
+        target: 'https://mailreader.applywizz.ai',
         changeOrigin: true,
         rewrite: () => '/health',
       },

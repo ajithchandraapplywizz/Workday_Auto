@@ -297,6 +297,7 @@ export async function isWorkdayAlreadyApplied(page) {
         '[data-automation-id="myExperiencePage"], ' +
         '[data-automation-id="applicationQuestionsPage"], ' +
         '[data-automation-id="voluntaryDisclosuresPage"], ' +
+        '[data-automation-id="selfIdentificationPage"], ' +
         '[data-automation-id="reviewPage"]'
       )
     );
