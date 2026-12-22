@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { supabase as defaultDb } from './supabaseClient.mjs';
 
 // Retrieve evidence for a specific intent.
 // Scoped strictly to (candidate_id, workday_tenant) for isolation.
@@ -12,15 +12,10 @@ export async function retrieveEvidence(candidateId, tenant, intentKey, options =
     return { status: 'no_evidence' };
   }
 
-  let supabase = options.db;
+  const supabase = options.db || defaultDb;
   if (!supabase) {
-    const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!supabaseUrl || !supabaseKey) {
-      console.error('CRITICAL: Supabase not configured for Evidence Retriever');
-      return { status: 'unavailable' };
-    }
-    supabase = createClient(supabaseUrl, supabaseKey);
+    console.error('CRITICAL: Database not configured for Evidence Retriever');
+    return { status: 'unavailable' };
   }
 
   try {

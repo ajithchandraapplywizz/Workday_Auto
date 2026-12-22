@@ -22,21 +22,11 @@
  *   - generatedAt, range, from, to.
  */
 
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 import { extractBearerToken, verifyJwt } from './authService.mjs';
 import { PRESENCE_ONLINE_WINDOW_MS } from './presenceConfig.mjs';
 
 loadLocalEnvOnce();
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 // In-memory response cache (TTL 15 seconds)
 const CACHE_TTL_MS = 15_000;

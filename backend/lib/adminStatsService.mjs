@@ -15,19 +15,9 @@
  *   - Empty windows: 0 counts, null percentages (never NaN or error)
  */
 
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 
 loadLocalEnvOnce();
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 // Cache for live CA roster (TTL 60s)
 let cachedRoster = null;
