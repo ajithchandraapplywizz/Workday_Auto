@@ -16,10 +16,9 @@
 
 
 
-import { loadLocalEnvOnce, updateWorkerStatus, getWorkerControls, canonicalJobPostingUrl } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase, updateWorkerStatus, getWorkerControls, canonicalJobPostingUrl } from './supabaseClient.mjs';
+import { isS3Configured, uploadToS3 } from './s3Storage.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
-
-import { createClient } from '@supabase/supabase-js';
 
 import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested, withReplicaSuffix } from './browserLifecycle.mjs';
 
@@ -34,11 +33,21 @@ export const getSubmissionServiceName = () => process.env.RAILWAY_SERVICE_NAME |
 
 loadLocalEnvOnce();
 
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-
-  : null;
+async function uploadPoolScreenshot(folder, filename, buffer, contentType = 'image/png') {
+  if (!buffer) return null;
+  if (isS3Configured()) {
+    return uploadToS3(folder, filename, buffer, contentType);
+  }
+  if (!supabase) return null;
+  const { error: upErr } = await supabase.storage
+    .from(folder)
+    .upload(filename, buffer, { contentType, upsert: true });
+  if (upErr) return null;
+  const { data: urlData } = supabase.storage
+    .from(folder)
+    .getPublicUrl(filename);
+  return urlData?.publicUrl || null;
+}
 
 
 
@@ -1293,14 +1302,9 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
                 const compPrefix = cleanCompany ? `${cleanId}_${cleanCompany}` : cleanId;
                 const timestamp = Date.now();
                 shotPath = `${compPrefix}_${task.id}_attempt${currentAttempt}_failed_${timestamp}.png`;
-                const { error: upErr } = await supabase.storage
-                  .from('failed-applications')
-                  .upload(shotPath, buf, { contentType: 'image/png', upsert: true });
-                if (!upErr) {
-                  const { data: urlData } = supabase.storage
-                    .from('failed-applications')
-                    .getPublicUrl(shotPath);
-                  shotUrl = urlData?.publicUrl || null;
+                const uploadedUrl = await uploadPoolScreenshot('failed-applications', shotPath, buf, 'image/png');
+                if (uploadedUrl) {
+                  shotUrl = uploadedUrl;
                   console.log(`[${workerId}] Attempt ${currentAttempt} failure screenshot uploaded: ${shotPath}`);
                 }
               }
@@ -1401,23 +1405,7 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
             finalStoragePath = `${compPrefix}_${task.id}_already_applied_${Date.now()}.jpg`;
 
-            const { error: upErr } = await supabase.storage
-
-              .from('submitted-applications')
-
-              .upload(finalStoragePath, buf, { contentType: 'image/jpeg', upsert: true });
-
-            if (!upErr) {
-
-              const { data: urlData } = supabase.storage
-
-                .from('submitted-applications')
-
-                .getPublicUrl(finalStoragePath);
-
-              finalShotUrl = urlData?.publicUrl || null;
-
-            }
+            finalShotUrl = await uploadPoolScreenshot('submitted-applications', finalStoragePath, buf, 'image/jpeg');
 
           }
 
@@ -1702,14 +1690,9 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
                 const compPrefix = cleanCompany ? `${cleanId}_${cleanCompany}` : cleanId;
                 const timestamp = Date.now();
                 const shotPath = `${compPrefix}_${task.id}_attempt${currentAttempt}_failed_${timestamp}.png`;
-                const { error: upErr } = await supabase.storage
-                  .from('failed-applications')
-                  .upload(shotPath, buf, { contentType: 'image/png', upsert: true });
-                if (!upErr) {
-                  const { data: urlData } = supabase.storage
-                    .from('failed-applications')
-                    .getPublicUrl(shotPath);
-                  finalShotUrl = urlData?.publicUrl || null;
+                const uploadedUrl = await uploadPoolScreenshot('failed-applications', shotPath, buf, 'image/png');
+                if (uploadedUrl) {
+                  finalShotUrl = uploadedUrl;
                   console.log(`[${workerId}] Attempt ${currentAttempt} failure screenshot uploaded: ${shotPath}`);
                 }
               }
@@ -1785,21 +1768,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
                 const timestamp = Date.now();
                 const shotPath = `${compPrefix}_${task.id}_attempt3_failed_${timestamp}.png`;
 
-                const { error: upErr } = await supabase.storage
+                const uploadedUrl = await uploadPoolScreenshot('failed-applications', shotPath, buf, 'image/png');
 
-                  .from('failed-applications')
+                if (uploadedUrl) {
 
-                  .upload(shotPath, buf, { contentType: 'image/png', upsert: true });
-
-                if (!upErr) {
-
-                  const { data: urlData } = supabase.storage
-
-                    .from('failed-applications')
-
-                    .getPublicUrl(shotPath);
-
-                  finalShotUrl = urlData?.publicUrl || null;
+                  finalShotUrl = uploadedUrl;
 
                   console.log(`[${workerId}] 3rd attempt failure screenshot uploaded: ${shotPath}`);
 
@@ -1949,21 +1922,11 @@ export async function processClaimedTask({ task, workerId, headless = (process.e
 
           errShotPath = `${compPrefix}_${task.id}_attempt${currentAttempt}_failed_${timestamp}.png`;
 
-          const { error: upErr } = await supabase.storage
+          const uploadedUrl = await uploadPoolScreenshot('failed-applications', errShotPath, buf, 'image/png');
 
-            .from('failed-applications')
+          if (uploadedUrl) {
 
-            .upload(errShotPath, buf, { contentType: 'image/png', upsert: true });
-
-          if (!upErr) {
-
-            const { data: urlData } = supabase.storage
-
-              .from('failed-applications')
-
-              .getPublicUrl(errShotPath);
-
-            errShotUrl = urlData?.publicUrl || errShotUrl;
+            errShotUrl = uploadedUrl;
 
             console.log(`[${workerId}] Attempt ${currentAttempt} exception screenshot uploaded: ${errShotPath}`);
 

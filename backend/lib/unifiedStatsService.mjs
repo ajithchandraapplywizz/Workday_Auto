@@ -9,20 +9,10 @@
  * - Protected by staff token (admin, developer, dev)
  */
 
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 import { authenticateStaffRole } from './authService.mjs';
 
 loadLocalEnvOnce();
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 // Cache for Active Clients API (2 minutes TTL)
 let activeClientsCache = null;

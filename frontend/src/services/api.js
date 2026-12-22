@@ -37,9 +37,16 @@ export function cleanCanonicalJobUrl(rawUrl) {
 import { supabase, SUPABASE_URL } from '../config/supabase.js';
 export { supabase, SUPABASE_URL };
 
+const S3_PUBLIC_BASE_URL = (
+  (typeof import.meta !== 'undefined' && import.meta.env?.VITE_AWS_S3_PUBLIC_BASE_URL) ||
+  (typeof process !== 'undefined' && process.env?.VITE_AWS_S3_PUBLIC_BASE_URL) ||
+  ''
+).replace(/\/+$/, '');
+
 /**
- * Resolves any Supabase storage path or filename to a fully-qualified public URL.
- * Handles full URLs, bucket/file paths, and raw image filenames.
+ * Resolves any storage path, S3 URL, Supabase URL, or filename to a fully-qualified public URL.
+ * Handles full https:// URLs (S3 or Supabase), bucket/file paths (resolved via VITE_AWS_S3_PUBLIC_BASE_URL
+ * when configured, otherwise Supabase storage), and raw image filenames.
  */
 export function resolveSupabaseStorageUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -48,21 +55,28 @@ export function resolveSupabaseStorageUrl(rawUrl) {
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('data:')) {
     return trimmed;
   }
-  if (trimmed.includes('/')) {
-    const parts = trimmed.split('/');
+  const cleanRelative = trimmed.replace(/^\/+/, '');
+  if (cleanRelative.includes('/')) {
+    if (S3_PUBLIC_BASE_URL) {
+      return `${S3_PUBLIC_BASE_URL}/${cleanRelative}`;
+    }
+    const parts = cleanRelative.split('/');
     const bucket = parts[0];
     const filePath = parts.slice(1).join('/');
     try {
       const { data } = supabase.storage.from(bucket).getPublicUrl(filePath);
       if (data?.publicUrl) return data.publicUrl;
     } catch {}
-    return `${SUPABASE_URL}/storage/v1/object/public/${trimmed}`;
+    return `${SUPABASE_URL}/storage/v1/object/public/${cleanRelative}`;
+  }
+  if (S3_PUBLIC_BASE_URL) {
+    return `${S3_PUBLIC_BASE_URL}/application-successes/${cleanRelative}`;
   }
   try {
-    const { data } = supabase.storage.from('application-successes').getPublicUrl(trimmed);
+    const { data } = supabase.storage.from('application-successes').getPublicUrl(cleanRelative);
     if (data?.publicUrl) return data.publicUrl;
   } catch {}
-  return `${SUPABASE_URL}/storage/v1/object/public/application-successes/${trimmed}`;
+  return `${SUPABASE_URL}/storage/v1/object/public/application-successes/${cleanRelative}`;
 }
 
 const CA_MANAGEMENT_BASE = 'https://applywizz-ca-management.vercel.app/api/ca';

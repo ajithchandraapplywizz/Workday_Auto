@@ -14,8 +14,7 @@
  */
 
 import crypto from 'node:crypto';
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 import {
   PRESENCE_ONLINE_WINDOW_MS,
   HEARTBEAT_DB_THROTTLE_MS,
@@ -36,15 +35,7 @@ import {
   verifyMfaJwt,
 } from './mfaAuth.mjs';
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const JWT_SECRET = process.env.JWT_SECRET || process.env.AUTH_JWT_SECRET;
-
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 // In-memory rate limiting map: email -> last DB write timestamp (ms)
 const lastHeartbeatWriteMap = new Map();

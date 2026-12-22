@@ -10,6 +10,7 @@ import { URL, fileURLToPath } from 'node:url';
 import { loadResumeText } from './resumeParser.mjs';
 import { formatHttpError, isTlsCertError } from './httpClient.mjs';
 import { buildDocumentFileName } from './fileNameUtils.mjs';
+import { isS3Configured, getS3PublicUrl, uploadToS3 } from './s3Storage.mjs';
 
 const CACHE_DIR = resolve(process.cwd(), 'data', 'client-resumes');
 const DEFAULT_ASSET_BASE = 'https://applywizz-prod-v2.s3.us-east-2.amazonaws.com';
@@ -333,21 +334,38 @@ export async function ensureClientResumeFromApplyWizz(profile = {}) {
       console.log(`  ⚠️  get-client API resume lookup failed: ${apiErr.message}`);
     }
 
-    // 4. Cloud Backup: Supabase Storage bucket 'client-resumes' & clients table S3 URL
+    // 4. Cloud Backup: AWS S3 ('client-resumes/') or Supabase Storage bucket 'client-resumes' & clients table S3 URL
+    if (isS3Configured()) {
+      try {
+        const s3BackupUrl = getS3PublicUrl('client-resumes', `${clientAwlId}.pdf`);
+        if (s3BackupUrl) {
+          const ok = await downloadResumeUrlToCache(s3BackupUrl, cached, profile, applicationKey);
+          if (ok) {
+            console.log(`  ✅ Resume cached from AWS S3: ${basename(cached)}`);
+            return ok;
+          }
+        }
+      } catch {
+        // File not in S3 client-resumes/ yet — fall through to clients table lookup
+      }
+    }
+
     try {
       const { supabase } = await import('./supabaseClient.mjs');
-      if (supabase?.storage) {
-        const { data: publicData } = supabase.storage.from('client-resumes').getPublicUrl(`${clientAwlId}.pdf`);
-        const sbUrl = publicData?.publicUrl;
-        if (sbUrl) {
-          try {
-            const ok = await downloadResumeUrlToCache(sbUrl, cached, profile, applicationKey);
-            if (ok) {
-              console.log(`  ✅ Resume cached from Supabase Storage: ${basename(cached)}`);
-              return ok;
+      if (supabase) {
+        if (!isS3Configured() && supabase.storage) {
+          const { data: publicData } = supabase.storage.from('client-resumes').getPublicUrl(`${clientAwlId}.pdf`);
+          const sbUrl = publicData?.publicUrl;
+          if (sbUrl) {
+            try {
+              const ok = await downloadResumeUrlToCache(sbUrl, cached, profile, applicationKey);
+              if (ok) {
+                console.log(`  ✅ Resume cached from Supabase Storage: ${basename(cached)}`);
+                return ok;
+              }
+            } catch {
+              // File not in Supabase Storage yet — query clients table
             }
-          } catch {
-            // File not in Supabase Storage yet — query clients table
           }
         }
 
@@ -373,20 +391,29 @@ export async function ensureClientResumeFromApplyWizz(profile = {}) {
               try {
                 const { readFile } = await import('fs/promises');
                 const buf = await readFile(cached);
-                const { error: upErr } = await supabase.storage.from('client-resumes').upload(`${clientAwlId}.pdf`, buf, {
-                  contentType: 'application/pdf',
-                  upsert: true,
-                });
-                if (!upErr) {
-                  const { data: pubData } = supabase.storage.from('client-resumes').getPublicUrl(`${clientAwlId}.pdf`);
-                  if (pubData?.publicUrl) {
-                    await supabase.from('clients').update({ resume_url: pubData.publicUrl }).eq('applywizz_id', clientAwlId);
-                    profile._resumeUrl = pubData.publicUrl;
-                    console.log(`  ☁️ Auto-synced authentic resume to Supabase Storage: client-resumes/${clientAwlId}.pdf`);
+                if (isS3Configured()) {
+                  const uploadedUrl = await uploadToS3('client-resumes', `${clientAwlId}.pdf`, buf, 'application/pdf');
+                  if (uploadedUrl) {
+                    await supabase.from('clients').update({ resume_url: uploadedUrl }).eq('applywizz_id', clientAwlId);
+                    profile._resumeUrl = uploadedUrl;
+                    console.log(`  ☁️ Auto-synced authentic resume to AWS S3: client-resumes/${clientAwlId}.pdf`);
+                  }
+                } else if (supabase.storage) {
+                  const { error: upErr } = await supabase.storage.from('client-resumes').upload(`${clientAwlId}.pdf`, buf, {
+                    contentType: 'application/pdf',
+                    upsert: true,
+                  });
+                  if (!upErr) {
+                    const { data: pubData } = supabase.storage.from('client-resumes').getPublicUrl(`${clientAwlId}.pdf`);
+                    if (pubData?.publicUrl) {
+                      await supabase.from('clients').update({ resume_url: pubData.publicUrl }).eq('applywizz_id', clientAwlId);
+                      profile._resumeUrl = pubData.publicUrl;
+                      console.log(`  ☁️ Auto-synced authentic resume to Supabase Storage: client-resumes/${clientAwlId}.pdf`);
+                    }
                   }
                 }
               } catch (upSyncErr) {
-                console.warn(`  ⚠️ Note on auto-syncing resume to Supabase: ${upSyncErr.message}`);
+                console.warn(`  ⚠️ Note on auto-syncing resume to cloud storage: ${upSyncErr.message}`);
               }
               return ok;
             }
@@ -396,7 +423,7 @@ export async function ensureClientResumeFromApplyWizz(profile = {}) {
         }
       }
     } catch (sbErr) {
-      console.log(`  ⚠️ Supabase Storage resume lookup notice: ${sbErr.message}`);
+      console.log(`  ⚠️ Cloud Storage resume lookup notice: ${sbErr.message}`);
     }
   }
 

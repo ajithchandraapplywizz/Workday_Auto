@@ -10,13 +10,10 @@
  *     5. Database trigger mirrors to job_distributions
  */
 
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
-import { createClient } from '@supabase/supabase-js';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
+import { isS3Configured, uploadToS3 } from './s3Storage.mjs';
 
 loadLocalEnvOnce();
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-  : null;
 
 export const BUCKET_NAME = 'submitted-applications';
 
@@ -52,31 +49,39 @@ export async function recordTaskSubmissionProof({
     throw new Error(`Zero nested folders policy violated: Storage path '${storagePath}' must not contain forward slashes.`);
   }
 
-  // 2. Upload to Supabase Storage
-  const { data: uploadData, error: uploadErr } = await supabase.storage
-    .from(BUCKET_NAME)
-    .upload(storagePath, imageBuffer, {
-      contentType: 'image/png',
-      upsert: true,
-    });
+  // 2. Upload to S3 (when configured) or Supabase Storage
+  let publicUrl = null;
+  if (isS3Configured()) {
+    publicUrl = await uploadToS3(BUCKET_NAME, storagePath, imageBuffer, 'image/png');
+    if (!publicUrl || !publicUrl.includes(cleanTaskId)) {
+      throw new Error(`Failed to upload screenshot to S3 ${BUCKET_NAME}/${storagePath}`);
+    }
+  } else {
+    const { data: uploadData, error: uploadErr } = await supabase.storage
+      .from(BUCKET_NAME)
+      .upload(storagePath, imageBuffer, {
+        contentType: 'image/png',
+        upsert: true,
+      });
 
-  if (uploadErr) {
-    throw new Error(`Failed to upload screenshot to ${BUCKET_NAME}/${storagePath}: ${uploadErr.message}`);
-  }
+    if (uploadErr) {
+      throw new Error(`Failed to upload screenshot to ${BUCKET_NAME}/${storagePath}: ${uploadErr.message}`);
+    }
 
-  // 3. Verify the stored path contains claimed task id
-  if (!uploadData?.path || !uploadData.path.includes(cleanTaskId)) {
-    throw new Error(`Upload verification failed: stored path '${uploadData?.path}' does not contain task id '${cleanTaskId}'`);
-  }
+    // 3. Verify the stored path contains claimed task id
+    if (!uploadData?.path || !uploadData.path.includes(cleanTaskId)) {
+      throw new Error(`Upload verification failed: stored path '${uploadData?.path}' does not contain task id '${cleanTaskId}'`);
+    }
 
-  // 4. Resolve public URL
-  const { data: urlData } = supabase.storage
-    .from(BUCKET_NAME)
-    .getPublicUrl(storagePath);
+    // 4. Resolve public URL
+    const { data: urlData } = supabase.storage
+      .from(BUCKET_NAME)
+      .getPublicUrl(storagePath);
 
-  const publicUrl = urlData.publicUrl;
-  if (!publicUrl || !publicUrl.includes(cleanTaskId)) {
-    throw new Error(`Public URL verification failed: URL '${publicUrl}' does not contain task id '${cleanTaskId}'`);
+    publicUrl = urlData.publicUrl;
+    if (!publicUrl || !publicUrl.includes(cleanTaskId)) {
+      throw new Error(`Public URL verification failed: URL '${publicUrl}' does not contain task id '${cleanTaskId}'`);
+    }
   }
 
   // 5. Single atomic statement directly on job_distributions:
