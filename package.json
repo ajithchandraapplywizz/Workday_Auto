@@ -30,7 +30,11 @@
     "dev:scanner": "node backend/scripts/queue_daemon.mjs scanner",
     "dev:frontend": "npm --prefix frontend start",
     "lint": "eslint . --ext .js,.mjs",
-    "typecheck": "node --check backend/cli.mjs"
+    "typecheck": "node --check backend/cli.mjs",
+    "ai:status": "node scripts/ai-context.mjs status",
+    "ai:save": "node scripts/ai-context.mjs save",
+    "ai:sync": "node scripts/ai-context.mjs sync",
+    "ai:restore": "node scripts/ai-context.mjs restore"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.116.0",

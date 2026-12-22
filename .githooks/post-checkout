@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Post-checkout hook: Automatically preserves previous branch AI context and loads destination branch context
+node scripts/ai-context.mjs hook-checkout "$1" "$2" "$3" || true
+exit 0

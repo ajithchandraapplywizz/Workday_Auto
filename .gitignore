@@ -128,6 +128,7 @@ workday-auto-apply/data/
 !architecture.md
 !CLAUDE.md
 !.ai/**/*.md
+.ai/.branch-context.md
 !.agents/**/*.md
 *.csv
 **/*.csv

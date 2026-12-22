@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Post-commit hook: Automatically records commit hash and progress into current branch AI context
+node scripts/ai-context.mjs hook-commit || true
+exit 0
