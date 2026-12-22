@@ -32,7 +32,7 @@ import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
 import { executeWorkerTask } from './workerPool.mjs';
 import { httpsJsonWithRetry } from './httpClient.mjs';
-import { updateWorkerStatus } from './supabaseClient.mjs';
+import { updateWorkerStatus, request as supabaseRequest, isSupabaseConfigured } from './supabaseClient.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
 import { isGlobalStopRequested, setGlobalStop, isScanStopRequested } from './browserLifecycle.mjs';
 import { PIPELINE_CONFIG } from '../config/pipelineConfig.mjs';
@@ -76,7 +76,7 @@ export function getCleanSupabaseEnv() {
 
   const url = rawUrl.replace(/[\"']/g, '').replace(/\/+$/, '');
   const key = rawKey.replace(/[\"']/g, '');
-  return { url, key, configured: Boolean(url && key) };
+  return { url, key, configured: isSupabaseConfigured() || Boolean(url && key) };
 }
 
 let clusterStopFlag = false;
@@ -188,23 +188,7 @@ function parseUrlDetails(rawUrl, tenant = '') {
 }
 
 async function queueDbRequest(path, { method = 'GET', query = '', body = null, prefer = '' } = {}) {
-  const { url, key, configured } = getCleanSupabaseEnv();
-  if (!configured) return null;
-  const res = await httpsJsonWithRetry({
-    url: `${url}/rest/v1/${path}${query}`,
-    method,
-    headers: {
-      apikey: key,
-      Authorization: `Bearer ${key}`,
-      ...(prefer ? { Prefer: prefer } : {}),
-    },
-    body,
-    timeoutMs: 25000,
-  }, { attempts: 3, label: 'ClusterBatchQueue' });
-
-  if (!res.ok) throw new Error(`Supabase ${res.status}: ${String(res.text || '').slice(0, 200)}`);
-  if (!res.text) return null;
-  return res.json();
+  return supabaseRequest(path, { method, query, body, prefer });
 }
 
 /**

@@ -24,16 +24,12 @@ import { inferStandardOptions } from './workdayScanHarvest.mjs';
 import { resolveCompanyEmail, stripWorkdayQuestionLabel, parseAddress } from './applyWizzClient.mjs';
 import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
-import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace } from './supabaseClient.mjs';
+import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace, supabase } from './supabaseClient.mjs';
 import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
-import { createClient } from '@supabase/supabase-js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-  : null;
 
 const DEAD_JOB_URLS = new Set();
 const TASK_ATTEMPTS = new Map();
@@ -2967,12 +2963,8 @@ export async function executeSingleTargetedSubmission({
   console.log(`🎯 [TARGETED SUBMISSION TRIGGERED] Worker: ${workerId} | Candidate: ${cleanId} | URL: ${cleanUrl} | Dist: ${distributionId || 'Lookup'}`);
 
   // 1. Fetch task details from job_distributions
-  const { createClient } = await import('@supabase/supabase-js');
   const { loadLocalEnvOnce } = await import('./supabaseClient.mjs');
   loadLocalEnvOnce();
-  const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-    auth: { persistSession: false },
-  });
 
   let distRow = null;
   try {

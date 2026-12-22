@@ -18,19 +18,10 @@
 import crypto from 'node:crypto';
 import { generateSecret, generateURI, generateSync, verifySync } from 'otplib';
 import QRCode from 'qrcode';
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 import { SESSION_MAX_AGE_HOURS, presenceConfig } from './presenceConfig.mjs';
 
 loadLocalEnvOnce();
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 // ── Rate Limiting (In-Memory Sliding Window) ──
 const ipRateLimits = new Map();

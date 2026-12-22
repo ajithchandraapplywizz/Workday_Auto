@@ -27,6 +27,7 @@ import {
   loadLocalEnvOnce,
   assertRequiredEnv,
   isSupabaseConfigured,
+  supabase,
   updateDaemonCaState,
   updateWorkerStatus,
   getWorkerStatuses,
@@ -60,7 +61,7 @@ import {
   notifySlotReleased,
 } from '../lib/browserLifecycle.mjs';
 import { setClusterStop } from '../lib/clusterBatchRunner.mjs';
-import { createClient } from '@supabase/supabase-js';
+import { handleDbApiRequest } from '../lib/dbApiRouter.mjs';
 import { handleAuthRequest, handleOperatorsRequest, authenticateStaffRole } from '../lib/authService.mjs';
 import { handleAdminStatsRequest } from '../lib/adminStatsService.mjs';
 import {
@@ -86,13 +87,9 @@ loadLocalEnvOnce();
 assertRequiredEnv();
 
 if (!isSupabaseConfigured()) {
-  console.error('[DAEMON FATAL] Supabase not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+  console.error('[DAEMON FATAL] Database not configured. Set DATABASE_URL (PostgreSQL/RDS) or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY.');
   process.exit(1);
 }
-
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-  auth: { persistSession: false },
-});
 
 // Configuration
 const args = process.argv.slice(2);
@@ -1477,8 +1474,8 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = parsedUrl.pathname;
 
-  // Suppress high-frequency polling requests (/api/bot/status, /api/bot/logs, /health) from flooding logs
-  const isPollingPath = pathname.startsWith('/api/bot/status') || pathname.startsWith('/api/bot/logs') || pathname === '/health' || pathname === '/';
+  // Suppress high-frequency polling requests (/api/bot/status, /api/bot/logs, /api/db, /api/rpc, /health) from flooding logs
+  const isPollingPath = pathname.startsWith('/api/bot/status') || pathname.startsWith('/api/bot/logs') || pathname === '/api/db' || pathname === '/api/rpc' || pathname === '/health' || pathname === '/';
   if (!isPollingPath) {
     console.log('[INCOMING HTTP]', req.method, pathname);
   }
@@ -1524,6 +1521,11 @@ const server = http.createServer(async (req, res) => {
       const rawText = Buffer.concat(buffers).toString();
       if (rawText) body = JSON.parse(rawText);
     } catch { }
+  }
+
+  // 1b. Frontend PostgreSQL / RPC bridge (/api/db & /api/rpc)
+  if (await handleDbApiRequest(pathname, req, res, body)) {
+    return;
   }
 
   // 2a-1. Dedicated Start & Stop Endpoints for Scan & Submit

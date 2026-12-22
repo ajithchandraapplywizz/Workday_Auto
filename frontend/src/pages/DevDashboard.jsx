@@ -59,16 +59,23 @@ export default function DevDashboard() {
       } else if (selectedEndpoint === 'client_details') {
         url = `https://www.apply-wizz.me/api/get-client-details?applywizz_id=${encodeURIComponent(apiParam || 'AWL-34133')}`;
       } else if (selectedEndpoint === 'supabase_schema') {
-        url = 'https://yuppxmwrztbirsnzgfjh.supabase.co/rest/v1/job_form_schemas?select=*&limit=3';
+        const { data: schemaRows, error: schemaErr } = await supabase
+          .from('job_form_schemas')
+          .select('*')
+          .limit(3);
+        const duration = Math.round(performance.now() - start);
+        setTestResponse({
+          url: '/api/db (job_form_schemas)',
+          status: schemaErr ? 500 : 200,
+          statusText: schemaErr ? 'ERROR' : 'OK',
+          duration: `${duration}ms`,
+          body: schemaErr || schemaRows,
+        });
+        setTesting(false);
+        return;
       }
 
-      const anonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
-      const headers = selectedEndpoint === 'supabase_schema' && anonKey
-        ? {
-            apikey: anonKey,
-            Authorization: `Bearer ${anonKey}`,
-          }
-        : {};
+      const headers = {};
 
       const res = await fetch(url, { headers });
       const duration = Math.round(performance.now() - start);

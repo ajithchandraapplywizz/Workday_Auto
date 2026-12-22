@@ -12,35 +12,18 @@
  * 4. Exposes in-memory cached responses with force-refresh support for zero-latency dashboard queries.
  */
 
-import { createClient } from '@supabase/supabase-js';
 import {
   request,
   loadLocalEnvOnce,
   isSupabaseConfigured,
-  sanitizeEnvKey,
+  supabase,
 } from './supabaseClient.mjs';
 
 loadLocalEnvOnce();
 
-let _lazySupabase = null;
 export function getSupabase() {
   loadLocalEnvOnce();
-  const rawUrl = process.env.SUPABASE_URL || '';
-  const rawKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_KEY ||
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-  const url = sanitizeEnvKey(rawUrl).replace(/\/+$/, '');
-  const key = sanitizeEnvKey(rawKey);
-  if (!url || !key) return null;
-  if (!_lazySupabase) {
-    _lazySupabase = createClient(url, key, {
-      auth: { persistSession: false },
-    });
-  }
-  return _lazySupabase;
+  return supabase;
 }
 
 const ACTIVE_CLIENTS_API_URL = process.env.ACTIVE_CLIENTS_API_URL || 'https://applywizz-ca-management.vercel.app/api/active-clients';

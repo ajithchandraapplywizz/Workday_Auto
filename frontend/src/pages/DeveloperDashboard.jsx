@@ -265,6 +265,13 @@ export default function DeveloperDashboard() {
       syncStatusRef.current?.();
     }, 1000);
 
+    // Periodic dashboard data refresh (5s) when tab is visible (replaces Supabase Realtime)
+    const dataPollInterval = setInterval(() => {
+      if (isMounted && (typeof document === 'undefined' || !document.hidden)) {
+        loadDynamicDataRef.current?.(true);
+      }
+    }, 5000);
+
     // Immediate multi-device & multi-tab fallback listeners
     const handleStorage = (e) => {
       if (e.key === 'workday_bot_status' && e.newValue) {
@@ -289,6 +296,7 @@ export default function DeveloperDashboard() {
     return () => {
       isMounted = false;
       clearInterval(interval);
+      clearInterval(dataPollInterval);
       if (typeof window !== 'undefined') {
         window.removeEventListener('storage', handleStorage);
         window.removeEventListener('focus', handleWindowFocusOrVisible);
@@ -384,6 +392,7 @@ export default function DeveloperDashboard() {
     return () => {
       isMounted = false;
       clearInterval(interval);
+      clearInterval(dataPollInterval);
     };
   }, [activeTab, isAnyPipelineActive]);
 

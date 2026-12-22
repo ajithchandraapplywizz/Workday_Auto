@@ -4,8 +4,7 @@
  * Native ES module for Workday auto-apply backend workers & queue daemon.
  */
 
-import { httpsJsonWithRetry } from './httpClient.mjs';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, isSupabaseConfigured, request as dbRequest } from './supabaseClient.mjs';
 
 /**
  * OpenRouter & provider pricing matrix (per 1,000,000 tokens in USD).
@@ -154,11 +153,8 @@ export async function recordApplicationTokenUsage({
   tableName = 'workday_application_token_usage',
 } = {}) {
   loadLocalEnvOnce();
-  const url = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const key = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-
-  if (!url || !key) {
-    console.warn('[TokenUsage] Supabase not configured. Skipping remote persistence.');
+  if (!isSupabaseConfigured()) {
+    console.warn('[TokenUsage] Database not configured. Skipping remote persistence.');
     return null;
   }
 
@@ -173,17 +169,9 @@ export async function recordApplicationTokenUsage({
 
   try {
     // 1. Check existing record
-    const selectUrl = `${url}/rest/v1/${tableName}?applywizz_id=eq.${encodeURIComponent(applywizz_id)}&job_url=eq.${encodeURIComponent(job_url)}&date=eq.${today}&select=*`;
-    const checkRes = await httpsJsonWithRetry({
-      url: selectUrl,
-      method: 'GET',
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-      },
-    }, { attempts: 2, label: `CheckTokenUsage:${tableName}` });
-
-    const existingRows = checkRes.ok && checkRes.text ? checkRes.json() : [];
+    const existingRows = await dbRequest(tableName, {
+      query: `?applywizz_id=eq.${encodeURIComponent(applywizz_id)}&job_url=eq.${encodeURIComponent(job_url)}&date=eq.${today}&select=*`,
+    });
     const existing = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : null;
 
     if (existing) {
@@ -201,16 +189,10 @@ export async function recordApplicationTokenUsage({
         call_count: ((existing.metadata?.call_count || 1) + 1),
       };
 
-      const updateUrl = `${url}/rest/v1/${tableName}?id=eq.${existing.id}`;
-      const updateRes = await httpsJsonWithRetry({
-        url: updateUrl,
+      return dbRequest(tableName, {
         method: 'PATCH',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=representation',
-        },
+        query: `?id=eq.${existing.id}`,
+        prefer: 'return=representation',
         body: {
           prompt_tokens: updatedPrompt,
           completion_tokens: updatedCompletion,
@@ -221,22 +203,13 @@ export async function recordApplicationTokenUsage({
           metadata: mergedMetadata,
           updated_at: new Date().toISOString(),
         },
-      }, { attempts: 2, label: `UpdateTokenUsage:${tableName}` });
-
-      return updateRes.ok ? updateRes.json() : null;
+      });
     }
 
     // 2. Insert fresh row
-    const insertUrl = `${url}/rest/v1/${tableName}`;
-    const insertRes = await httpsJsonWithRetry({
-      url: insertUrl,
+    return dbRequest(tableName, {
       method: 'POST',
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        Prefer: 'return=representation',
-      },
+      prefer: 'return=representation',
       body: {
         applywizz_id,
         job_url,
@@ -258,9 +231,7 @@ export async function recordApplicationTokenUsage({
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       },
-    }, { attempts: 2, label: `InsertTokenUsage:${tableName}` });
-
-    return insertRes.ok ? insertRes.json() : null;
+    });
   } catch (err) {
     console.error(`[TokenUsage ERROR] Failed to record token usage in ${tableName}:`, err.message);
     return null;

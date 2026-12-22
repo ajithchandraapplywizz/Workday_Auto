@@ -16,21 +16,11 @@
  *   5. Scopes: period | 7d | all (default 7d). Newest first, 50 per page.
  */
 
-import { createClient } from '@supabase/supabase-js';
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 import { extractBearerToken, verifyJwt } from './authService.mjs';
 import { classifyFailure, validateDateRange, resolveManagerIdFromToken } from './dashboardStats.mjs';
 
 loadLocalEnvOnce();
-
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-const supabase = (SUPABASE_URL && SUPABASE_KEY)
-  ? createClient(SUPABASE_URL, SUPABASE_KEY, {
-      auth: { persistSession: false },
-    })
-  : null;
 
 /**
  * Set standard CORS headers
