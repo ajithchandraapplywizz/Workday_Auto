@@ -58,6 +58,8 @@ import { trace } from './trace.mjs';
 import { PIPELINE_CONFIG, WORKER_COUNT } from '../config/pipelineConfig.mjs';
 import { parseCandidateAwlIds } from './candidateParser.mjs';
 import { createClient } from '@supabase/supabase-js';
+import { isS3Configured, uploadToS3, ensureS3BucketPublic } from './s3Storage.mjs';
+import { isPgConfigured, createPgSupabaseClient, pgRestRequest } from './pgClient.mjs';
 
 import { loadEnvConfiguration, isProduction } from '../config/envConfig.mjs';
 
@@ -69,7 +71,7 @@ export function loadLocalEnvOnce() {
   loadEnvConfiguration();
 
   // Fail-fast security: No hardcoded fallback secrets or keys allowed.
-  // Required variables (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, etc.) must come from environment.
+  // Required variables (DATABASE_URL, or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) must come from environment.
   if (!process.env.OPENROUTER_MODEL) {
     process.env.OPENROUTER_MODEL = 'openai/gpt-4o-mini';
   }
@@ -80,11 +82,12 @@ export function loadLocalEnvOnce() {
 
 export function assertRequiredEnv() {
   loadLocalEnvOnce();
+  if (isPgConfigured()) return;
   const missing = [];
   if (!process.env.SUPABASE_URL) missing.push('SUPABASE_URL');
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY) missing.push('SUPABASE_SERVICE_ROLE_KEY');
   if (missing.length > 0) {
-    throw new Error(`[FATAL SECURITY] Missing mandatory environment variables: ${missing.join(', ')}. Refusing to boot.`);
+    throw new Error(`[FATAL SECURITY] Missing mandatory database variables: set DATABASE_URL (PostgreSQL/RDS) or ${missing.join(', ')}. Refusing to boot.`);
   }
 }
 
@@ -94,9 +97,10 @@ export function sanitizeEnvKey(val = '') {
 
 function config() {
   loadLocalEnvOnce();
+  const pgConfigured = isPgConfigured();
   const url = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const key = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  return { url, key, configured: Boolean(url && key) };
+  return { url, key, pgConfigured, configured: pgConfigured || Boolean(url && key) };
 }
 
 export function isSupabaseConfigured() {
@@ -104,14 +108,23 @@ export function isSupabaseConfigured() {
 }
 
 loadLocalEnvOnce();
-export const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  })
-  : null;
+export const supabase = isPgConfigured()
+  ? createPgSupabaseClient()
+  : (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    })
+    : null;
+
+export function getDbClient() {
+  return supabase;
+}
 
 export async function request(path, { method = 'GET', query = '', body = null, prefer = '' } = {}) {
-  const { url, key } = config();
+  const { url, key, pgConfigured } = config();
+  if (pgConfigured) {
+    return pgRestRequest(path, { method, query, body, prefer });
+  }
   if (!url || !key) return null;
   const res = await httpsJsonWithRetry({
     url: `${url}/rest/v1/${path}${query}`,
@@ -477,7 +490,12 @@ export async function upsertSupabaseAnswers(applywizzId, entries = []) {
 }
 
 export async function ensureStorageBucket(bucketName) {
-  if (!isSupabaseConfigured() || !bucketName) return;
+  if (!bucketName) return;
+  if (isS3Configured()) {
+    await ensureS3BucketPublic(bucketName);
+    return;
+  }
+  if (!isSupabaseConfigured()) return;
   const { url, key } = config();
   try {
     await fetch(`${url}/storage/v1/bucket`, {
@@ -497,11 +515,24 @@ export async function ensureStorageBucket(bucketName) {
 }
 
 export async function uploadStorageScreenshot(bucketName, filename, buffer, contentType = 'image/jpeg') {
-  if (!isSupabaseConfigured() || !buffer) return null;
+  if (!buffer) return null;
   // Sanitize filename: strip quotes and invalid characters that trigger S3 400 InvalidKey
   const cleanFilename = String(filename || '')
     .replace(/["'\\]/g, '')
     .replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (isS3Configured()) {
+    try {
+      const publicUrl = await uploadToS3(bucketName, cleanFilename, buffer, contentType);
+      if (publicUrl) return publicUrl;
+    } catch (err) {
+      console.warn(`[S3 Storage] Upload to ${bucketName} failed: ${err.message}`);
+      if (bucketName !== 'failed-applications') {
+        return uploadStorageScreenshot('failed-applications', cleanFilename, buffer, contentType);
+      }
+      return null;
+    }
+  }
+  if (!isSupabaseConfigured()) return null;
   const { url, key } = config();
   try {
     const res = await fetch(`${url}/storage/v1/object/${bucketName}/${cleanFilename}`, {

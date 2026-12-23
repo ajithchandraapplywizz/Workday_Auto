@@ -16,10 +16,8 @@
 
 
 
-import { loadLocalEnvOnce, updateWorkerStatus, getWorkerControls, canonicalJobPostingUrl } from './supabaseClient.mjs';
+import { loadLocalEnvOnce, updateWorkerStatus, getWorkerControls, canonicalJobPostingUrl, supabase } from './supabaseClient.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
-
-import { createClient } from '@supabase/supabase-js';
 
 import { getWorkerContext, isGlobalStopRequested, isSubmitStopRequested, withReplicaSuffix } from './browserLifecycle.mjs';
 
@@ -33,12 +31,6 @@ export const getSubmissionServiceName = () => process.env.RAILWAY_SERVICE_NAME |
 
 
 loadLocalEnvOnce();
-
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-
-  : null;
 
 
 

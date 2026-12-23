@@ -10,13 +10,9 @@
  *     5. Database trigger mirrors to job_distributions
  */
 
-import { loadLocalEnvOnce } from './supabaseClient.mjs';
-import { createClient } from '@supabase/supabase-js';
+import { loadLocalEnvOnce, supabase } from './supabaseClient.mjs';
 
 loadLocalEnvOnce();
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-  : null;
 
 export const BUCKET_NAME = 'submitted-applications';
 

@@ -24,17 +24,13 @@ import { inferStandardOptions } from './workdayScanHarvest.mjs';
 import { resolveCompanyEmail, stripWorkdayQuestionLabel, parseAddress } from './applyWizzClient.mjs';
 import { normalizeLabel } from './qaStore.mjs';
 import { checkAndPreResolveJobForClient, recordDiscoveredJobForm, bulkPreResolveForJobUrl } from './jobFormCache.mjs';
-import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace } from './supabaseClient.mjs';
+import { upsertSupabaseApplication, updateQueueTaskStatus, leaseNextQueueTask, leaseSpecificQueueTask, fetchPendingTasksForActiveCAs, getBatchQueueStats, updateWorkerStatus, getActiveCaCandidateIds, getTotalApplicationCountForCandidates, uploadStorageScreenshot, getActiveOperators, logAutomationTrace, supabase } from './supabaseClient.mjs';
 import { isGlobalStopRequested, isSubmitStopRequested, isScanStopRequested, setGlobalStop, registerActiveBrowser, unregisterActiveBrowser, registerWorkerContext, unregisterWorkerContext, acquireBrowserSlot, releaseBrowserSlot, acquireBrowserLaunchLock, cleanupOrphanChromeProcesses, markBrowserReachedReview, hasBrowserReachedReview, triggerScannerCrashFallback, LEAN_CHROMIUM_ARGS } from './browserLifecycle.mjs';
 import { acquireSharedTab } from './sharedBrowserPool.mjs';
 import { isSkippableUnimportantLabel, hasRequiredSignal } from './scanFieldFilter.mjs';
 import { canExecuteWorkers } from '../config/envConfig.mjs';
-import { createClient } from '@supabase/supabase-js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const supabase = (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY)
-  ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
-  : null;
 
 const MAX_DEAD_URLS = 500;
 const MAX_TASK_ATTEMPTS = 500;
@@ -3071,16 +3067,8 @@ export async function executeSingleTargetedSubmission({
 
   console.log(`🎯 [TARGETED SUBMISSION TRIGGERED] Worker: ${workerId} | Candidate: ${cleanId} | URL: ${cleanUrl} | Dist: ${distributionId || 'Lookup'}`);
 
-  // 1. Fetch task details from job_distributions (reuse module-level Supabase client when available)
-  let sb = supabase;
-  if (!sb) {
-    const { createClient } = await import('@supabase/supabase-js');
-    const { loadLocalEnvOnce } = await import('./supabaseClient.mjs');
-    loadLocalEnvOnce();
-    sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
-      auth: { persistSession: false },
-    });
-  }
+  // 1. Fetch task details from job_distributions (reuse module-level DB client)
+  const sb = supabase;
 
   let distRow = null;
   try {
